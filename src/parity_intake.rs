@@ -27,6 +27,7 @@ pub struct Replay {
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Result<Value>>>,
     address: std::net::SocketAddr,
+    root: std::path::PathBuf,
 }
 impl Replay {
     pub fn start(
@@ -43,6 +44,7 @@ impl Replay {
         }
         let remote = remote.canonicalize().map_err(io)?;
         let root = dir.canonicalize().map_err(io)?;
+        let kept = root.clone();
         if !remote.starts_with(&root) {
             return Err("The intake parity remote must be inside the fixture".into());
         }
@@ -158,16 +160,26 @@ impl Replay {
             stop,
             worker: Some(worker),
             address,
+            root: kept,
         })
     }
+    /// The run's API mutations, also left in its folder as intake-mutations.json (after the
+    /// compared tree was read) so a test can inspect what a kept run sent.
     pub fn finish(mut self) -> Result<Value> {
         self.stop.store(true, Ordering::Release);
         let _ = TcpStream::connect(self.address);
-        self.worker
+        let changes = self
+            .worker
             .take()
             .unwrap()
             .join()
-            .map_err(|_| "Intake replay failed")?
+            .map_err(|_| "Intake replay failed")??;
+        fs::write(
+            self.root.join("intake-mutations.json"),
+            json::canonical(&changes),
+        )
+        .map_err(io)?;
+        Ok(changes)
     }
 }
 impl Drop for Replay {

@@ -579,6 +579,8 @@ class RejectionTests(unittest.TestCase):
             stack.enter_context(patch(module + ".graphql", return_value=timeline))
             stack.enter_context(patch(module + ".trusted_status", return_value={"state": "FAILURE"}))
             close = stack.enter_context(patch.object(api, "plan_close"))
+            stack.enter_context(patch.object(api, "failed_reads", return_value={"t.test": {}}))
+            self.notify = stack.enter_context(patch.object(api, "return_to_authors"))
             if blame:
                 stack.enter_context(patch.object(api, "blame", return_value=blame))
             self.assertTrue(api.advance({api.target: "base"}, "lock", record))
@@ -590,6 +592,8 @@ class RejectionTests(unittest.TestCase):
         close.assert_called_once()
         self.assertEqual(close.call_args.args[2:], ([member], []))
         self.assertEqual(close.call_args.kwargs, dict(reject=[member]))
+        # The red source goes back to its author, naming the red check and the failing test.
+        self.notify.assert_called_once_with(9, record, [member], "trusted", ["t.test"])
         refs = {api.active: "lock", "refs/heads/lit/ready/4": self.HEAD}
         with patch.object(api, "push") as push:
             api.finish(refs, "lock", record, [member], [], [member])
@@ -603,13 +607,15 @@ class RejectionTests(unittest.TestCase):
 
     def test_blame_ejection_rejects_only_the_ejected_member(self):
         members = [[1, "b" * 40], [2, self.HEAD]]
-        _, _, close = self.advance(members, blame=([members[1]], [[members[0]]], "blame names #2"))
+        _, record, close = self.advance(members, blame=([members[1]], [[members[0]]], "blame names #2", ["x"]))
         self.assertEqual(close.call_args.kwargs, dict(reject=[members[1]]))
+        self.notify.assert_called_once_with(9, record, [members[1]], "trusted", ["x"])
 
     def test_a_split_that_ejects_nobody_rejects_nothing(self):
         members = [[1, "b" * 40], [2, self.HEAD]]
-        _, _, close = self.advance(members, blame=([], [[members[0]], [members[1]]], "halving"))
+        _, _, close = self.advance(members, blame=([], [[members[0]], [members[1]]], "halving", []))
         self.assertEqual(close.call_args.kwargs, {})
+        self.assertEqual(self.notify.call_args.args[2], [])
 
     def register(self, refs, heads):
         api = Intake("owner/repo", "main", "trusted", Mock())
@@ -623,6 +629,7 @@ class RejectionTests(unittest.TestCase):
             patch(module + ".eligibility", return_value=None),
             patch.object(api, "fetch_commits") as fetch,
             patch.object(api, "push") as push,
+            patch(module + ".github.rest") as self.rest,
             patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
         ):
             api.register(list(heads))
@@ -646,7 +653,52 @@ class RejectionTests(unittest.TestCase):
              ("refs/heads/lit/rejected/1", self.HEAD, ""), ("refs/heads/lit/ready/1", "", new)]
         )
         self.assertEqual(list(fetch.call_args.args[0]), [self.HEAD, new])
-        self.assertEqual(out, [])
+        # The new push takes the PR back: the label lit put on it comes off.
+        self.rest.assert_called_once_with("DELETE", "repos/owner/repo/issues/1/labels/lit-returned")
+        self.assertEqual(out, [f"Took #1 back at {new[:12]}."])
+
+
+class ReturnTests(unittest.TestCase):
+    """A rejected source goes back to its author with what failed, against which main commit."""
+
+    def test_the_note_names_the_main_commit_check_and_tests(self):
+        from concurrent_merge.intake import returned_note
+
+        tests = [f"t{i}" for i in range(12)]
+        note = returned_note(5, "b" * 40, "a" * 40, "suite", tests)
+        self.assertIn(f"- Main commit it failed against: `{'b' * 40}`\n", note)
+        self.assertIn(f"- This PR's head: `{'a' * 40}`\n", note)
+        self.assertIn("- Failed check: `suite`\n", note)
+        self.assertIn("`t9` and 2 more\n", note)
+        self.assertNotIn("`t10`", note)
+        bare = returned_note(5, "b" * 40, "a" * 40, None, [])
+        self.assertIn("- Failed check: a required check; see the batch's checks\n", bare)
+        self.assertIn("- Failing tests: lit found no test receipts; see the batch's checks\n", bare)
+
+    def test_each_rejected_source_gets_one_comment_and_the_label(self):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        out = []
+        with (
+            patch(Intake.__module__ + ".github.rest") as rest,
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            api.return_to_authors(7, dict(base="b" * 40), [[3, "a" * 40]], "suite", ["t"])
+        self.assertEqual([c.args[:2] for c in rest.call_args_list],
+                         [("POST", "repos/owner/repo/issues/3/comments"), ("POST", "repos/owner/repo/issues/3/labels")])
+        self.assertEqual(rest.call_args.kwargs, dict(body=dict(labels=["lit-returned"])))
+        self.assertEqual(out, ["Returned #3 to its author with the lit-returned label."])
+
+    def test_a_refused_notice_leaves_the_rejection_in_place(self):
+        from concurrent_merge import github
+
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        out = []
+        with (
+            patch(Intake.__module__ + ".github.rest", side_effect=github.GitHubError("GitHub 403")),
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            api.return_to_authors(7, dict(base="b" * 40), [[3, "a" * 40]], None, [])
+        self.assertEqual(out, ["Could not return #3 to its author; its rejection still holds."])
 
 
 class BatcherTests(unittest.TestCase):

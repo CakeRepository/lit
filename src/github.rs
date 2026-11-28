@@ -165,6 +165,9 @@ impl Client {
             Some(json::pretty(&body)),
         )
     }
+    pub fn delete(&self, path: &str) -> Result<Value, String> {
+        self.request("DELETE", &format!("{}/{}", self.api, path), None)
+    }
     pub fn patch(&self, path: &str, body: Value) -> Result<Value, String> {
         self.request(
             "PATCH",

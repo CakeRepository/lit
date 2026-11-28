@@ -37,6 +37,8 @@ pub(super) fn limit(limit: Limit, red: Option<&Value>) -> Result<Option<usize>> 
     })
 }
 type Split = (Vec<Member>, Vec<Value>, String);
+/// A split plus the failing test files it was decided from.
+type Blamed = (Vec<Member>, Vec<Value>, String, Vec<String>);
 fn halves(m: &[Member], mut rest: Vec<Value>, why: String) -> Split {
     let (a, b) = m.split_at(m.len() / 2);
     let mut groups = vec![rows(a), rows(b)];
@@ -203,7 +205,7 @@ impl Intake<'_> {
         trusted: Option<&Value>,
         group: Option<&str>,
         remaining: Vec<Value>,
-    ) -> Result<Split> {
+    ) -> Result<Blamed> {
         let measured = (|| -> Result<(Map, BTreeMap<String, Vec<String>>)> {
             let head = row.field("tip")?.string()?;
             let base = row.field("base")?.string()?;
@@ -234,38 +236,44 @@ impl Intake<'_> {
                         .collect(),
                 );
             }
-            let listing = self.src.client.get(&format!(
-                "repos/{}/actions/runs?event=merge_group&per_page=100",
-                self.src.repository
-            ));
-            let mut runs = listing
-                .ok()
-                .and_then(|l| {
-                    l.get("workflow_runs")
-                        .and_then(|w| w.array().ok())
-                        .map(|w| queue_runs(w, self.src.branch, n, group))
-                })
-                .unwrap_or_default();
-            if runs.is_empty() && group.is_none() {
-                if let Some(id) = trusted
-                    .and_then(|v| string(v, "targetUrl"))
-                    .and_then(|u| guard::run_id(self.src.repository, u))
-                {
-                    runs.push(id.to_owned());
-                }
-            }
-            let mut failed = Map::new();
-            for id in &runs {
-                failed
-                    .extend(receipts(self.src.client, self.src.repository, id).unwrap_or_default());
-            }
-            Ok((failed, changed))
+            Ok((self.failed_reads(n, trusted, group), changed))
         })();
         let (failed, changed) = measured.unwrap_or_else(|e| {
             println!("Blame unavailable: {e}");
             (Map::new(), BTreeMap::new())
         });
-        choose(m, remaining, failed, changed)
+        let tests = failed.keys().cloned().collect();
+        let (remove, pending, why) = choose(m, remaining, failed, changed)?;
+        Ok((remove, pending, why, tests))
+    }
+    /// The failing test files, with what each read, from the receipts of batch `n`'s newest
+    /// merge group, or of the run behind its PR status. Empty when the runs kept no receipts.
+    pub(super) fn failed_reads(&self, n: u64, trusted: Option<&Value>, group: Option<&str>) -> Map {
+        let listing = self.src.client.get(&format!(
+            "repos/{}/actions/runs?event=merge_group&per_page=100",
+            self.src.repository
+        ));
+        let mut runs = listing
+            .ok()
+            .and_then(|l| {
+                l.get("workflow_runs")
+                    .and_then(|w| w.array().ok())
+                    .map(|w| queue_runs(w, self.src.branch, n, group))
+            })
+            .unwrap_or_default();
+        if runs.is_empty() && group.is_none() {
+            if let Some(id) = trusted
+                .and_then(|v| string(v, "targetUrl"))
+                .and_then(|u| guard::run_id(self.src.repository, u))
+            {
+                runs.push(id.to_owned());
+            }
+        }
+        let mut failed = Map::new();
+        for id in &runs {
+            failed.extend(receipts(self.src.client, self.src.repository, id).unwrap_or_default());
+        }
+        failed
     }
 }
 #[cfg(test)]

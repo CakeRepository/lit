@@ -193,6 +193,7 @@ impl Intake<'_> {
         let sources = self.src.pull_many(numbers)?;
         let mut edits = Vec::new();
         let mut admitted = 0;
+        let mut returned = Vec::new();
         let mut seen = BTreeSet::new();
         for n in numbers.iter().filter(|n| seen.insert(**n)) {
             let pr = &sources[n].0;
@@ -212,6 +213,7 @@ impl Intake<'_> {
             if let Some(old) = held {
                 self.retain_rejection(&refs, &mut edits, old)?;
                 edits.push((rejected(*n), old.clone(), String::new()));
+                returned.push((*n, head.to_owned()));
             }
             admitted += 1;
             let r = pin(*n);
@@ -231,6 +233,15 @@ impl Intake<'_> {
                     .filter(|h| !h.is_empty()),
             )?;
             self.push(edits)?;
+        }
+        for (n, head) in returned {
+            // A PR lit never sent back has no label to remove; GitHub answers 404 then.
+            let _ = self.src.client.delete(&format!(
+                "repos/{}/issues/{n}/labels/{}",
+                self.src.repository,
+                coordinator::RETURNED
+            ));
+            println!("Took #{n} back at {}.", &head[..head.len().min(12)]);
         }
         Ok(())
     }
