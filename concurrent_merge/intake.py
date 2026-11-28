@@ -65,6 +65,32 @@ TAKEOVER_NOTE = (
 )
 
 
+# The label lit puts on a PR it sends back, and takes off when a new push readmits it.
+RETURNED = "lit-returned"
+NAMED_TESTS = 10
+
+
+def returned_note(batch, base, head, check, tests):
+    """The comment that sends a failed source back to its author."""
+    check = f"`{check}`" if check else "a required check; see the batch's checks"
+    if tests:
+        named = ", ".join(f"`{t}`" for t in tests[:NAMED_TESTS])
+        if len(tests) > NAMED_TESTS:
+            named += f" and {len(tests) - NAMED_TESTS} more"
+    else:
+        named = "lit found no test receipts; see the batch's checks"
+    return (
+        f"lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head "
+        "out of its batches until you push a fix.\n\n"
+        f"- Main commit it failed against: `{base}`\n"
+        f"- This PR's head: `{head}`\n"
+        f"- Failed check: {check}\n"
+        f"- Failing tests: {named}\n\n"
+        "Push a fix to this branch and lit takes the PR back on its next pass and removes the "
+        f"`{RETURNED}` label.\n"
+    )
+
+
 def log_round(record, end, landed):
     if not end:
         return
@@ -323,7 +349,7 @@ class Intake:
             edits.append((history, "", old))
 
     def register(self, numbers):
-        refs, edits = self.refs(), []
+        refs, edits, returned = self.refs(), [], []
         admitted = 0
         for n, (pr, _) in pull_many(self.repository, numbers).items():
             head = pr["headRefOid"] if pr else ""
@@ -338,6 +364,7 @@ class Intake:
             if held:
                 self.retain_rejection(refs, edits, held)
                 edits.append((reject_ref(n), held, ""))
+                returned.append((n, head))
             admitted += 1
             ref = pin_ref(n)
             if refs.get(ref) != head:
@@ -347,6 +374,12 @@ class Intake:
         if edits:
             self.fetch_commits(head for _, _, head in edits if head)
             self.push(edits)
+        for n, head in returned:
+            try:
+                github.rest("DELETE", f"repos/{self.repository}/issues/{n}/labels/{RETURNED}")
+            except (github.GitHubError, OSError, ValueError):
+                pass  # A PR lit never sent back has no label to remove; GitHub answers 404 then.
+            print(f"Took #{n} back at {head[:12]}.", flush=True)
 
     def record(self, value, parent):
         tree = self.repo.out("rev-parse", parent + "^{tree}")
@@ -681,10 +714,11 @@ class Intake:
                 if failed:
                     age = int((datetime.fromisoformat(now()) - datetime.fromisoformat(record["started"])).total_seconds())
                     print(f"Batch #{number}: required check {failed} failed on {group} after {age}s; splitting.", flush=True)
-                    remove, pending, why = self.blame(number, record, {}, group)
+                    remove, pending, why, tests = self.blame(number, record, {}, group)
                     print(f"Batch #{number}: {why}", flush=True)
                     self.plan_close(lock, counted(record, len(remove), len(remove)), remove, pending,
                                     **(dict(reject=remove) if remove else {}))
+                    self.return_to_authors(number, record, remove, failed, tests)
                     return True
             detail = (
                 f"protected group {group[:12]} assigned"
@@ -734,8 +768,10 @@ class Intake:
             members = record["members"]
             print(f"Batch #{number} left admission: {reason}", flush=True)
             log_round(record, now(), False)
+            # A red PR status names the check that failed; a queue removal does not.
+            check = self.context if status in ("FAILURE", "ERROR") else None
             if reason == "failed_checks" and len(members) > 1:
-                remove, pending, why = self.blame(number, record, trusted)
+                remove, pending, why, tests = self.blame(number, record, trusted)
                 print(f"Batch #{number}: {why}", flush=True)
                 self.plan_close(
                     lock,
@@ -744,16 +780,19 @@ class Intake:
                     pending,
                     **(dict(reject=remove) if remove else {}),
                 )
+                self.return_to_authors(number, record, remove, check, tests)
             else:
-                if reason == "failed_checks":
-                    record = counted(record, len(members), len(members))
+                rejected = reason == "failed_checks"
+                tests = sorted(self.failed_reads(number, trusted)) if rejected else []
                 self.plan_close(
                     lock,
-                    record,
+                    counted(record, len(members), len(members)) if rejected else record,
                     members,
                     record["remaining"],
-                    **(dict(reject=members) if reason == "failed_checks" else {}),
+                    **(dict(reject=members) if rejected else {}),
                 )
+                if rejected:
+                    self.return_to_authors(number, record, members, check, tests)
             return True
         if (
             status == "SUCCESS"
@@ -853,30 +892,53 @@ class Intake:
         return True
 
     def blame(self, number, record, trusted, group=None):
-        """Who leaves a failed batch, from what its failing test files read (see split_failed)."""
+        """Who leaves a failed batch, from what its failing test files read (see split_failed),
+        and the failing test files themselves."""
         members = record["members"]
-        run = (trusted.get("targetUrl") or "").rsplit("/", 1)[-1]
         failed, changes = {}, None
         try:
             changes = member_changes(self.repo, record)
-            try:
-                listing = github.rest(
-                    "GET",
-                    f"repos/{self.repository}/actions/runs",
-                    dict(event="merge_group", per_page=100),
-                )
-                runs = queue_runs((listing or {}).get("workflow_runs") or [], self.branch, number, group)
-            except (github.GitHubError, OSError, ValueError, KeyError, TypeError):
-                runs = []
-            if not runs and group is None and run.isdigit():
-                runs = [run]
-            for each in runs:
-                with tempfile.TemporaryDirectory(prefix="lit-receipts-") as directory:
-                    failed.update(run_receipts(self.repository, each, directory))
+            failed = self.failed_reads(number, trusted, group)
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             # Blame only narrows a split; whatever stops it, the batch is halved as before.
             print(f"Blame unavailable: {error!r}", flush=True)
-        return split_failed(members, record["remaining"], failed, changes)
+        return (*split_failed(members, record["remaining"], failed, changes), sorted(failed))
+
+    def failed_reads(self, number, trusted, group=None):
+        """{failing test file: what it read} from the receipts of batch #number's newest merge
+        group, or of the run behind its PR status; empty when the runs kept no receipts."""
+        run = (trusted.get("targetUrl") or "").rsplit("/", 1)[-1]
+        try:
+            listing = github.rest(
+                "GET",
+                f"repos/{self.repository}/actions/runs",
+                dict(event="merge_group", per_page=100),
+            )
+            runs = queue_runs((listing or {}).get("workflow_runs") or [], self.branch, number, group)
+        except (github.GitHubError, OSError, ValueError, KeyError, TypeError):
+            runs = []
+        if not runs and group is None and run.isdigit():
+            runs = [run]
+        failed = {}
+        for each in runs:
+            with tempfile.TemporaryDirectory(prefix="lit-receipts-") as directory:
+                failed.update(run_receipts(self.repository, each, directory))
+        return failed
+
+    def return_to_authors(self, number, record, reject, check, tests):
+        """Tell each source in `reject` that batch #number failed with it and send it back to its
+        author: one comment naming the main commit, the failing check and the failing tests, and
+        the lit-returned label. A new push takes the PR back (see register)."""
+        for source, head in reject:
+            issue = f"repos/{self.repository}/issues/{source}"
+            try:
+                github.rest("POST", f"{issue}/comments",
+                            body=dict(body=returned_note(number, record["base"], head, check, tests)))
+                github.rest("POST", f"{issue}/labels", body=dict(labels=[RETURNED]))
+            except (github.GitHubError, OSError, ValueError):
+                print(f"Could not return #{source} to its author; its rejection still holds.", flush=True)
+                continue
+            print(f"Returned #{source} to its author with the {RETURNED} label.", flush=True)
 
     def wait_reason(self, number, record, reason):
         # Preserve the batch start across process restarts. Each source's exact

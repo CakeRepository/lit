@@ -127,6 +127,14 @@ class IntakeCLI(unittest.TestCase):
         lock = git(self.remote, "commit-tree", tree, "-p", parent, "-m", json.dumps(record))
         git(self.remote, "update-ref", ref, lock)
 
+    def mutations(self, side):
+        return json.loads((side / "intake-mutations.json").read_text())
+
+    def returned(self, n):
+        """The fixture replies for sending source n back to its author."""
+        for leaf in ("comments", "labels"):
+            self.rules.append(dict(method="POST", path=f"/repos/{REPO}/issues/{n}/{leaf}", reply={}))
+
     def refs(self, side, prefix):
         return git(side / "intake-remote.git", "for-each-ref", "--format=%(refname) %(objectname)", prefix)
 
@@ -193,7 +201,12 @@ class IntakeCLI(unittest.TestCase):
         self.pulls([first])
         self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
         self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr="pr1", head=head1))
+        # The new push takes the PR back: the label lit put on it comes off.
+        self.rules.append(dict(method="DELETE", path=f"/repos/{REPO}/issues/1/labels/lit-returned",
+                               status=404, reply=dict(message="Label does not exist")))
         side = self.parity("--original-prs-only", "tick")
+        self.assertIn(dict(method="DELETE", path=f"/repos/{REPO}/issues/1/labels/lit-returned", body=None),
+                      self.mutations(side))
         self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
         self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/prior-rejections/{previous} {previous}")
 
@@ -521,6 +534,7 @@ class IntakeCLI(unittest.TestCase):
             archive.writestr("suite/result.json", json.dumps(dict(job="suite", failed_reads={
                 "test_2": dict(tracked=["feature-2"], absent=[], listings=[])})))
         self.rules.append(dict(method="GET", path="/" + zip_path, file="failed.zip"))
+        self.returned(2)
         side = self.parity("--max-batch", "auto", "drain", "--no-wait")
         remote = side / "intake-remote.git"
         next_batch = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
@@ -537,3 +551,59 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(next_batch["members"], [self.members[0]])
         self.assertEqual(next_batch["tip"], first)
         self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/lit/ready"), "refs/heads/lit/ready/1")
+        # The source blame named goes back to its author with the main commit, check and test.
+        head2 = self.members[1][1]
+        sent = [m for m in self.mutations(side) if m["path"].startswith(f"/repos/{REPO}/issues/2/")]
+        check = "`required`" if early else f"`{CONTEXT}`"
+        self.assertEqual(sent, [
+            dict(method="POST", path=f"/repos/{REPO}/issues/2/comments", body=dict(body=(
+                "lit sent this PR back. Batch #77 failed with this PR in it, and lit keeps this head "
+                "out of its batches until you push a fix.\n\n"
+                f"- Main commit it failed against: `{self.base}`\n"
+                f"- This PR's head: `{head2}`\n"
+                f"- Failed check: {check}\n"
+                "- Failing tests: `test_2`\n\n"
+                "Push a fix to this branch and lit takes the PR back on its next pass and removes the "
+                "`lit-returned` label.\n"))),
+            dict(method="POST", path=f"/repos/{REPO}/issues/2/labels", body=dict(labels=["lit-returned"])),
+        ])
+
+    def test_a_pr_that_fails_alone_goes_back_to_its_author_with_its_failing_test(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        n, head = self.members[0]
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=n, head=head, author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            solo, _ = Engine(repo, self.root / "solo").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{solo}", solo)
+        git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.lock(dict(base=self.base, tip=solo, members=[[n, head]], remaining=[], started=WHEN), parent=solo)
+        self.prs[78] = self.pr(78, solo)
+        self.prs[78]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "FAILURE"
+        self.pulls([n])
+        self.pulls([78])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=78, state="OPEN", headRefOid=solo, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        # No merge group ran, so the receipts come from the run behind the red PR status (123).
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[]))
+        zip_path = f"repos/{REPO}/actions/artifacts/212/zip"
+        self.get("actions/runs/123/artifacts?per_page=100&page=1", dict(artifacts=[
+            dict(name="lit-tests", expired=False, archive_download_url=zip_path)]))
+        with ZipFile(self.root / "solo.zip", "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("suite/result.json", json.dumps(dict(job="suite", failed_reads={
+                "test_1": dict(tracked=["feature-1"], absent=[], listings=[])})))
+        self.rules.append(dict(method="GET", path="/" + zip_path, file="solo.zip"))
+        self.returned(n)
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/{n} {head}")
+        comment, label = [m for m in self.mutations(side) if m["path"].startswith(f"/repos/{REPO}/issues/")]
+        self.assertEqual(comment["path"], f"/repos/{REPO}/issues/{n}/comments")
+        self.assertIn("Batch #78 failed with this PR in it", comment["body"]["body"])
+        self.assertIn(f"- Main commit it failed against: `{self.base}`\n", comment["body"]["body"])
+        self.assertIn(f"- Failed check: `{CONTEXT}`\n", comment["body"]["body"])
+        self.assertIn("- Failing tests: `test_1`\n", comment["body"]["body"])
+        self.assertEqual(label, dict(method="POST", path=f"/repos/{REPO}/issues/{n}/labels",
+                                     body=dict(labels=["lit-returned"])))

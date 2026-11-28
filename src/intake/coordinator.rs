@@ -409,7 +409,7 @@ impl Intake<'_> {
                         Ok(Some(name)) => {
                             let age = seconds(row.field("started")?.string()?, &now()?)?;
                             println!("Batch #{n}: required check {name} failed on {group} after {age}s; splitting.");
-                            let (remove, pending, why) =
+                            let (remove, pending, why, tests) =
                                 self.blame(n, row, &m, None, Some(group), remaining)?;
                             println!("Batch #{n}: {why}");
                             self.close_rejecting(
@@ -419,6 +419,7 @@ impl Intake<'_> {
                                 pending,
                                 &remove,
                             )?;
+                            self.return_to_authors(n, row, &remove, Some(name.as_str()), &tests)?;
                             return Ok(true);
                         }
                         Err(e) => println!("Could not read required queue checks: {e}"),
@@ -479,8 +480,11 @@ impl Intake<'_> {
                 .unwrap_or("failed_checks");
             println!("Batch #{n} left admission: {reason}");
             log_round(row, now().ok().as_deref(), false);
+            // A red PR status names the check that failed; a queue removal does not.
+            let check = red.then_some(self.src.context);
             if reason == "failed_checks" && m.len() > 1 {
-                let (remove, pending, why) = self.blame(n, row, &m, trusted, None, remaining)?;
+                let (remove, pending, why, tests) =
+                    self.blame(n, row, &m, trusted, None, remaining)?;
                 println!("Batch #{n}: {why}");
                 self.close_rejecting(
                     lock,
@@ -489,6 +493,7 @@ impl Intake<'_> {
                     pending,
                     &remove,
                 )?;
+                self.return_to_authors(n, row, &remove, check, &tests)?;
             } else {
                 let next = if reason == "failed_checks" {
                     split::counted(row, m.len(), m.len())?
@@ -500,7 +505,13 @@ impl Intake<'_> {
                 } else {
                     &[]
                 };
+                let tests: Vec<String> = if reason == "failed_checks" {
+                    self.failed_reads(n, trusted, None).into_keys().collect()
+                } else {
+                    vec![]
+                };
                 self.close_rejecting(lock, &next, &m, remaining, reject)?;
+                self.return_to_authors(n, row, reject, check, &tests)?;
             }
             return Ok(true);
         }
@@ -518,6 +529,42 @@ impl Intake<'_> {
                 status.unwrap_or("pending")
             ),
         )
+    }
+    /// Tells each source in `reject` that batch `n` failed with it and sends it back to its
+    /// author: one comment naming the main commit, the failing check and the failing tests,
+    /// and the `lit-returned` label. A new push takes the PR back (see `register`).
+    fn return_to_authors(
+        &self,
+        n: u64,
+        row: &Value,
+        reject: &[Member],
+        check: Option<&str>,
+        tests: &[String],
+    ) -> Result<()> {
+        let base = row.field("base")?.string()?;
+        for (source, head) in reject {
+            let issue = format!("repos/{}/issues/{source}", self.src.repository);
+            let body = returned_note(n, base, head, check, tests);
+            let sent = self
+                .src
+                .client
+                .post(
+                    &format!("{issue}/comments"),
+                    object([("body", Value::String(body))]),
+                )
+                .and_then(|_| {
+                    self.src.client.post(
+                        &format!("{issue}/labels"),
+                        object([("labels", Value::Array(vec![RETURNED.into()]))]),
+                    )
+                });
+            if sent.is_ok() {
+                println!("Returned #{source} to its author with the {RETURNED} label.");
+            } else {
+                println!("Could not return #{source} to its author; its rejection still holds.");
+            }
+        }
+        Ok(())
     }
     pub(super) fn tick(&mut self, label: &str) -> Result<()> {
         let rows = self.src.client.pages(&format!(
@@ -810,8 +857,71 @@ impl Intake<'_> {
     }
 }
 
+/// The label lit puts on a PR it sends back, and takes off when a new push readmits it.
+pub(super) const RETURNED: &str = "lit-returned";
+const NAMED_TESTS: usize = 10;
+
+/// The comment that sends a failed source back to its author.
+pub(super) fn returned_note(
+    batch: u64,
+    base: &str,
+    head: &str,
+    check: Option<&str>,
+    tests: &[String],
+) -> String {
+    let check = check.map_or_else(
+        || "a required check; see the batch's checks".to_owned(),
+        |c| format!("`{c}`"),
+    );
+    let tests = if tests.is_empty() {
+        "lit found no test receipts; see the batch's checks".to_owned()
+    } else {
+        let mut named = tests
+            .iter()
+            .take(NAMED_TESTS)
+            .map(|t| format!("`{t}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if tests.len() > NAMED_TESTS {
+            named.push_str(&format!(" and {} more", tests.len() - NAMED_TESTS));
+        }
+        named
+    };
+    format!(
+        "lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head out of its batches until you push a fix.\n\n\
+         - Main commit it failed against: `{base}`\n\
+         - This PR's head: `{head}`\n\
+         - Failed check: {check}\n\
+         - Failing tests: {tests}\n\n\
+         Push a fix to this branch and lit takes the PR back on its next pass and removes the `{RETURNED}` label.\n"
+    )
+}
+
 fn pause(seconds: u64) {
     if crate::parity::epoch().is_none() {
         std::thread::sleep(Duration::from_secs(seconds));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_note_names_the_main_commit_check_and_tests() {
+        let (base, head) = ("b".repeat(40), "a".repeat(40));
+        let tests: Vec<String> = (0..12).map(|i| format!("t{i}")).collect();
+        let note = returned_note(5, &base, &head, Some("suite"), &tests);
+        assert!(note.starts_with("lit sent this PR back. Batch #5 failed with this PR in it, and lit keeps this head out of its batches until you push a fix.\n\n"));
+        assert!(note.contains(&format!("- Main commit it failed against: `{base}`\n")));
+        assert!(note.contains(&format!("- This PR's head: `{head}`\n")));
+        assert!(note.contains("- Failed check: `suite`\n"));
+        assert!(note.contains("`t9` and 2 more\n"));
+        assert!(!note.contains("`t10`"));
+        assert!(note.ends_with("removes the `lit-returned` label.\n"));
+        let bare = returned_note(5, &base, &head, None, &[]);
+        assert!(bare.contains("- Failed check: a required check; see the batch's checks\n"));
+        assert!(
+            bare.contains("- Failing tests: lit found no test receipts; see the batch's checks\n")
+        );
     }
 }
