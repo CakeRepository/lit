@@ -2,8 +2,8 @@
 #
 # Why: a self-hosted runner deletes and re-downloads its _work/_actions folder before each job. In a container
 # job lit runs as root, while that folder belongs to the runner's own user. Any file lit leaves there is
-# root-owned, the runner can't delete it, and every later job on that runner fails at "Set up job" (FlowRMM,
-# Nov 25 2026: root-owned __pycache__ broke all three orchestrator runners).
+# root-owned, the runner can't delete it, and every later job on that runner fails at "Set up job" (Nov 25
+# 2026: root-owned __pycache__ broke all three orchestrator runners of a repository using lit).
 #
 # What it does:
 #   - tells Python to write no bytecode, in lit and in every Python process lit starts;

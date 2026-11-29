@@ -4,7 +4,7 @@
 # A GitHub container job runs as root over folders that the runner's user owns
 # on the host. Anything root leaves there cannot be removed by the runner, and
 # the next job on that runner fails before it starts (Nov 25, 2026: Python's
-# __pycache__ in the lit action's folder stopped every FlowRMM runner).
+# __pycache__ in the lit action's folder stopped every runner of a repository using lit).
 #
 # This runs lit as root over a folder the current user owns, the same way, and
 # fails if lit leaves anything there that only root can remove. It first checks

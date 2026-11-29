@@ -83,13 +83,13 @@ jobs:
         run: cargo test --locked
         shell: bash
   action-hygiene:
-    # Runs lit's actions the way FlowRMM's container jobs do: as root, over folders that belong to the
+    # Runs lit's actions the way a downstream repository's container jobs do: as root, over folders that belong to the
     # runner's user. Fails if lit leaves anything the runner's user couldn't delete, which is what broke
-    # every FlowRMM orchestrator runner on Nov 25 2026.
+    # every orchestrator runner of the first repository using lit on Nov 25 2026.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     container:
-      # The image FlowRMM's lit batcher job uses.
+      # The image that repository's lit batcher job uses.
       image: mirror.gcr.io/library/python:3.13-trixie@sha256:9ffe84122ce74ebdffe2e0e6b946c9dd95d0bf3463f6eb1006b4dc6fefe36d01
       options: --security-opt=no-new-privileges
     defaults:

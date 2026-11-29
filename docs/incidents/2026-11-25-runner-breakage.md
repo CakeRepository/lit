@@ -1,17 +1,18 @@
-# Nov 25 2026: lit's batcher left FlowRMM's orchestrator runners unable to start jobs
+# Nov 25 2026: lit's batcher left a user's orchestrator runners unable to start jobs
 
 ## What broke
 
-FlowRMM runs lit's batcher action (`CakeRepository/lit/actions/batcher`) in a container job
-(`python:3.13-trixie`) on its self-hosted orchestrator runners. A container job runs its steps as root, while
+The first repository that lands through lit, a private one, runs lit's batcher action
+(`CakeRepository/lit/actions/batcher`) in a container job (`python:3.13-trixie`) on its self-hosted
+orchestrator runners. A container job runs its steps as root, while
 the runner downloads the action into `_work/_actions/CakeRepository/lit/<sha>` as its own, non-root user.
 
 At lit 82516cc the action ran `python3 -c 'from concurrent_merge.cli import main ...'` from that folder.
 Importing lit wrote `concurrent_merge/__pycache__/*.pyc` into it, owned by root. Before its next job the runner
 deletes and re-downloads `_work/_actions`; it could not delete root-owned files, so every later job on that
-runner failed at Set up job with access denied. The batcher's first successful passes broke flowrmm-orch-03
-(21:24 UTC), orch-02 (21:31) and orch-01 (21:44), which stalled every FlowRMM PR whose checks need an
-orchestrator, including the fix itself (FlowRMM #2914), until the folders were deleted by hand as root.
+runner failed at Set up job with access denied. The batcher's first successful passes broke its three
+orchestrator runners in turn (21:24, 21:31 and 21:44 UTC), which stalled every PR there whose checks need an
+orchestrator, including the fix itself, until the folders were deleted by hand as root.
 
 ## Why lit's own CI didn't catch it
 
@@ -41,5 +42,5 @@ The new test (`tests/test_action_hygiene.py`) fails on e3f34cb too:
 - `tests/test_action_hygiene.py` runs each action's own step script from its `action.yml` over a copy of lit
   that belongs to another user, and fails if the folder changes or anything is left the runner's user couldn't
   delete. It fails on 82516cc and e3f34cb and passes now.
-- The `action-hygiene` CI job runs those tests as root in FlowRMM's own batcher image, then runs both actions
+- The `action-hygiene` CI job runs those tests as root in the same image that repository's batcher job uses, then runs both actions
   through GitHub's composite runner over a checkout owned by uid 1001 and fails on any root-owned leftover.

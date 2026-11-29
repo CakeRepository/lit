@@ -2,12 +2,12 @@
 
 A self-hosted runner deletes its _work/_actions folder before each job. If lit leaves a file in its own action
 checkout, or leaves one the runner's user doesn't own, every later job on that runner fails at Set up job. That
-broke all three FlowRMM orchestrator runners on Nov 25 2026: the batcher ran as root in a container job and
+broke all three orchestrator runners of a repository using lit on Nov 25 2026: the batcher ran as root in a container job and
 importing lit wrote root-owned __pycache__ into the action folder.
 
 These tests copy lit into a scratch "action folder", run each action's own step script from its action.yml
 with the environment a runner gives it, and compare the folder before and after. When the tests run as root
-(lit's CI runs them in a container, like FlowRMM's jobs), the folders belong to another user first, so they
+(lit's CI runs them in a container, like that repository's jobs), the folders belong to another user first, so they
 also prove that nothing is left that the runner's user couldn't remove.
 """
 
