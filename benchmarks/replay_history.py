@@ -1,12 +1,13 @@
 """Replay a repository's real merged PRs through lit and check lit gets the tree main actually got.
 
-Run as python -m benchmarks.replay_history BARE_REPO [--branch main] [--merges 100] [--sizes 2,5,10,25].
+Run as python -m benchmarks.replay_history BARE_REPO [--branch main] [--merges 100] [--sizes 2,5,10,25] [--lit BINARY].
 
 Every first-parent merge commit "Merge pull request #N" on the branch has the PR's head as its second parent.
 For each window of consecutive merges, lit batches those heads on the commit before the first one, exactly as
 if they had all been ready at once, and the result must be the tree the branch had after the last of them.
 A different tree means lit merged real changes differently from how they really landed. Nothing is pushed and
-no test runs: the test command is `true`, so a shallow copy is enough.
+no test runs: the test command is `true`, so a shallow copy is enough. --lit runs a lit binary, such as a
+release download or target/release/lit, in place of the Python reference in this checkout.
 """
 
 import argparse
@@ -43,7 +44,7 @@ def merges(repo, branch, count):
     return rows
 
 
-def replay(repo, window, scratch):
+def replay(repo, window, scratch, lit=None):
     queue = Path(scratch) / "queue.json"
     state = Path(scratch) / "state"
     shutil.rmtree(state, ignore_errors=True)
@@ -51,11 +52,13 @@ def replay(repo, window, scratch):
         "repository": "replay/replay", "branch": "main", "base": window[0]["base"],
         "changes": [{"number": r["number"], "author": "replay", "head": r["head"]} for r in window],
     }))
+    command = [lit] if lit else [
+        sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "from concurrent_merge.cli import main; sys.exit(main())", LIT,
+    ]
     started = perf_counter()
     subprocess.run(
-        [sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv.pop(1)); "
-         "from concurrent_merge.cli import main; sys.exit(main())", LIT,
-         "run", str(queue), "--repo", repo, "--state", str(state), "--test", "true"],
+        [*command, "run", str(queue), "--repo", repo, "--state", str(state), "--test", "true"],
         capture_output=True, text=True,
     )
     seconds = perf_counter() - started
@@ -79,6 +82,7 @@ def main(argv=None):
     parser.add_argument("--merges", type=int, default=100)
     parser.add_argument("--sizes", default="2,5,10,25")
     parser.add_argument("--out")
+    parser.add_argument("--lit", help="lit binary to run instead of the Python reference")
     args = parser.parse_args(argv)
     rows = merges(args.repo, args.branch, args.merges)
     for a, b in zip(rows, rows[1:]):
@@ -89,7 +93,7 @@ def main(argv=None):
         for size in map(int, args.sizes.split(",")):
             step = 1 if size == 2 else size
             for i in range(0, len(rows) - size + 1, step):
-                results.append(dict(size=size, **replay(args.repo, rows[i:i + size], scratch)))
+                results.append(dict(size=size, **replay(args.repo, rows[i:i + size], scratch, args.lit)))
                 print(json.dumps(results[-1]), flush=True)
     for size in sorted({r["size"] for r in results}):
         rs = [r for r in results if r["size"] == size]
