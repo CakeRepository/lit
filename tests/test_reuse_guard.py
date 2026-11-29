@@ -1,6 +1,6 @@
 """lit must not lose every record to one run-specific variable, and must flag a run that reuses nothing.
 
-A FlowRMM run started ignoring a new variable that held an absolute path. Records written before then still
+A run in a repository using lit started ignoring a new variable that held an absolute path. Records written before then still
 held it, and only the record's own ignore list was applied, so nearly every file reran on every run until
 someone noticed by hand.
 """
