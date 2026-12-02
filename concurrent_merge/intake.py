@@ -463,7 +463,7 @@ class Intake:
                 )
         return record
 
-    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False, isolated_sibling=False, guard=()):
+    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False, isolated_sibling=False, guard=(), successor_of=None):
         self.fetch_commits([refs[self.target]])
         members = manifest(self.repo, batch_name(base, tip), tip, refs[self.target])
         green = verify_sources(self.repository, self.branch, members, self.context)
@@ -484,6 +484,8 @@ class Intake:
             record["isolating"] = True
         if isolated_sibling:
             record["isolated_sibling"] = True
+        if successor_of is not None:
+            record["successor_of"] = successor_of
         # A single source is a one-member batch too: its batch PR runs the full suites on the exact
         # tree the queue will build, and the queue group reuses that run while main has not moved.
         # (A record marked "individual" by an older coordinator still advances on the original PR.)
@@ -723,9 +725,10 @@ class Intake:
     def advance(self, refs, lock, record):
         if record.get("individual"):
             return self.advance_individual(refs, lock, record)
-        progress = self.direct(refs, lock, record)
-        if progress is not None:
-            return progress
+        if "successor_of" not in record:
+            progress = self.direct(refs, lock, record)
+            if progress is not None:
+                return progress
         try:
             row = self.batch_pr(record)
         except Ineligible as error:
@@ -739,6 +742,8 @@ class Intake:
             return True
         number, tip = row["number"], record["tip"]
         if row["state"] == "MERGED":
+            if self.staged_after(record):
+                return False  # Account for both landings in queue order after promotion.
             self.fetch_commits([refs[self.target]])
             self.repo.run("merge-base", "--is-ancestor", tip, refs[self.target])
             print(
@@ -788,7 +793,7 @@ class Intake:
         if pr["isInMergeQueue"]:
             entry = pr.get("mergeQueueEntry") or {}
             group = (entry.get("headCommit") or {}).get("oid")
-            if len(record["members"]) > 1 and entry.get("position") == 1 and group:
+            if not self.staged_after(record) and len(record["members"]) > 1 and entry.get("position") == 1 and group:
                 try:
                     failed = failed_queue_check(self.repository, number, tip, group)
                 except (RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -803,6 +808,12 @@ class Intake:
                                     **(dict(reject=remove) if remove else {}))
                     self.return_to_authors(number, record, remove, failed, tests)
                     return True
+            if group and not record.get("isolating") and not record["remaining"]:
+                try:
+                    if self.start_successor(refs, lock, record, number):
+                        return True
+                except Ineligible as why:
+                    print(f"Parallel lane held: {why}", flush=True)
             detail = (
                 f"protected group {group[:12]} assigned"
                 if group
@@ -814,6 +825,8 @@ class Intake:
                 f"native queue {entry.get('state')}, position {entry.get('position')}, {detail}",
             )
         if pr["mergeStateStatus"] == "DIRTY":
+            if self.staged_after(record):
+                return self.wait_reason(number, record, "waiting for predecessor settlement before recollecting a conflict")
             print(
                 f"Batch #{number} conflicts with current main; recollecting.",
                 flush=True,
@@ -831,21 +844,30 @@ class Intake:
         status = trusted.get("state")
         removal = removed[-1] if removed else None
         reason = removal["reason"] if removal else None
+        red = status in ("FAILURE", "ERROR")
+        green = status == "SUCCESS" and pr["mergeStateStatus"] == "CLEAN" and pr["reviewDecision"] in (None, "APPROVED")
+        if self.staged_after(record) and (removal or red):
+            return self.wait_reason(number, record, "waiting for predecessor settlement before handling a failed admission")
+        if "successor_of" in record and reason == "failed_checks" and not red:
+            if "confirm_removal" not in record:
+                updated = dict(record, confirm_removal=removal["id"])
+                self.push([(self.active, lock, self.record(updated, lock))])
+                return True
+            if record["confirm_removal"] == removal["id"]:
+                if green:
+                    return self.admit_checked(refs, lock, record, pr, None)
+                return self.wait_reason(number, record, "waiting to confirm the failed group after promotion")
         # A conflicting predecessor may itself fail and leave. That rejection
         # contains no failed test from this batch. Keep its existing green PR.
-        if reason == "merge_conflict" and status not in ("FAILURE", "ERROR"):
-            if (
-                status == "SUCCESS"
-                and pr["mergeStateStatus"] == "CLEAN"
-                and pr["reviewDecision"] in (None, "APPROVED")
-            ):
+        if reason == "merge_conflict" and not red:
+            if green:
                 return self.admit_checked(refs, lock, record, pr, removal)
             return self.wait_reason(
                 number,
                 record,
                 "rechecking the existing batch after a native merge conflict",
             )
-        if removed or status in ("FAILURE", "ERROR"):
+        if removed or red:
             if reason in (None, "merge_conflict"):
                 reason = "failed_checks"
             members = record["members"]
@@ -877,14 +899,11 @@ class Intake:
                 if rejected:
                     self.return_to_authors(number, record, members, check, tests)
             return True
-        if (
-            status == "SUCCESS"
-            and pr["mergeStateStatus"] == "CLEAN"
-            and pr["reviewDecision"] in (None, "APPROVED")
-        ):
-            progress = self.direct_batch(refs, lock, record, pr)
-            if progress is not None:
-                return progress
+        if green:
+            if "successor_of" not in record:
+                progress = self.direct_batch(refs, lock, record, pr)
+                if progress is not None:
+                    return progress
             return self.admit_checked(refs, lock, record, pr, None)
         return self.wait_reason(
             number,
@@ -1101,7 +1120,7 @@ class Intake:
         owner, name = self.repository.split("/")
         queue = graphql(
             """query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){
-              mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number} headCommit{oid}}}}}}""",
+              mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number headRefOid} headCommit{oid}}}}}}""",
             dict(o=owner, r=name, b=self.branch),
         )["repository"]["mergeQueue"]
         if queue is None:
@@ -1138,6 +1157,9 @@ class Intake:
     def admit_checked(self, refs, lock, record, pr, removal):
         number, tip = pr["number"], record["tip"]
         predecessor = self.queue_boundary()
+        expected = self.staged_after(record)
+        if expected and (not predecessor or predecessor["pullRequest"] != expected or not (predecessor.get("headCommit") or {}).get("oid")):
+            return self.wait_reason(number, record, f"waiting for native predecessor #{expected['number']}")
         if predecessor and self.preview_conflict(predecessor, tip):
             return self.wait_reason(
                 number,
@@ -1284,9 +1306,45 @@ class Intake:
             return True
         return False
 
-    def advance_parallel(self, refs, parallel, lock):
+    def staged_after(self, record):
+        if self.active.startswith("refs/heads/lit/parallel/"):
+            return record.get("successor_of")
+
+    def start_successor(self, refs, lock, record, number):
+        parallel = "refs/heads/lit/parallel/" + self.branch
+        if self.active == parallel or parallel in refs:
+            return False
+        held = {n for n, _ in record["members"]}
+        fresh = sorted((int(m[1]), h) for r, h in refs.items()
+                       if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r)) and int(m[1]) not in held)
+        prepared = (
+            self.assemble(refs, fresh, batch_limit(self.max_batch, record), f"behind native PR #{number}; {limit_note(self.max_batch, record)}")
+            if fresh else None
+        )
+        if not prepared:
+            return False
+        primary, self.active = self.active, parallel
+        try:
+            previous = dict(headRefOid=record["tip"], number=number)
+            self.claim(refs, *prepared, successor_of=previous, guard=[(primary, lock, self.record(record, lock))])
+        finally:
+            self.active = primary
+        print(f"Prepared batch {prepared[1][:12]} behind native PR #{number}.", flush=True)
+        return True
+
+    def advance_parallel(self, refs, parallel, lock, primary_lock, primary_record):
         record = self.state(lock)
-        if len(record["members"]) != 1 or record["remaining"]:
+        if "successor_of" in record and "tip" not in primary_record:
+            pending = primary_record.get("remaining")
+            if pending:
+                record = dict(record, remaining=pending, fresh=True)
+                if "closing" in record:
+                    record["closing"] = dict(record["closing"], pending=pending)
+            if "red" in primary_record:
+                record = dict(record, red=primary_record["red"])
+            self.push([(self.active, primary_lock, self.record(record, lock)), (parallel, lock, "")])
+            return True
+        if ("successor_of" not in record and len(record["members"]) != 1) or record["remaining"]:
             raise Ineligible("Invalid parallel singleton record")
         primary, limit = self.active, self.max_batch
         self.active, self.max_batch = parallel, 1
@@ -1307,7 +1365,7 @@ class Intake:
                 raise Ineligible("A parallel wrapper is active. Withdraw its admission before submitting originals.")
             if companion:
                 try:
-                    if self.advance_parallel(refs, parallel, companion):
+                    if self.advance_parallel(refs, parallel, companion, lock, record):
                         continue
                 except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as why:
                     print(f"Parallel lane held: {why}", flush=True)

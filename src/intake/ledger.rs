@@ -417,7 +417,7 @@ impl Intake<'_> {
         tip: &str,
         remaining: Vec<Value>,
         red: Option<&Value>,
-        round: Option<&str>,
+        field: Option<(&str, Value)>,
     ) -> Result<Vec<Edit>> {
         let target = refs.get(&self.target).ok_or("Missing target branch")?;
         self.fetch([target.as_str()])?;
@@ -435,8 +435,8 @@ impl Intake<'_> {
         if let Some(red) = red.filter(|r| r.truthy()) {
             row = with(&row, "red", red.clone())?;
         }
-        if let Some(kind) = round {
-            row = with(&row, kind, Value::Bool(true))?;
+        if let Some((name, value)) = field {
+            row = with(&row, name, value)?;
         }
         let next = self.record(&row, tip)?;
         Ok(vec![

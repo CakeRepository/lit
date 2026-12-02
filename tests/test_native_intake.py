@@ -294,6 +294,109 @@ class IntakeCLI(unittest.TestCase):
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
         self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN))
 
+    def prepare_pipeline(self, *, replace_tail=False, create=True):
+        self.pinned_batch()
+        fresh = [self.extra_pr(n) for n in (3, 4)]
+        for n, head in fresh:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+            self.full_suite(n)
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=n, head=h, author="dev") for n, h in fresh])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "next").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        self.prs[78] = self.pr(78, tip)
+        self.full_suite(78)
+        self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1, state="AWAITING_CHECKS", headCommit=dict(oid=self.tip)))
+        self.gql("LitQueueChecks", dict(repository=dict(pullRequest=self.prs[77])))
+        self.pipeline_pulls(tip, create=create)
+        tail = dict(pullRequest=dict(number=77, headRefOid=self.base if replace_tail else self.tip), headCommit=dict(oid=self.tip))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[tail])))))
+        if not replace_tail:
+            self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr="pr78", head=tip))
+        return tip, fresh
+
+    def pipeline_pulls(self, tip, *, create=False, previous="OPEN", removed=None, following="OPEN"):
+        for numbers in ([1, 2], [3, 4], [77], [78]):
+            self.pulls(numbers)
+        for n, head, state in [(77, self.tip, previous), (78, tip, following)]:
+            branch = f"codex/ci/lit-v1/{self.base}/{head}"
+            pr = dict(number=n, state=state, headRefOid=head, isCrossRepository=False, url="fixture", mergedAt=WHEN)
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[pr]))),
+                     dict(owner="owner", name="repo", base="main", head=branch))
+            if create and n == 78:
+                prior = self.rules[-1]
+                prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+                self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+                self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=removed or [])))))
+
+    def resume_from(self, side):
+        previous_remote = self.root / ("saved-" + side.parent.name)
+        self.remote.rename(previous_remote)
+        shutil.copytree(side / "intake-remote.git", self.remote)
+        self.rules.clear()
+
+    def test_healthy_successor_enters_the_native_queue_before_its_predecessor_lands(self):
+        tip, fresh = self.prepare_pipeline()
+        for n, head in fresh:
+            git(self.remote, "update-ref", "-d", f"refs/heads/lit/ready/{n}", head)
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n, _ in fresh])
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "tick")
+        staged = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
+        self.assertEqual(staged["members"], fresh)
+        self.assertEqual(staged["successor_of"], dict(number=77, headRefOid=self.tip))
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "main"), self.base)
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+        self.assertIn("createPullRequest", json.dumps(self.mutations(side)))
+
+        self.resume_from(side)
+        git(self.remote, "update-ref", "refs/heads/main", self.tip)
+        self.prs[78].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1, headCommit=dict(oid=tip)))
+        self.pipeline_pulls(tip, previous="MERGED")
+        self.gql("LitQueueChecks", dict(repository=dict(pullRequest=self.prs[78])))
+        side = self.parity("--direct-context", "full", "drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        current = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(current["tip"], tip)
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 2)
+        self.resume_from(side)
+        tree = git(self.remote, "merge-tree", "--write-tree", self.tip, tip)
+        landed = git(self.remote, "commit-tree", tree, "-p", self.tip, "-p", tip, "-m", "protected group")
+        git(self.remote, "update-ref", "refs/heads/main", landed)
+        self.pipeline_pulls(tip, previous="MERGED", following="MERGED")
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    def test_replaced_predecessor_holds_green_successor_and_a_withdrawal_closes_it(self):
+        tip, _ = self.prepare_pipeline(replace_tail=True)
+        side = self.parity("drain", "--no-wait")
+        self.assertNotIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+        self.resume_from(side)
+        self.prs[3]["reviewDecision"] = "CHANGES_REQUESTED"
+        self.pipeline_pulls(tip)
+        self.gql("LitQueueChecks", dict(repository=dict(pullRequest=self.prs[77])))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
+        # Only the changed source remains pinned for recollection in this pass.
+        git(self.remote, "update-ref", "-d", "refs/heads/lit/ready/4")
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        self.assertIn("/pulls/78", json.dumps(self.mutations(side)))
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+
+    def test_promoted_successor_rechecks_a_speculative_failure_before_returning_sources(self):
+        tip, fresh = self.prepare_pipeline()
+        side = self.parity("drain", "--no-wait")
+        self.resume_from(side)
+        self.pipeline_pulls(tip, previous="CLOSED", removed=[dict(id="old-ejection", reason="failed_checks")])
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr="pr78", head=tip))
+        side = self.parity("--direct-context", "full", "drain", "--no-wait")
+        current = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual((current["members"], current["confirm_removal"]), (fresh, "old-ejection"))
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+
     def test_a_batch_whose_prs_passed_the_full_suite_lands_on_main_itself(self):
         self.pinned_batch()
         self.full_suite(1)

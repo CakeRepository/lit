@@ -210,7 +210,7 @@ impl Intake<'_> {
         let n = pr.field("number")?.number()?;
         let tip = row.field("tip")?.string()?;
         let (o, r) = self.src.repository.split_once('/').unwrap();
-        let queue=self.src.query("query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number} headCommit{oid}}}}}}",object([("o",o.into()),("r",r.into()),("b",self.src.branch.into())]))?;
+        let queue=self.src.query("query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number headRefOid} headCommit{oid}}}}}}",object([("o",o.into()),("r",r.into()),("b",self.src.branch.into())]))?;
         let queue = queue.field("repository")?.field("mergeQueue")?;
         if queue == &Value::Null {
             return Err(hold("The protected merge queue is unavailable"));
@@ -219,6 +219,20 @@ impl Intake<'_> {
         let predhead = predecessor
             .and_then(|p| p.get("headCommit"))
             .and_then(|p| string(p, "oid"));
+        if let Some(expected) = self.staged_after(row) {
+            if predhead.is_none()
+                || predecessor.and_then(|p| p.get("pullRequest")) != Some(expected)
+            {
+                return self.wait_reason(
+                    n,
+                    row,
+                    format!(
+                        "waiting for native predecessor #{}",
+                        expected.field("number")?.number()?
+                    ),
+                );
+            }
+        }
         if let (Some(pred), Some(h)) = (predecessor, predhead) {
             if !self
                 .preview
@@ -317,8 +331,10 @@ impl Intake<'_> {
             self.finish(refs, lock, row, &m, remaining)?;
             return Ok(true);
         }
-        if let Some(progress) = self.direct(refs, lock, row, &m, &remaining)? {
-            return Ok(progress);
+        if row.get("successor_of").is_none() {
+            if let Some(progress) = self.direct(refs, lock, row, &m, &remaining)? {
+                return Ok(progress);
+            }
         }
         let batch = match self.batch_pr(row) {
             Ok(v) => v,
@@ -332,6 +348,9 @@ impl Intake<'_> {
         let n = batch.field("number")?.number()?;
         let tip = row.field("tip")?.string()?;
         if string(&batch, "state") == Some("MERGED") {
+            if self.staged_after(row).is_some() {
+                return Ok(false); // Account for both landings in queue order after promotion.
+            }
             let target = refs.get(&self.target).ok_or("Missing target")?;
             self.fetch([target.as_str()])?;
             if !self.repo.ancestor(tip, target)? {
@@ -405,7 +424,10 @@ impl Intake<'_> {
         }
         if pr.field("isInMergeQueue")?.boolean()? {
             let entry = pr.get("mergeQueueEntry").unwrap_or(&Value::Null);
-            if m.len() > 1 && entry.get("position").and_then(|p| p.number().ok()) == Some(1) {
+            if self.staged_after(row).is_none()
+                && m.len() > 1
+                && entry.get("position").and_then(|p| p.number().ok()) == Some(1)
+            {
                 if let Some(group) = entry.get("headCommit").and_then(|c| string(c, "oid")) {
                     match self.src.failed_queue_check(n, tip, group) {
                         Ok(Some(name)) => {
@@ -427,6 +449,20 @@ impl Intake<'_> {
                         Err(e) => println!("Could not read required queue checks: {e}"),
                         Ok(None) => (),
                     }
+                }
+            }
+            if entry
+                .get("headCommit")
+                .and_then(|c| string(c, "oid"))
+                .is_some()
+                && !row.get("isolating").is_some_and(Value::truthy)
+                && remaining.is_empty()
+            {
+                match self.start_successor(refs, lock, row, n, &m) {
+                    Ok(true) => return Ok(true),
+                    Err(Error::Hold(why)) => println!("Parallel lane held: {why}"),
+                    Err(e) => return Err(e),
+                    Ok(false) => (),
                 }
             }
             let detail = entry
@@ -453,6 +489,13 @@ impl Intake<'_> {
         }
         let merge = pr.field("mergeStateStatus")?.string()?;
         if merge == "DIRTY" {
+            if self.staged_after(row).is_some() {
+                return self.wait_reason(
+                    n,
+                    row,
+                    "waiting for predecessor settlement before recollecting a conflict".into(),
+                );
+            }
             println!("Batch #{n} conflicts with current main; recollecting.");
             self.close_later(lock, row, &[], remaining)?;
             return Ok(true);
@@ -466,6 +509,32 @@ impl Intake<'_> {
         let reason = removal.and_then(|r| string(r, "reason"));
         let red = matches!(status, Some("FAILURE" | "ERROR"));
         let green = status == Some("SUCCESS") && merge == "CLEAN" && approved(&pr)?;
+        if self.staged_after(row).is_some() && (removal.is_some() || red) {
+            return self.wait_reason(
+                n,
+                row,
+                "waiting for predecessor settlement before handling a failed admission".into(),
+            );
+        }
+        // A speculative failure may belong to a predecessor. Confirm once after promotion
+        // before attributing a failed group to these sources.
+        if row.get("successor_of").is_some() && reason == Some("failed_checks") && !red {
+            let event = removal.unwrap().field("id")?;
+            if row.get("confirm_removal").is_none() {
+                self.change_record(lock, &with(row, "confirm_removal", event.clone())?)?;
+                return Ok(true);
+            }
+            if row.get("confirm_removal") == Some(event) {
+                if green {
+                    return self.checked(refs, lock, row, &pr, None);
+                }
+                return self.wait_reason(
+                    n,
+                    row,
+                    "waiting to confirm the failed group after promotion".into(),
+                );
+            }
+        }
         if reason == Some("merge_conflict") && !red {
             if green {
                 return self.checked(refs, lock, row, &pr, removal);
@@ -518,8 +587,10 @@ impl Intake<'_> {
             return Ok(true);
         }
         if green {
-            if let Some(progress) = self.direct_batch(refs, lock, row, &pr, &m, &remaining)? {
-                return Ok(progress);
+            if row.get("successor_of").is_none() {
+                if let Some(progress) = self.direct_batch(refs, lock, row, &pr, &m, &remaining)? {
+                    return Ok(progress);
+                }
             }
             return self.checked(refs, lock, row, &pr, None);
         }
@@ -771,7 +842,9 @@ impl Intake<'_> {
                 continue;
             };
             let primary = std::mem::replace(&mut self.active, parallel.to_owned());
-            let kind = held.contains(n).then_some("isolated_sibling");
+            let kind = held
+                .contains(n)
+                .then_some(("isolated_sibling", Value::Bool(true)));
             let claimed = self.claim_edits(refs, &base, &tip, vec![], None, kind);
             self.active = primary;
             let mut edits = claimed?;
@@ -794,9 +867,98 @@ impl Intake<'_> {
         }
         Ok(false)
     }
-    fn advance_parallel(&mut self, refs: &Refs, parallel: &str, lock: &str) -> Result<bool> {
+    fn staged_after<'a>(&self, row: &'a Value) -> Option<&'a Value> {
+        row.get("successor_of")
+            .filter(|_| self.active.starts_with("refs/heads/lit/parallel/"))
+    }
+    fn start_successor(
+        &mut self,
+        refs: &Refs,
+        lock: &str,
+        row: &Value,
+        number: u64,
+        current: &[Member],
+    ) -> Result<bool> {
+        let parallel = format!("refs/heads/lit/parallel/{}", self.src.branch);
+        if self.active == parallel || refs.contains_key(&parallel) {
+            return Ok(false);
+        }
+        let held: BTreeSet<_> = current.iter().map(|m| m.0).collect();
+        let fresh: Vec<_> = Self::pins(refs)
+            .into_iter()
+            .filter(|m| !held.contains(&m.0))
+            .collect();
+        if fresh.is_empty() {
+            return Ok(false);
+        }
+        let cut = Cut {
+            limit: split::limit(self.limit, row.get("red"))?,
+            why: format!("behind native PR #{number}; {}", split::limit_note(self.limit, row.get("red"))?),
+            boarding: false,
+        };
+        let Some((base, tip)) = self.assemble(refs, Some(&fresh), &cut)? else {
+            return Ok(false);
+        };
+        let previous = object([
+            ("headRefOid", row.field("tip")?.clone()),
+            ("number", number.into()),
+        ]);
+        let primary = std::mem::replace(&mut self.active, parallel);
+        let claimed = self.claim_edits(
+            refs,
+            &base,
+            &tip,
+            vec![],
+            None,
+            Some(("successor_of", previous)),
+        );
+        self.active = primary;
+        let mut edits = claimed?;
+        // A new version of the primary record makes its lease participate in the same push.
+        edits.push((self.active.clone(), lock.into(), self.record(row, lock)?));
+        self.push(edits)?;
+        println!("Prepared batch {} behind native PR #{number}.", &tip[..12]);
+        Ok(true)
+    }
+    fn advance_parallel(
+        &mut self,
+        refs: &Refs,
+        parallel: &str,
+        lock: &str,
+        primary_lock: &str,
+        row: &Value,
+    ) -> Result<bool> {
         let candidate = self.state(lock)?;
-        if members(candidate.field("members")?)?.len() != 1
+        if candidate.get("successor_of").is_some() && string(row, "tip").is_none() {
+            let mut promoted = candidate;
+            let pending = span(row, "remaining")?;
+            if !pending.is_empty() {
+                promoted = with(&promoted, "fresh", Value::Bool(true))?;
+                let pending = Value::Array(pending);
+                if let Some(closing) = promoted.get("closing") {
+                    promoted = with(
+                        &promoted,
+                        "closing",
+                        with(closing, "pending", pending.clone())?,
+                    )?;
+                }
+                promoted = with(&promoted, "remaining", pending)?;
+            }
+            if let Some(red) = row.get("red") {
+                promoted = with(&promoted, "red", red.clone())?;
+            }
+            self.push(vec![
+                (
+                    self.active.clone(),
+                    primary_lock.into(),
+                    self.record(&promoted, lock)?,
+                ),
+                (parallel.into(), lock.into(), String::new()),
+            ])?;
+            return Ok(true);
+        }
+        if (candidate.get("successor_of").is_none()
+            && members(candidate.field("members")?)?.len() != 1)
             || !span(&candidate, "remaining")?.is_empty()
         {
             return Err(hold("Invalid parallel singleton record"));
@@ -824,7 +986,7 @@ impl Intake<'_> {
                 return Err(hold("A parallel wrapper is active. Withdraw its admission before submitting originals."));
             }
             if let Some(other) = companion {
-                match self.advance_parallel(&refs, &parallel, other) {
+                match self.advance_parallel(&refs, &parallel, other, lock, &row) {
                     Ok(true) => continue,
                     Ok(false) => (),
                     Err(e) => {
@@ -913,7 +1075,7 @@ impl Intake<'_> {
                                 &tip,
                                 all,
                                 row.get("red"),
-                                Some("fresh"),
+                                Some(("fresh", Value::Bool(true))),
                             )?)?;
                             continue;
                         }
@@ -933,7 +1095,7 @@ impl Intake<'_> {
                     }
                 };
                 if let Some((base, tip)) = self.assemble(&refs, first.as_deref(), &cut)? {
-                    let kind = first.as_ref().map(|_| "isolating");
+                    let kind = first.as_ref().map(|_| ("isolating", Value::Bool(true)));
                     self.push(self.claim_edits(&refs, &base, &tip, rest, row.get("red"), kind)?)?;
                 } else if first.is_some() {
                     self.finish(&refs, lock, &row, &[], rest)?;
