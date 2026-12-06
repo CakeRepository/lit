@@ -1,11 +1,11 @@
 usage: concurrent-merge [-h]
-                        {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,shadow,land,propose,stage}
+                        {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
                         ...
 
 Batch reviewed GitHub PRs and test their combined Git tree.
 
 positional arguments:
-  {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,shadow,land,propose,stage}
+  {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
     collect             Snapshot the ready changes (the GitHub merge queue, or
                         PRs picked by number, label or approvals) and fetch
                         their pinned inputs into a bare copy
@@ -37,6 +37,8 @@ positional arguments:
     cached-run          Run a CI job and compare it with earlier footprints on
                         this runner
     cache-report        Summarize shadow and enforced reuse for a store
+    slowest-units       List a store's slowest units and the floor no sharding
+                        beats
     shadow              Say what Frontier would decide for a snapshot from a
                         unit store, without running anything
     land                Push a locally tested result to its original GitHub
