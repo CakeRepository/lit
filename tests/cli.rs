@@ -476,6 +476,80 @@ fn cache_report_matches_python_ledgers_without_python_at_runtime() {
 }
 
 #[test]
+fn slowest_units_matches_python_ranks_sums_and_floor() {
+    let work = temp("slowest-units");
+    let units = work.join("store/job/units");
+    fs::create_dir_all(&units).unwrap();
+    fs::create_dir_all(work.join("store/empty")).unwrap();
+    let unit = |file: &str, body: &str| fs::write(units.join(file), body).unwrap();
+    unit(
+        "a.json",
+        r#"{"kind":"lit-unit-footprints","units":{"tests/long.test.ts":{"seconds":240.049}}}"#,
+    );
+    unit(
+        "b.json",
+        r#"{"kind":"lit-unit-footprints","units":{"tests/b.test.ts":{"seconds":1.15},"tests/a.test.ts":{"seconds":1.15}}}"#,
+    );
+    unit(
+        "c.json",
+        r#"{"kind":"lit-unit-footprints","units":{"tests/int.test.ts":{"seconds":9},"tests/none.test.ts":{"seconds":null},"tests/ten.test.ts":{"seconds":10.25}}}"#,
+    );
+    unit("torn.json", "{");
+    unit(
+        "other.json",
+        r#"{"kind":"something-else","units":{"x":{"seconds":999}}}"#,
+    );
+    unit("notes.txt", "not a record");
+    for (tail, code) in [
+        (&["--job", "job"][..], 0),
+        (&["--job", "job", "--top", "2", "--shards", "3"][..], 0),
+        (&["--job", "job", "--top", "0"][..], 0),
+        (&["--job", "empty"][..], 0),
+        (&["--job", "missing"][..], 0),
+        (&["--job", "../job"][..], 2),
+        (&["--job", "job", "--shards", "0"][..], 2),
+    ] {
+        let out = lit()
+            .args(["parity", "slowest-units", "--store", "store"])
+            .args(tail)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains(&format!("(exit {code})")),
+            "{tail:?} {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = lit()
+        .args([
+            "slowest-units",
+            "--store",
+            "store",
+            "--job",
+            "job",
+            "--shards",
+            "3",
+        ])
+        .env("LIT_PYTHON", work.join("missing"))
+        .env_remove("LIT_IMPL")
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    // 261.6 s over three shards is 87.2 s each, but one unit alone takes 240.0 s.
+    assert!(
+        out.status.success()
+            && text.contains("\"floor_seconds\": 240.0")
+            && text.contains("\"units\": 6"),
+        "{text}"
+    );
+    fs::remove_dir_all(work).unwrap();
+}
+
+#[test]
 fn all_operational_commands_start_without_a_runtime() {
     let work = temp("standalone");
     let help = include_str!("../src/help/root.txt");

@@ -48,6 +48,48 @@ def unit_path(directory, name):
     return directory / "units" / (sha256(name.encode("utf8")).hexdigest()[:32] + ".json")
 
 
+def slowest(directory, top=20, shards=1):
+    """The seconds a store recorded: its slowest units, the spread, and the floor no split of whole units beats."""
+    seconds = {}
+    for path in sorted((directory / "units").glob("*.json")):
+        try:
+            bundle = json.loads(path.read_text(encoding="utf8"))
+            units = bundle["units"] if bundle.get("kind") == "lit-unit-footprints" else {}
+            for name, unit in units.items():
+                value = unit.get("seconds")
+                seconds[name] = float(value) if type(value) in (int, float) else 0.0
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    names = sorted(seconds)
+    total = float(sum(seconds[n] for n in names))
+    ranked = sorted(names, key=lambda n: (-seconds[n], n))
+    largest = seconds[ranked[0]] if ranked else 0.0
+    return dict(
+        job=directory.name,
+        units=len(names),
+        seconds=round(total, 1),
+        shards=shards,
+        # A shard finishes no sooner than its longest unit, however many shards there are.
+        floor_seconds=round(max(largest, total / shards), 1),
+        spread=[
+            dict(
+                under=limit,
+                units=sum(1 for n in names if low <= seconds[n] and (limit is None or seconds[n] < limit)),
+                seconds=round(float(sum(
+                    seconds[n] for n in names
+                    if low <= seconds[n] and (limit is None or seconds[n] < limit)
+                )), 1),
+            )
+            for low, limit in ((0, 2), (2, 10), (10, 60), (60, None))
+        ],
+        slowest=[
+            dict(unit=n, seconds=round(seconds[n], 1),
+                 percent=round(100.0 * seconds[n] / total, 1) if total else 0.0)
+            for n in ranked[:top]
+        ],
+    )
+
+
 def slice_unit(bundle, name):
     """A one-unit bundle holding only what that unit's comparison needs."""
     unit = bundle["units"][name]

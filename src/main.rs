@@ -30,6 +30,7 @@ mod reports;
 mod run;
 mod sampling;
 mod sha256;
+mod slowest_units;
 mod snapshot;
 mod stage;
 mod store;
@@ -56,6 +57,7 @@ const NATIVE: &[(&str, Native)] = &[
     ("reuse", footprint::reuse),
     ("cached-run", footprint::cache::command),
     ("cache-report", cache_report::command),
+    ("slowest-units", slowest_units::command),
     ("shadow", footprint::shadow::command),
     ("land", land::command),
     ("propose", propose::command),

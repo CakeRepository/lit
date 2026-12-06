@@ -7,7 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from concurrent_merge.unit_store import cached_units
+import json
+
+from concurrent_merge.unit_store import cached_units, slowest, unit_path
 
 TEST = """import os, sys
 open(os.environ["LIT_TEST_MARKER"], "a").write("{name}\\n")
@@ -246,6 +248,36 @@ class BunLogTests(unittest.TestCase):
         log = "::group::src/one.test.ts:\n(pass) x [1ms]\n::endgroup::\n(fail) stray [1ms]\n" \
               "::group::src/two.test.ts:\n(fail) y [1ms]\n::endgroup::\n\nRan 2 tests across 2 files. [5.00ms]\n"
         self.assertEqual(failed_files(log), {"src/two.test.ts"})
+
+
+class SlowestUnitsTests(unittest.TestCase):
+    def store(self, seconds):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        directory = Path(tmp.name) / "job"
+        (directory / "units").mkdir(parents=True)
+        for name, s in seconds.items():
+            unit_path(directory, name).write_text(json.dumps(
+                dict(kind="lit-unit-footprints", units={name: dict(seconds=s)})), encoding="utf8")
+        (directory / "units" / "torn.json").write_text("{", encoding="utf8")
+        return directory
+
+    def test_ranks_by_recorded_seconds_with_each_share(self):
+        report = slowest(self.store({"a": 1, "b": 30, "c": 9, "d": None}), top=2)
+        self.assertEqual([(u["unit"], u["seconds"], u["percent"]) for u in report["slowest"]],
+                         [("b", 30.0, 75.0), ("c", 9.0, 22.5)])
+        self.assertEqual((report["units"], report["seconds"]), (4, 40.0))
+        self.assertEqual([(g["units"], g["seconds"]) for g in report["spread"]],
+                         [(2, 1.0), (1, 9.0), (1, 30.0), (0, 0.0)])
+
+    def test_one_long_unit_is_the_floor_however_many_shards(self):
+        directory = self.store({"long": 240, **{f"s{i}": 1 for i in range(60)}})
+        self.assertEqual(slowest(directory, shards=1)["floor_seconds"], 300.0)
+        self.assertEqual(slowest(directory, shards=3)["floor_seconds"], 240.0)
+
+    def test_an_empty_store_reports_nothing_to_rank(self):
+        report = slowest(self.store({}), shards=2)
+        self.assertEqual((report["units"], report["slowest"], report["floor_seconds"]), (0, [], 0.0))
 
 
 class ShardTests(unittest.TestCase):

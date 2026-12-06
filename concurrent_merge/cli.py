@@ -1040,6 +1040,14 @@ def main():
     )
     cache_report.add_argument("--store", type=Path, required=True)
     cache_report.add_argument("--job")
+    slowest_units = cmds.add_parser(
+        "slowest-units",
+        help="List a store's slowest units and the floor no sharding beats",
+    )
+    slowest_units.add_argument("--store", type=Path, required=True)
+    slowest_units.add_argument("--job", required=True)
+    slowest_units.add_argument("--top", type=int, default=20)
+    slowest_units.add_argument("--shards", type=int, default=1)
     shadow_cmd = cmds.add_parser(
         "shadow",
         help="Say what Frontier would decide for a snapshot from a unit store, without running anything",
@@ -1224,6 +1232,13 @@ def main():
             from .cache import report
 
             print(json.dumps(report(args.store, args.job), indent=2))
+        elif args.action == "slowest-units":
+            from .unit_store import job_dir, slowest
+
+            if args.top < 0 or args.shards < 1:
+                raise ValueError("--top is 0 or more and --shards is 1 or more")
+            report = slowest(job_dir(args.store, args.job), args.top, args.shards)
+            print(json.dumps(report, indent=2, sort_keys=True))
         elif args.action == "propose":
             propose(args, collect)
         else:
