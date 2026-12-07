@@ -339,8 +339,9 @@ impl Intake<'_> {
             }
             println!("Landed batch #{n} with {} source PRs.", m.len());
             log_round(row, string(&batch, "mergedAt"), true);
-            self.landed_notes(&format!("Batch #{n}"), row, &m, string(&batch, "mergedAt"));
             self.finish(refs, lock, &split::counted(row, 0, m.len())?, &m, remaining)?;
+            // After the closing push: a push that loses its race is retried, and must not repeat the notes.
+            self.landed_notes(&format!("Batch #{n}"), row, &m, string(&batch, "mergedAt"));
             return Ok(true);
         }
         if let Some(plan) = row.get("closing") {
@@ -546,7 +547,7 @@ impl Intake<'_> {
         let base = row.field("base")?.string()?;
         for (source, head) in reject {
             let issue = format!("repos/{}/issues/{source}", self.src.repository);
-            let body = returned_note(n, base, head, check, tests, self.board);
+            let body = returned_note(n, base, head, check, tests, self.notes);
             let sent = self
                 .src
                 .client
@@ -599,15 +600,17 @@ impl Intake<'_> {
         }
         Ok(())
     }
-    /// One short note to each source on a landed flight: who it flew with and how long it took.
+    /// The flight-board line for a landed batch and, with flight notes on, one short comment on
+    /// each source. A comment that cannot be posted never fails a landing.
     pub(super) fn landed_notes(&self, flight: &str, row: &Value, m: &[Member], end: Option<&str>) {
-        if !self.board {
+        if !self.board && !self.notes {
             return;
         }
-        let elapsed = |start: &str| end.and_then(|e| seconds(start, e).ok()).filter(|n| *n >= 0);
-        let round = string(row, "started").and_then(elapsed);
-        let green = row.get("source_green_at").and_then(|v| v.object().ok());
-        if end.is_some() {
+        let round = string(row, "started")
+            .zip(end)
+            .and_then(|(start, end)| seconds(start, end).ok())
+            .filter(|n| *n >= 0);
+        if self.board && end.is_some() {
             println!(
                 "Flight board [{}] | {flight} | {} aboard | landed{}",
                 self.src.branch,
@@ -615,16 +618,14 @@ impl Intake<'_> {
                 round.map_or(String::new(), |t| format!(", {t}s from intake"))
             );
         }
+        if !self.notes {
+            return;
+        }
+        let note = landed_note(flight, self.src.branch, m.len() - 1, round);
         for (n, _) in m {
-            let others: Vec<u64> = m.iter().map(|(o, _)| *o).filter(|o| o != n).collect();
-            let secs = green
-                .and_then(|g| g.get(&n.to_string()))
-                .and_then(|v| v.string().ok())
-                .and_then(elapsed);
-            let body = landed_note(flight, self.src.branch, &others, secs, round);
             let sent = self.src.client.post(
                 &format!("repos/{}/issues/{n}/comments", self.src.repository),
-                object([("body", Value::String(body))]),
+                object([("body", Value::String(note.clone()))]),
             );
             if sent.is_ok() {
                 println!("Told #{n} how its flight went.");
@@ -764,6 +765,7 @@ impl Intake<'_> {
                 limit: Some(1),
                 why: "one independent source while the suspect rounds run".into(),
                 boarding: false,
+                sized: false,
             };
             let Some((base, tip)) =
                 self.assemble(refs, Some(std::slice::from_ref(member)), &cut)?
@@ -905,6 +907,7 @@ impl Intake<'_> {
                             limit: split::limit(self.limit, row.get("red"))?,
                             why: split::limit_note(self.limit, row.get("red"))?,
                             boarding: false,
+                            sized: true,
                         };
                         if let Some((base, tip)) = self.assemble(&refs, Some(&fresh), &cut)? {
                             self.push(self.claim_edits(
@@ -924,12 +927,14 @@ impl Intake<'_> {
                         limit: None,
                         why: "re-testing a suspect group".into(),
                         boarding: false,
+                        sized: false,
                     }
                 } else {
                     Cut {
                         limit: split::limit(self.limit, row.get("red"))?,
                         why: split::limit_note(self.limit, row.get("red"))?,
                         boarding: true,
+                        sized: true,
                     }
                 };
                 if let Some((base, tip)) = self.assemble(&refs, first.as_deref(), &cut)? {
@@ -996,38 +1001,33 @@ pub(super) fn returned_note(
     )
 }
 
-/// Seconds from a source's green check to main that lit aims for.
-const TARGET: i64 = 120;
+/// Seconds up to two minutes, minutes and seconds above.
+fn duration(seconds: i64) -> String {
+    if seconds <= 120 {
+        format!("{seconds}s")
+    } else {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    }
+}
 
-/// The note a source gets when its flight lands: who it flew with and how long it took.
+/// The note a source gets when its flight lands. `others` counts the other PRs aboard and never
+/// names them: a PR number in a comment links the PR it names.
 pub(super) fn landed_note(
     flight: &str,
     branch: &str,
-    others: &[u64],
-    from_green: Option<i64>,
+    others: usize,
     from_intake: Option<i64>,
 ) -> String {
-    let crew = if others.is_empty() {
-        "with this PR flying solo".to_owned()
-    } else {
-        let list = others.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
-        format!("with {} aboard", list.join(", "))
+    let crew = match others {
+        0 => "flying solo".to_owned(),
+        1 => "with 1 other PR".to_owned(),
+        k => format!("with {k} other PRs"),
     };
-    let time = match from_green {
-        None => "Its flight time was not recorded.".to_owned(),
-        Some(t) => {
-            let intake = from_intake.map_or(String::new(), |r| {
-                format!(" (the batch took {r}s from intake)")
-            });
-            let verdict = if t <= TARGET {
-                format!("on time against lit's {TARGET}s target")
-            } else {
-                format!("{}s late against lit's {TARGET}s target", t - TARGET)
-            };
-            format!("Flight time: {t}s from green check to {branch}{intake}, {verdict}.")
-        }
-    };
-    format!("Wheels down. {flight} landed on `{branch}` {crew}.\n\n{time}\n")
+    let mut note = format!("Wheels down. {flight} landed on `{branch}` {crew}.");
+    if let Some(t) = from_intake {
+        note.push_str(&format!("\n\nIntake to landed: {}.", duration(t)));
+    }
+    note + "\n"
 }
 
 fn pause(seconds: u64) {
@@ -1069,20 +1069,20 @@ mod tests {
         assert!(board.contains("- Failed check: `suite`\n- Failing tests: `t1`\n"));
     }
     #[test]
-    fn a_landing_note_names_the_crew_and_the_time_against_the_target() {
+    fn a_landing_note_counts_the_crew_and_leads_with_intake_to_landed() {
         assert_eq!(
-            landed_note("Batch #12", "main", &[5, 7], Some(97), Some(140)),
-            "Wheels down. Batch #12 landed on `main` with #5, #7 aboard.\n\n\
-             Flight time: 97s from green check to main (the batch took 140s from intake), \
-             on time against lit's 120s target.\n"
+            landed_note("Batch #12", "main", 31, Some(140)),
+            "Wheels down. Batch #12 landed on `main` with 31 other PRs.\n\nIntake to landed: 2 min 20 s.\n"
         );
-        let late = landed_note("Batch #12", "main", &[], Some(200), None);
-        assert!(late.contains("flying solo"));
-        assert!(late.contains(
-            "Flight time: 200s from green check to main, 80s late against lit's 120s target."
-        ));
-        assert!(landed_note("Batch #12", "main", &[3], None, Some(10))
-            .contains("Its flight time was not recorded."));
-        assert!(landed_note("Batch #12", "main", &[], Some(120), None).contains("on time"));
+        assert!(landed_note("Batch #12", "main", 1, Some(120)).contains("with 1 other PR."));
+        assert!(landed_note("Batch #12", "main", 1, Some(120)).contains("Intake to landed: 120s."));
+        assert!(landed_note("Batch abc", "main", 0, None).ends_with("flying solo.\n"));
+        // Only the batch PR is named, so a note never links the other sources.
+        assert_eq!(
+            landed_note("Batch #12", "main", 31, None)
+                .matches('#')
+                .count(),
+            1
+        );
     }
 }

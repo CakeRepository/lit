@@ -1,5 +1,6 @@
 """Read-only verification shared by the intake client and the protected merge check."""
 
+from datetime import datetime
 import re
 
 from . import github
@@ -144,15 +145,24 @@ def eligibility(repository, branch, pr, head, context):
     return None
 
 
-def awaiting_check(repository, pr, head, context, reason):
-    """True when `reason` (from `eligibility`) is all that keeps this PR from a batch and its
-    required check is still running: not failed, not missing, so soon it may be ready."""
-    return bool(
-        reason
-        and reason.startswith(("source review or branch requirements are incomplete", "required status is missing"))
-        and pr["reviewDecision"] in (None, "APPROVED")
-        and (trusted_status(repository, pr, head, context) or {}).get("state") in ("PENDING", "EXPECTED")
-    )
+PENDING_FRESH = 3600  # a pending status older than this is stuck, not close
+
+
+def awaiting_check(repository, pr, head, context, reason, now):
+    """True when `reason` (from `eligibility`) is all that keeps this PR from a batch, its merge
+    state is BLOCKED or UNSTABLE (not DIRTY or BEHIND) and its required check began running under
+    an hour ago and has not failed: soon it may be ready."""
+    if not reason or not reason.startswith("source review or branch requirements are incomplete"):
+        return False
+    if pr["mergeStateStatus"] not in ("BLOCKED", "UNSTABLE") or pr["reviewDecision"] not in (None, "APPROVED"):
+        return False
+    status = trusted_status(repository, pr, head, context) or {}
+    if status.get("state") not in ("PENDING", "EXPECTED"):
+        return False
+    try:
+        return 0 <= (now - datetime.fromisoformat(status["createdAt"])).total_seconds() < PENDING_FRESH
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def verify_sources(repository, branch, members, context):

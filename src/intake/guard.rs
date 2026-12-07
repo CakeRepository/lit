@@ -1,5 +1,7 @@
 //! Re-read reviews, source pins, and trusted checks before admitting a reconstructed merge.
 use super::*;
+/// A pending status older than this (seconds) is stuck, not close.
+const PENDING_FRESH: i64 = 3600;
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
 pub(super) fn pin(n: u64) -> String {
     format!("refs/heads/lit/ready/{n}")
@@ -253,17 +255,24 @@ impl Sources<'_> {
         };
         Ok(Some(reason.into()))
     }
-    /// True when `reason` (from `eligibility`) is the only thing between this PR and a batch and
-    /// its required check is still running: not failed, not missing, so a moment from now it may be ready.
-    pub fn awaiting_check(&self, pr: &Value, head: &str, reason: &str) -> Result<bool> {
+    /// True when `reason` (from `eligibility`) is all that keeps this PR from a batch, its merge
+    /// state is BLOCKED or UNSTABLE (not DIRTY or BEHIND) and its required check began running
+    /// under an hour before `now` and has not failed: soon it may be ready.
+    pub fn awaiting_check(&self, pr: &Value, head: &str, reason: &str, now: &str) -> Result<bool> {
+        if !reason.starts_with("source review or branch requirements are incomplete")
+            || !matches!(string(pr, "mergeStateStatus"), Some("BLOCKED" | "UNSTABLE"))
+            || !approved(pr)?
+        {
+            return Ok(false);
+        }
+        let Some(status) = self.trusted(pr, head) else {
+            return Ok(false);
+        };
         Ok(
-            (reason.starts_with("source review or branch requirements are incomplete")
-                || reason.starts_with("required status is missing"))
-                && approved(pr)?
-                && matches!(
-                    self.trusted(pr, head).and_then(|s| string(s, "state")),
-                    Some("PENDING" | "EXPECTED")
-                ),
+            matches!(string(status, "state"), Some("PENDING" | "EXPECTED"))
+                && string(status, "createdAt")
+                    .and_then(|t| seconds(t, now).ok())
+                    .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
         )
     }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
@@ -453,15 +462,33 @@ mod tests {
             client: &client,
         };
         let head = "a".repeat(40);
-        let close = |pr: &Value| {
+        let close_at = |pr: &Value, now: &str| {
             let reason = src.eligibility(pr, &head).unwrap().unwrap_or_default();
-            src.awaiting_check(pr, &head, &reason).unwrap()
+            src.awaiting_check(pr, &head, &reason, now).unwrap()
         };
+        let soon = "2023-11-14T22:30:00Z";
+        let close = |pr: &Value| close_at(pr, soon);
         assert!(close(&pr("PENDING", "BLOCKED", "null", &head)));
-        assert!(close(&pr("EXPECTED", "BLOCKED", "\"APPROVED\"", &head)));
+        assert!(close(&pr("EXPECTED", "UNSTABLE", "\"APPROVED\"", &head)));
         assert!(!close(&pr("FAILURE", "BLOCKED", "null", &head)));
         assert!(!close(&pr("ERROR", "BLOCKED", "null", &head)));
         assert!(!close(&pr("SUCCESS", "CLEAN", "null", &head)));
+        // A PR that needs a rebase or has conflicts is not close, whatever its check says.
+        assert!(!close(&pr("PENDING", "DIRTY", "null", &head)));
+        assert!(!close(&pr("PENDING", "BEHIND", "null", &head)));
+        // A pending status older than an hour is stuck, one from the future is not trusted.
+        assert!(!close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T23:13:00Z"
+        ));
+        assert!(close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T23:12:59Z"
+        ));
+        assert!(!close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T22:12:59Z"
+        ));
         assert!(!close(&pr(
             "PENDING",
             "BLOCKED",

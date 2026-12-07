@@ -42,15 +42,20 @@ inputs:
     description: >-
       Minutes a lone ready PR waits, counted from when its required check went green, for other
       labelled PRs whose required check is still running, so they leave in one batch. Never waits
-      when nothing else is close or past this bound. 0 turns the wait off. Empty uses the binary's
-      default (5); the option needs a lit release that has it.
+      when nothing else is close or past this bound. Off unless set: empty or 0 is off, and a
+      host opts in with 5 (1 to 1440). Needs a lit release that has the option.
     default: ""
   flight-board:
     description: >-
-      "true" prints the departures-board lines, comments on each PR when its batch lands (who it
-      flew with and how long it took) and opens a returned PR's note with a go-around line. "false"
-      keeps the log and the comments plain. Cosmetic only. Empty uses the binary's default (on); the
-      option needs a lit release that has it.
+      Departures-board lines in the log (a batch in the air, a lone PR boarding, a landing). On
+      unless set to false, False, off or 0. Log only; it never comments. Needs a lit release that
+      has the option.
+    default: ""
+  flight-notes:
+    description: >-
+      "true" comments on each PR when its batch lands (how many other PRs flew with it and its
+      intake-to-landed time) and opens a returned PR's note with a go-around line. Off unless
+      set. Needs a lit release that has the option.
     default: ""
 runs:
   using: composite
@@ -67,6 +72,7 @@ runs:
         LIT_DIRECT_CONTEXT: ${{ inputs.direct-context }}
         LIT_BOARDING_WINDOW: ${{ inputs.boarding-window }}
         LIT_FLIGHT_BOARD: ${{ inputs.flight-board }}
+        LIT_FLIGHT_NOTES: ${{ inputs.flight-notes }}
       run: |
         set -euo pipefail
         # Give git the token only for this step and only for github.com, never in a config file.
@@ -77,8 +83,9 @@ runs:
         args=(intake "$LIT_REPOSITORY" --branch "$LIT_BRANCH" --context "$LIT_CONTEXT")
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
-        if [[ -n $LIT_BOARDING_WINDOW ]]; then args+=(--boarding-window "$LIT_BOARDING_WINDOW"); fi
-        if [[ $LIT_FLIGHT_BOARD == false ]]; then args+=(--no-flight-board); fi
+        if [[ -n $LIT_BOARDING_WINDOW && $LIT_BOARDING_WINDOW != 0 ]]; then args+=(--boarding-window "$LIT_BOARDING_WINDOW"); fi
+        case "$(printf '%s' "$LIT_FLIGHT_BOARD" | tr '[:upper:]' '[:lower:]')" in false|off|0) args+=(--no-flight-board) ;; esac
+        if [[ $(printf '%s' "$LIT_FLIGHT_NOTES" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--flight-notes); fi
         if [[ -n $LIT_CACHE ]]; then args+=(--repo-dir "$LIT_CACHE"); fi
         args+=(tick --label "$LIT_LABEL")
         # GITHUB_ACTION_PATH, not github.action_path: in a container job only the env var

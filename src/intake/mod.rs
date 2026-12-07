@@ -144,8 +144,10 @@ struct Intake<'a> {
     limit: Limit,
     /// Seconds a lone ready PR waits for others whose required check is still running; 0 is off.
     boarding: i64,
-    /// Print the departures board and send the landing and go-around notes.
+    /// Print the departures-board lines of the log.
     board: bool,
+    /// Comment on landed sources and open a returned source's note with a go-around line.
+    notes: bool,
     /// Set by a tick: `register` then notes labelled PRs whose required check is still running.
     scout: bool,
     pending: RefCell<Vec<u64>>,
@@ -170,7 +172,12 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--label",
             "--since",
         ],
-        &["--original-prs-only", "--no-wait", "--no-flight-board"],
+        &[
+            "--original-prs-only",
+            "--no-wait",
+            "--no-flight-board",
+            "--flight-notes",
+        ],
         &[],
     )
     .map_err(err)?;
@@ -199,17 +206,20 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         ),
     };
     let boarding = match a.optional("--boarding-window") {
-        None => 5 * 60,
+        None => 0,
         Some(s) => {
             s.parse::<i64>()
                 .ok()
                 .filter(|&n| {
-                    n >= 0
+                    (0..=1440).contains(&n)
                         && (s == "0" || !s.starts_with('0'))
                         && s.bytes().all(|b| b.is_ascii_digit())
                 })
                 .ok_or_else(|| {
-                    err("argument --boarding-window: expected a whole number of minutes".into())
+                    err(
+                        "argument --boarding-window: expected a whole number of minutes, 0 to 1440"
+                            .into(),
+                    )
                 })?
                 * 60
         }
@@ -292,6 +302,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         limit,
         boarding,
         board: !a.has("--no-flight-board"),
+        notes: a.has("--flight-notes"),
         scout: false,
         pending: RefCell::new(Vec::new()),
         boarding_hold: Cell::new(false),

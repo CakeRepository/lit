@@ -695,9 +695,9 @@ def max_batch_option(text):
 
 
 def minutes_option(text):
-    """--boarding-window: a whole number of minutes, 0 for off."""
-    if not re.fullmatch(r"0|[1-9]\d*", text):
-        raise argparse.ArgumentTypeError("expected a whole number of minutes")
+    """--boarding-window: a whole number of minutes from 0 (off) to a day."""
+    if not re.fullmatch(r"0|[1-9]\d*", text) or int(text) > 1440:
+        raise argparse.ArgumentTypeError("expected a whole number of minutes, 0 to 1440")
     return int(text)
 
 
@@ -727,15 +727,20 @@ def intake_options(parser):
     parser.add_argument(
         "--boarding-window",
         type=minutes_option,
-        default=5,
+        default=0,
         metavar="MINUTES",
         help="Longest a lone ready PR waits for others still running the required check, counted "
-        "from its green time; 0 turns the wait off (default 5)",
+        "from its green time (0 to 1440); 0, the default, never waits",
     )
     parser.add_argument(
         "--no-flight-board",
         action="store_true",
-        help="Leave out the departures-board lines and the landing and go-around notes",
+        help="Leave out the departures-board lines of the log",
+    )
+    parser.add_argument(
+        "--flight-notes",
+        action="store_true",
+        help="Comment on each source when its batch lands, and open a returned PR's note with a go-around line",
     )
     parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L], withdraw N HEAD, report N"
     return parser
@@ -1129,6 +1134,7 @@ def main():
             direct_context=known.direct_context,
             boarding_window=known.boarding_window,
             flight_board=not known.no_flight_board,
+            flight_notes=known.flight_notes,
         )
         return 0
     args = p.parse_args()
