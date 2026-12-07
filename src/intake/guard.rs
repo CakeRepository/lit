@@ -1,5 +1,7 @@
 //! Re-read reviews, source pins, and trusted checks before admitting a reconstructed merge.
 use super::*;
+/// A pending status older than this (seconds) is stuck, not close.
+const PENDING_FRESH: i64 = 3600;
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
 pub(super) fn pin(n: u64) -> String {
     format!("refs/heads/lit/ready/{n}")
@@ -253,6 +255,26 @@ impl Sources<'_> {
         };
         Ok(Some(reason.into()))
     }
+    /// True when `reason` (from `eligibility`) is all that keeps this PR from a batch, its merge
+    /// state is BLOCKED or UNSTABLE (not DIRTY or BEHIND) and its required check began running
+    /// under an hour before `now` and has not failed: soon it may be ready.
+    pub fn awaiting_check(&self, pr: &Value, head: &str, reason: &str, now: &str) -> Result<bool> {
+        if !reason.starts_with("source review or branch requirements are incomplete")
+            || !matches!(string(pr, "mergeStateStatus"), Some("BLOCKED" | "UNSTABLE"))
+            || !approved(pr)?
+        {
+            return Ok(false);
+        }
+        let Some(status) = self.trusted(pr, head) else {
+            return Ok(false);
+        };
+        Ok(
+            matches!(string(status, "state"), Some("PENDING" | "EXPECTED"))
+                && string(status, "createdAt")
+                    .and_then(|t| seconds(t, now).ok())
+                    .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
+        )
+    }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
@@ -411,4 +433,68 @@ pub(super) fn manifest(repo: &Repo, name: &str, head: &str, target: &str) -> Res
         }
     }
     Ok(members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pr(state: &str, merge: &str, review: &str, head: &str) -> Value {
+        json::parse(&format!(
+            r#"{{"state":"OPEN","isDraft":false,"baseRefName":"main","isCrossRepository":false,
+            "headRepository":{{"nameWithOwner":"o/r"}},"headRefName":"topic","headRefOid":"{head}",
+            "unresolvedReview":false,"isInMergeQueue":false,"autoMergeRequest":null,
+            "reviewDecision":{review},"mergeStateStatus":"{merge}",
+            "commits":{{"nodes":[{{"commit":{{"oid":"{}","status":{{"contexts":[{{"context":"trusted",
+            "state":"{state}","createdAt":"2023-11-14T22:13:00Z","creator":{{"login":"github-actions"}},
+            "targetUrl":"https://github.com/o/r/actions/runs/9"}}]}}}}}}]}}}}"#,
+            "a".repeat(40)
+        ))
+        .unwrap()
+    }
+    /// Only a running required check, with nothing else wrong, counts as close to ready.
+    #[test]
+    fn only_a_running_required_check_is_close_to_ready() {
+        let client = Client::new();
+        let src = Sources {
+            repository: "o/r",
+            branch: "main",
+            context: "trusted",
+            client: &client,
+        };
+        let head = "a".repeat(40);
+        let close_at = |pr: &Value, now: &str| {
+            let reason = src.eligibility(pr, &head).unwrap().unwrap_or_default();
+            src.awaiting_check(pr, &head, &reason, now).unwrap()
+        };
+        let soon = "2023-11-14T22:30:00Z";
+        let close = |pr: &Value| close_at(pr, soon);
+        assert!(close(&pr("PENDING", "BLOCKED", "null", &head)));
+        assert!(close(&pr("EXPECTED", "UNSTABLE", "\"APPROVED\"", &head)));
+        assert!(!close(&pr("FAILURE", "BLOCKED", "null", &head)));
+        assert!(!close(&pr("ERROR", "BLOCKED", "null", &head)));
+        assert!(!close(&pr("SUCCESS", "CLEAN", "null", &head)));
+        // A PR that needs a rebase or has conflicts is not close, whatever its check says.
+        assert!(!close(&pr("PENDING", "DIRTY", "null", &head)));
+        assert!(!close(&pr("PENDING", "BEHIND", "null", &head)));
+        // A pending status older than an hour is stuck, one from the future is not trusted.
+        assert!(!close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T23:13:00Z"
+        ));
+        assert!(close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T23:12:59Z"
+        ));
+        assert!(!close_at(
+            &pr("PENDING", "BLOCKED", "null", &head),
+            "2023-11-14T22:12:59Z"
+        ));
+        assert!(!close(&pr(
+            "PENDING",
+            "BLOCKED",
+            "\"CHANGES_REQUESTED\"",
+            &head
+        )));
+        assert!(!close(&pr("PENDING", "BLOCKED", "null", &"b".repeat(40))));
+    }
 }

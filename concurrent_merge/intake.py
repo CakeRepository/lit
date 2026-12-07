@@ -20,6 +20,7 @@ from .engine import Engine, Repo, write_json
 from .intake_guard import (
     Ineligible,
     SourceResolution,
+    awaiting_check,
     batch_name,
     eligibility,
     failed_queue_check,
@@ -70,8 +71,9 @@ RETURNED = "lit-returned"
 NAMED_TESTS = 10
 
 
-def returned_note(batch, base, head, check, tests):
-    """The comment that sends a failed source back to its author."""
+def returned_note(batch, base, head, check, tests, flight=False):
+    """The comment that sends a failed source back to its author. With the flight board on, it
+    opens with a kind line that calls the return a go-around."""
     check = f"`{check}`" if check else "a required check; see the batch's checks"
     if tests:
         named = ", ".join(f"`{t}`" for t in tests[:NAMED_TESTS])
@@ -79,8 +81,13 @@ def returned_note(batch, base, head, check, tests):
             named += f" and {len(tests) - NAMED_TESTS} more"
     else:
         named = "lit found no test receipts; see the batch's checks"
+    go_around = (
+        f"Go-around: batch #{batch} could not land with this PR aboard, so it is circling back to you. "
+        "Nothing is lost; the details below say what failed and what to fix.\n\n"
+        if flight else ""
+    )
     return (
-        f"lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head "
+        f"{go_around}lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head "
         "out of its batches until you push a fix.\n\n"
         f"- Main commit it failed against: `{base}`\n"
         f"- This PR's head: `{head}`\n"
@@ -89,6 +96,21 @@ def returned_note(batch, base, head, check, tests):
         "Push a fix to this branch and lit takes the PR back on its next pass and removes the "
         f"`{RETURNED}` label.\n"
     )
+
+
+def duration(seconds):
+    """Seconds up to two minutes, minutes and seconds above."""
+    return f"{seconds}s" if seconds <= 120 else f"{seconds // 60} min {seconds % 60} s"
+
+
+def landed_note(flight, branch, others, from_intake):
+    """The note a source gets when its flight lands. `others` counts the other PRs aboard, never
+    names them: a PR number in a comment links the PR it names."""
+    crew = "flying solo" if not others else f"with {others} other PR{'s' if others != 1 else ''}"
+    note = f"Wheels down. {flight} landed on `{branch}` {crew}."
+    if from_intake is not None:
+        note += f"\n\nIntake to landed: {duration(from_intake)}."
+    return note + "\n"
 
 
 def log_round(record, end, landed):
@@ -228,6 +250,14 @@ def counted(record, returned, tested, keep=0.8):
     return dict(record, red=red)
 
 
+def limit_note(max_batch, record):
+    """What the plan line says about the size limit, and where it came from."""
+    if max_batch == "auto":
+        red = record.get("red")
+        return f"auto limit {group_size(red)} from a recent red share of {red_share(red):.2f}"
+    return f"max-batch {max_batch}" if max_batch else "no batch limit"
+
+
 def batch_limit(max_batch, record):
     """The most ready PRs a fresh batch takes: None (all of them), a fixed number, or sized by red share."""
     if max_batch == "auto":
@@ -271,7 +301,7 @@ def direct_overlap(branch, footprints, extra):
 class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
-        direct_context=None,
+        direct_context=None, boarding=0, flight_board=True, flight_notes=False,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -279,6 +309,13 @@ class Intake:
         self.original_prs_only = original_prs_only
         self.max_batch = max_batch
         self.direct_context = direct_context
+        # Seconds a lone ready PR waits for others still running the required check (0 is off).
+        self.boarding = boarding
+        self.flight_board = flight_board  # departures-board log lines
+        self.flight_notes = flight_notes  # comments on landed and returned PRs
+        self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
+        self.pending = []
+        self.boarding_hold = False
         self.repository, self.branch, self.context = repository, branch, context
         self.url = "https://github.com/" + repository + ".git"
         self.target = "refs/heads/" + branch
@@ -356,6 +393,13 @@ class Intake:
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
                 print(f"Hold #{n}: {reason}", flush=True)
+                # A head lit already sent back is never close; test that first.
+                if (
+                    self.scout
+                    and refs.get(reject_ref(n)) != head
+                    and awaiting_check(self.repository, pr, head, self.context, reason, datetime.now(timezone.utc))
+                ):
+                    self.pending.append(n)
                 continue
             held = refs.get(reject_ref(n))
             if held == head:
@@ -450,14 +494,43 @@ class Intake:
         self.push([(self.active, refs.get(self.active, ""), lock), *branches, *guard])
         return lock, record
 
-    def assemble(self, refs, selected=None, limit=None):
+    def hold_for_boarding(self, aboard, green, ready):
+        """A batch about to leave with one PR, while others are still running the required check,
+        waits for them: at most `boarding` seconds after the lone PR went green, and never when
+        nothing else is close. True when the batch should wait this pass."""
+        if not self.boarding or not self.pending or not green:
+            return False
+        listed = ", ".join(f"#{n}" for n in self.pending)
+        waited = int((datetime.now(timezone.utc) - datetime.fromisoformat(green)).total_seconds())
+        if waited >= self.boarding:
+            print(
+                f"Boarding closed: {aboard} went green {waited}s ago, past the {self.boarding}s window; "
+                "leaving with 1 aboard.",
+                flush=True,
+            )
+            return False
+        left = self.boarding - max(waited, 0)
+        print(
+            f"Batch plan: holding 1 of {ready} ready PRs ({listed} still running the required check; "
+            f"up to {left}s more of the {self.boarding}s window since {aboard} went green).",
+            flush=True,
+        )
+        if self.flight_board:
+            print(
+                f"Flight board [{self.branch}] | boarding | 1 aboard ({aboard}) | at check-in: {listed} | "
+                f"departs within {left}s",
+                flush=True,
+            )
+        return True
+
+    def assemble(self, refs, selected=None, limit=None, why="", boarding=False, sized=False):
         base = refs[self.target]
         pins = {
             int(ref.rsplit("/", 1)[1]): head
             for ref, head in refs.items()
             if re.fullmatch(r"refs/heads/lit/ready/[1-9]\d*", ref)
         }
-        rows = []
+        rows, greens = [], []
         requests = [
             (n, head)
             for n, head in (selected if selected is not None else sorted(pins.items()))
@@ -471,12 +544,25 @@ class Intake:
                 print(f"Hold #{n}: {reason or 'ready ref changed'}", flush=True)
                 continue
             rows.append(dict(number=n, head=head, author=pr["author"]["login"]))
-        if limit and len(rows) > limit:
+            # Only a fresh cut that may board reads the status time.
+            if boarding and self.boarding and self.pending:
+                greens.append((trusted_status(self.repository, pr, head, self.context) or {}).get("createdAt", ""))
+            else:
+                greens.append("")
+        ready = len(rows)
+        capped = bool(limit) and ready > limit
+        if capped:
             # Lowest PR numbers first; the rest stay pinned for the next batch.
-            print(f"Batching {limit} of {len(rows)} ready PRs; the rest wait for the next batch.", flush=True)
-            rows = rows[:limit]
+            rows, greens = rows[:limit], greens[:limit]
         if not rows:
             return None
+        if boarding and len(rows) == 1 and limit != 1 and self.hold_for_boarding(f"#{rows[0]['number']}", greens[0], ready):
+            self.boarding_hold = True
+            return None
+        # A limit is named only when it cut the batch; a lane (a suspect group, a singleton) always is.
+        reasons = [r for r in (why if capped or not sized else "", "the rest wait for the next batch" if capped else "") if r]
+        detail = f" ({'; '.join(reasons)})" if reasons else ""
+        print(f"Batch plan: taking {len(rows)} of {ready} ready PRs{detail}.", flush=True)
         self.fetch_commits([base, *(p["head"] for p in rows)])
         changes = verified_changes(self.repo, dict(base=base, changes=rows))
         engine = Engine(self.repo, self.repo.path / "lit-state")
@@ -664,8 +750,11 @@ class Intake:
                 flush=True,
             )
             log_round(record, row.get("mergedAt"), True)
+            landed = record
             record = counted(record, 0, len(record["members"]))
             self.finish(refs, lock, record, record["members"])
+            # After the closing push: a push that loses its race is retried, and must not repeat the notes.
+            self.landed_notes(f"Batch #{number}", landed, row.get("mergedAt"))
             return True
         if "closing" in record:
             if row["state"] == "OPEN":
@@ -883,12 +972,14 @@ class Intake:
             print(f"Batch {short} goes through the merge queue: {why}", flush=True)
             self.push([(self.active, lock, self.record(dict(record, refused=why), lock))])
             return True
-        log_round(record, now(), True)
+        end = now()
+        log_round(record, end, True)
         listed = ", ".join(f"#{n}" for n, _ in members)
         print(
             f"Landed batch {short} directly on {self.branch} with {len(members)} source PRs: {listed}.",
             flush=True,
         )
+        self.landed_notes(f"Batch {short}", record, end)
         return True
 
     def blame(self, number, record, trusted, group=None):
@@ -925,6 +1016,55 @@ class Intake:
                 failed.update(run_receipts(self.repository, each, directory))
         return failed
 
+    def in_flight(self, refs, record):
+        """Say why no new batch leaves while one is in the air, and what is waiting for it."""
+        aboard = {n for n, _ in record.get("members", [])}
+        waiting = sorted(
+            int(m[1]) for r in refs if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r))
+            and int(m[1]) not in aboard
+        )
+        listed = ", ".join(f"#{n}" for n in waiting)
+        queue = (
+            "nothing else is ready" if not waiting
+            else f"1 ready PR waits for it ({listed})" if len(waiting) == 1
+            else f"{len(waiting)} ready PRs wait for it ({listed})"
+        )
+        tip = record["tip"][:12]
+        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}.", flush=True)
+        if self.flight_board:
+            try:
+                air = f"in the air {int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s"
+            except (KeyError, TypeError, ValueError):
+                air = "in the air"
+            print(
+                f"Flight board [{self.branch}] | flight {tip} | {len(aboard)} aboard | {air} | {len(waiting)} at the gate",
+                flush=True,
+            )
+
+    def landed_notes(self, flight, record, end):
+        """The flight-board line for a landed batch and, with flight notes on, one short comment on
+        each source. A comment that cannot be posted never fails a landing."""
+        if not self.flight_board and not self.flight_notes:
+            return
+        try:
+            rnd = int((datetime.fromisoformat(end) - datetime.fromisoformat(record["started"])).total_seconds())
+            rnd = rnd if rnd >= 0 else None
+        except (KeyError, TypeError, ValueError):
+            rnd = None
+        members = record["members"]
+        if self.flight_board and end:
+            tail = f", {rnd}s from intake" if rnd is not None else ""
+            print(f"Flight board [{self.branch}] | {flight} | {len(members)} aboard | landed{tail}", flush=True)
+        if not self.flight_notes:
+            return
+        for n, _ in members:
+            note = landed_note(flight, self.branch, len(members) - 1, rnd)
+            try:
+                github.rest("POST", f"repos/{self.repository}/issues/{n}/comments", body=dict(body=note))
+            except Exception:
+                continue
+            print(f"Told #{n} how its flight went.", flush=True)
+
     def return_to_authors(self, number, record, reject, check, tests):
         """Tell each source in `reject` that batch #number failed with it and send it back to its
         author: one comment naming the main commit, the failing check and the failing tests, and
@@ -933,7 +1073,7 @@ class Intake:
             issue = f"repos/{self.repository}/issues/{source}"
             try:
                 github.rest("POST", f"{issue}/comments",
-                            body=dict(body=returned_note(number, record["base"], head, check, tests)))
+                            body=dict(body=returned_note(number, record["base"], head, check, tests, self.flight_notes)))
                 github.rest("POST", f"{issue}/labels", body=dict(labels=[RETURNED]))
             except (github.GitHubError, OSError, ValueError):
                 print(f"Could not return #{source} to its author; its rejection still holds.", flush=True)
@@ -1086,13 +1226,19 @@ class Intake:
         numbers = self.labelled(label)
         if numbers:
             self.take_over(numbers, label)
+            self.scout, self.pending = True, []
             try:
                 self.register(numbers)
             except Ineligible as reason:
                 print(f"Nothing new to pin: {reason}", flush=True)
+            finally:
+                self.scout = False
         else:
             print(f"No open PRs carry the {label!r} label.", flush=True)
-        self.drain(wait=False)
+        try:
+            self.drain(wait=False)
+        finally:
+            self.pending = []
 
     def drain(self, wait=True):
         for attempt in range(4):
@@ -1130,7 +1276,7 @@ class Intake:
             commits = set(self.repo.out("rev-list", head, "^" + base).splitlines())
             if not commits.isdisjoint(rejected) or any(not commits.isdisjoint(ancestry[oid]) for other, oid in suspects if other != n):
                 continue
-            prepared = self.assemble(refs, [(n, head)], 1)
+            prepared = self.assemble(refs, [(n, head)], 1, "one independent source while the suspect rounds run")
             if not prepared:
                 continue
             remaining = [[m for m in group if tuple(m) != (n, head)] for group in groups]
@@ -1206,6 +1352,7 @@ class Intake:
                         except Ineligible as why:
                             print(f"Parallel lane held: {why}", flush=True)
                     if not wait:
+                        self.in_flight(refs, record)
                         print(f"Batch {record['tip'][:12]} is still being checked; the next pass resumes.", flush=True)
                         return
                     time.sleep(30)
@@ -1223,18 +1370,27 @@ class Intake:
                     )
                     if n not in suspects
                 ]
-                prepared = self.assemble(refs, fresh, batch_limit(self.max_batch, record)) if fresh else None
+                prepared = (
+                    self.assemble(refs, fresh, batch_limit(self.max_batch, record), limit_note(self.max_batch, record),
+                                  sized=True)
+                    if fresh else None
+                )
                 if prepared:
                     self.claim(refs, *prepared, remaining=groups, red=record.get("red"), fresh=True)
                     continue
             if groups:
-                prepared = self.assemble(refs, groups[0])
+                prepared = self.assemble(refs, groups[0], None, "re-testing a suspect group")
             else:
-                prepared = self.assemble(refs, None, batch_limit(self.max_batch, record))
+                prepared = self.assemble(
+                    refs, None, batch_limit(self.max_batch, record), limit_note(self.max_batch, record), True, True
+                )
             if prepared:
                 self.claim(refs, *prepared, remaining=groups[1:], red=record.get("red"), isolating=bool(groups))
             elif groups:
                 self.finish(refs, lock, record, pending=groups[1:])
+            elif self.boarding_hold:
+                self.boarding_hold = False
+                return
             else:
                 print("No eligible source requests remain.", flush=True)
                 return
@@ -1242,7 +1398,7 @@ class Intake:
 
 def main(
     argv=None, *, repository, branch="main", context, original_prs_only=False, max_batch=None,
-    direct_context=None,
+    direct_context=None, boarding_window=0, flight_board=True, flight_notes=False,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1285,7 +1441,7 @@ def main(
         parser.error("--repo-dir must be a dedicated bare repository")
     api = Intake(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
-        direct_context=direct_context,
+        direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board, flight_notes=flight_notes,
     )
     if args.action == "withdraw":
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):

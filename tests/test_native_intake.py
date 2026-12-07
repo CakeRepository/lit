@@ -79,10 +79,12 @@ class IntakeCLI(unittest.TestCase):
             data[f"r{n}"] = dict(target=dict(oid=pr["headRefOid"]))
         self.gql(f"p{numbers[0]}:pullRequest", dict(repository=data))
 
-    def parity(self, *args):
+    def parity(self, *args, notes=False):
+        """Run both implementations over the fixture. Landing comments are opt-in (`notes`), so
+        the other tests need no reply for them."""
         (self.root / "intake-api.json").write_text(json.dumps(self.rules))
         run = lit(self.root, {"LIT_GITHUB_API": "graphql"}, "parity", "--keep", "intake", REPO,
-                  "--context", CONTEXT, "--repo-dir", "cache.git", *args)
+                  "--context", CONTEXT, "--repo-dir", "cache.git", *(["--flight-notes"] if notes else []), *args)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn("matches between Python and Rust (exit 0)", run.stdout)
         path = Path(run.stdout.split("both runs are in ")[1].splitlines()[0])
@@ -414,6 +416,7 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), base)
 
     def test_a_pr_without_the_full_suite_sends_the_batch_through_the_queue(self):
+        # The batch stays in the air, so both languages also print the in-flight "Flight board" line.
         self.pinned_batch()
         self.full_suite(1)
         self.pulls([1, 2])
@@ -597,13 +600,123 @@ class IntakeCLI(unittest.TestCase):
         self.rules.append(dict(method="GET", path="/" + zip_path, file="solo.zip"))
         self.returned(n)
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
-        side = self.parity("drain", "--no-wait")
+        side = self.parity("drain", "--no-wait", notes=True)
         self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/{n} {head}")
         comment, label = [m for m in self.mutations(side) if m["path"].startswith(f"/repos/{REPO}/issues/")]
         self.assertEqual(comment["path"], f"/repos/{REPO}/issues/{n}/comments")
+        self.assertTrue(comment["body"]["body"].startswith("Go-around: batch #78 could not land with this PR aboard"))
         self.assertIn("Batch #78 failed with this PR in it", comment["body"]["body"])
         self.assertIn(f"- Main commit it failed against: `{self.base}`\n", comment["body"]["body"])
         self.assertIn(f"- Failed check: `{CONTEXT}`\n", comment["body"]["body"])
         self.assertIn("- Failing tests: `test_1`\n", comment["body"]["body"])
         self.assertEqual(label, dict(method="POST", path=f"/repos/{REPO}/issues/{n}/labels",
                                      body=dict(labels=["lit-returned"])))
+
+    def told(self, n):
+        """The fixture reply for the note a landed source gets."""
+        self.rules.append(dict(method="POST", path=f"/repos/{REPO}/issues/{n}/comments", reply={}))
+
+    def test_a_landed_flight_tells_each_source_who_it_flew_with_and_how_long_it_took(self):
+        self.pinned_batch()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN,
+                       source_green_at={"1": WHEN, "2": WHEN}))
+        self.full_suite(1)
+        self.full_suite(2)
+        self.pulls([1, 2])
+        self.told(1)
+        self.told(2)
+        side = self.parity("--direct-context", "full", "drain", "--no-wait", notes=True)
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), self.tip)
+        notes = [m for m in self.mutations(side) if m["path"].endswith("/comments")]
+        self.assertEqual([m["path"] for m in notes],
+                         [f"/repos/{REPO}/issues/1/comments", f"/repos/{REPO}/issues/2/comments"])
+        for note in notes:
+            body = note["body"]["body"]
+            self.assertIn(" landed on `main` with 1 other PR.", body)
+            self.assertTrue(body.endswith("\n\nIntake to landed: 20s.\n"), body)
+            self.assertNotIn("#2", body.replace("Batch #", ""))  # the other source is counted, never linked
+    def test_a_batch_that_landed_through_the_merge_queue_tells_each_source_once(self):
+        self.pinned_batch()
+        git(self.remote, "update-ref", "refs/heads/main", self.tip)
+        self.pulls([1, 2])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="MERGED", headRefOid=self.tip, isCrossRepository=False, url="fixture",
+                 mergedAt="2023-11-14T22:13:20Z")
+        ]))))
+        self.told(1)
+        self.told(2)
+        side = self.parity("drain", "--no-wait", notes=True)
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+        notes = [m for m in self.mutations(side) if m["path"].endswith("/comments")]
+        self.assertEqual([m["path"] for m in notes],
+                         [f"/repos/{REPO}/issues/1/comments", f"/repos/{REPO}/issues/2/comments"])
+        self.assertTrue(all(m["body"]["body"].startswith("Wheels down. Batch #77 landed on `main` with 1 other PR.")
+                            for m in notes))
+
+    def boarding(self, *, green=WHEN, pending="PENDING"):
+        """Source 1 is ready; source 2 is still running the required check (or not)."""
+        status = self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]
+        status["createdAt"] = green
+        two = self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]
+        two["state"] = pending
+        self.prs[2]["mergeStateStatus"] = "BLOCKED"
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n, _ in self.members])
+        self.pulls([1, 2])
+
+    def solo(self):
+        """Source 1 alone as a batch: what a cut after the wait enqueues."""
+        n, head = self.members[0]
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=n, head=head, author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "model1").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        self.prs[78] = self.pr(78, tip)
+        self.pulls([78])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=78, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                 dict(pr="pr78", head=tip))
+        return tip
+
+    def test_a_lone_ready_pr_waits_at_the_gate_while_another_is_still_checking(self):
+        self.boarding()
+        side = self.parity("--boarding-window", "5", "tick")
+        # Source 1 stays pinned and no batch was cut; the same sources fly together next pass.
+        self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/1 {self.members[0][1]}")
+        self.assertEqual(self.mutations(side), [])
+
+    def test_the_boarding_window_ends_and_the_lone_pr_leaves(self):
+        # Source 1 went green ten minutes before the clock; the window is five.
+        self.boarding(green="2023-11-14T22:03:00Z")
+        tip = self.solo()
+        side = self.parity("--boarding-window", "5", "tick")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["members"], [self.members[0]])
+        self.assertEqual(record["tip"], tip)
+
+    def test_the_boarding_window_is_off_unless_a_host_opts_in(self):
+        self.boarding()
+        tip = self.solo()
+        side = self.parity("tick")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["tip"], tip)
+
+    def test_a_failed_neighbour_is_not_a_reason_to_wait(self):
+        self.boarding(pending="FAILURE")
+        tip = self.solo()
+        side = self.parity("--boarding-window", "5", "tick")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["tip"], tip)
+
+    def test_nothing_else_close_cuts_at_once(self):
+        self.boarding()
+        # Only source 1 carries the label, so no other PR is close.
+        self.rules[0] = dict(self.rules[0], reply=[dict(number=1, pull_request={})])
+        tip = self.solo()
+        side = self.parity("--boarding-window", "5", "tick")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["tip"], tip)

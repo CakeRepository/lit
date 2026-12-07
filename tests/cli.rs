@@ -614,3 +614,24 @@ fn action_outputs_describe_the_actual_cache_receipt() {
     assert_eq!(fs::read_to_string(&output).unwrap(), fields);
     fs::remove_dir_all(work).unwrap();
 }
+
+#[test]
+fn intake_rejects_a_boarding_window_that_is_not_a_plain_number_of_minutes_up_to_a_day() {
+    for bad in ["05", "-1", "1441", "1.5", "soon", ""] {
+        let out = lit()
+            .args([
+                "intake",
+                "owner/repo",
+                "--context",
+                "c",
+                "--boarding-window",
+                bad,
+                "tick",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad:?} was accepted");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("--boarding-window"), "{bad:?}: {said}");
+    }
+}

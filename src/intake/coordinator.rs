@@ -1,5 +1,6 @@
 use super::*;
 use guard::{approved, batch_name, pin};
+use ledger::Cut;
 use std::time::Duration;
 const REMOVED: &str = "REMOVED_FROM_MERGE_QUEUE_EVENT";
 enum Step {
@@ -339,6 +340,8 @@ impl Intake<'_> {
             println!("Landed batch #{n} with {} source PRs.", m.len());
             log_round(row, string(&batch, "mergedAt"), true);
             self.finish(refs, lock, &split::counted(row, 0, m.len())?, &m, remaining)?;
+            // After the closing push: a push that loses its race is retried, and must not repeat the notes.
+            self.landed_notes(&format!("Batch #{n}"), row, &m, string(&batch, "mergedAt"));
             return Ok(true);
         }
         if let Some(plan) = row.get("closing") {
@@ -544,7 +547,7 @@ impl Intake<'_> {
         let base = row.field("base")?.string()?;
         for (source, head) in reject {
             let issue = format!("repos/{}/issues/{source}", self.src.repository);
-            let body = returned_note(n, base, head, check, tests);
+            let body = returned_note(n, base, head, check, tests, self.notes);
             let sent = self
                 .src
                 .client
@@ -565,6 +568,69 @@ impl Intake<'_> {
             }
         }
         Ok(())
+    }
+    /// Says why no new batch leaves while one is in the air, and what is waiting for it.
+    fn in_flight(&self, refs: &Refs, row: &Value) -> Result<()> {
+        let aboard = members(row.field("members")?)?;
+        let tip: String = row.field("tip")?.string()?.chars().take(12).collect();
+        let waiting: Vec<String> = Self::pins(refs)
+            .into_iter()
+            .filter(|(n, _)| !aboard.iter().any(|(a, _)| a == n))
+            .map(|(n, _)| format!("#{n}"))
+            .collect();
+        let queue = match waiting.len() {
+            0 => "nothing else is ready".to_owned(),
+            1 => format!("1 ready PR waits for it ({})", waiting[0]),
+            k => format!("{k} ready PRs wait for it ({})", waiting.join(", ")),
+        };
+        println!(
+            "Batch plan: no new batch while {tip} is in flight with {} aboard; {queue}.",
+            aboard.len()
+        );
+        if self.board {
+            let air = string(row, "started")
+                .and_then(|s| seconds(s, &now().ok()?).ok())
+                .map_or("in the air".to_owned(), |age| format!("in the air {age}s"));
+            println!(
+                "Flight board [{}] | flight {tip} | {} aboard | {air} | {} at the gate",
+                self.src.branch,
+                aboard.len(),
+                waiting.len()
+            );
+        }
+        Ok(())
+    }
+    /// The flight-board line for a landed batch and, with flight notes on, one short comment on
+    /// each source. A comment that cannot be posted never fails a landing.
+    pub(super) fn landed_notes(&self, flight: &str, row: &Value, m: &[Member], end: Option<&str>) {
+        if !self.board && !self.notes {
+            return;
+        }
+        let round = string(row, "started")
+            .zip(end)
+            .and_then(|(start, end)| seconds(start, end).ok())
+            .filter(|n| *n >= 0);
+        if self.board && end.is_some() {
+            println!(
+                "Flight board [{}] | {flight} | {} aboard | landed{}",
+                self.src.branch,
+                m.len(),
+                round.map_or(String::new(), |t| format!(", {t}s from intake"))
+            );
+        }
+        if !self.notes {
+            return;
+        }
+        let note = landed_note(flight, self.src.branch, m.len() - 1, round);
+        for (n, _) in m {
+            let sent = self.src.client.post(
+                &format!("repos/{}/issues/{n}/comments", self.src.repository),
+                object([("body", Value::String(note.clone()))]),
+            );
+            if sent.is_ok() {
+                println!("Told #{n} how its flight went.");
+            }
+        }
     }
     pub(super) fn tick(&mut self, label: &str) -> Result<()> {
         let rows = self.src.client.pages(&format!(
@@ -603,13 +669,19 @@ impl Intake<'_> {
                 )?;
                 println!("Took over #{n}: turned off its auto-merge so lit can batch it.");
             }
-            match self.register(&numbers) {
+            self.scout = true;
+            self.pending.borrow_mut().clear();
+            let registered = self.register(&numbers);
+            self.scout = false;
+            match registered {
                 Ok(()) => (),
                 Err(Error::Hold(reason)) => println!("Nothing new to pin: {reason}"),
                 Err(e) => return Err(e),
             }
         }
-        self.drain(false)
+        let result = self.drain(false);
+        self.pending.borrow_mut().clear();
+        result
     }
     pub(super) fn drain(&mut self, wait: bool) -> Result<()> {
         for attempt in 0..4 {
@@ -689,8 +761,14 @@ impl Intake<'_> {
             {
                 continue;
             }
+            let cut = Cut {
+                limit: Some(1),
+                why: "one independent source while the suspect rounds run".into(),
+                boarding: false,
+                sized: false,
+            };
             let Some((base, tip)) =
-                self.assemble(refs, Some(std::slice::from_ref(member)), Some(1))?
+                self.assemble(refs, Some(std::slice::from_ref(member)), &cut)?
             else {
                 continue;
             };
@@ -798,6 +876,7 @@ impl Intake<'_> {
                         continue;
                     }
                     if !wait {
+                        self.in_flight(&refs, &row)?;
                         println!(
                             "Batch {} is still being checked; the next pass resumes.",
                             &tip[..12]
@@ -824,8 +903,13 @@ impl Intake<'_> {
                         .filter(|(n, _)| !suspects.contains(n))
                         .collect::<Vec<_>>();
                     if !fresh.is_empty() {
-                        let limit = split::limit(self.limit, row.get("red"))?;
-                        if let Some((base, tip)) = self.assemble(&refs, Some(&fresh), limit)? {
+                        let cut = Cut {
+                            limit: split::limit(self.limit, row.get("red"))?,
+                            why: split::limit_note(self.limit, row.get("red"))?,
+                            boarding: false,
+                            sized: true,
+                        };
+                        if let Some((base, tip)) = self.assemble(&refs, Some(&fresh), &cut)? {
                             self.push(self.claim_edits(
                                 &refs,
                                 &base,
@@ -838,16 +922,28 @@ impl Intake<'_> {
                         }
                     }
                 }
-                let limit = if first.is_some() {
-                    None
+                let cut = if first.is_some() {
+                    Cut {
+                        limit: None,
+                        why: "re-testing a suspect group".into(),
+                        boarding: false,
+                        sized: false,
+                    }
                 } else {
-                    split::limit(self.limit, row.get("red"))?
+                    Cut {
+                        limit: split::limit(self.limit, row.get("red"))?,
+                        why: split::limit_note(self.limit, row.get("red"))?,
+                        boarding: true,
+                        sized: true,
+                    }
                 };
-                if let Some((base, tip)) = self.assemble(&refs, first.as_deref(), limit)? {
+                if let Some((base, tip)) = self.assemble(&refs, first.as_deref(), &cut)? {
                     let kind = first.as_ref().map(|_| "isolating");
                     self.push(self.claim_edits(&refs, &base, &tip, rest, row.get("red"), kind)?)?;
                 } else if first.is_some() {
                     self.finish(&refs, lock, &row, &[], rest)?;
+                } else if self.boarding_hold.replace(false) {
+                    return Ok(());
                 } else {
                     println!("No eligible source requests remain.");
                     return Ok(());
@@ -868,6 +964,7 @@ pub(super) fn returned_note(
     head: &str,
     check: Option<&str>,
     tests: &[String],
+    flight: bool,
 ) -> String {
     let check = check.map_or_else(
         || "a required check; see the batch's checks".to_owned(),
@@ -887,14 +984,50 @@ pub(super) fn returned_note(
         }
         named
     };
+    let go_around = if flight {
+        format!("Go-around: batch #{batch} could not land with this PR aboard, so it is circling back to you. Nothing is lost; the details below say what failed and what to fix.
+
+")
+    } else {
+        String::new()
+    };
     format!(
-        "lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head out of its batches until you push a fix.\n\n\
+        "{go_around}lit sent this PR back. Batch #{batch} failed with this PR in it, and lit keeps this head out of its batches until you push a fix.\n\n\
          - Main commit it failed against: `{base}`\n\
          - This PR's head: `{head}`\n\
          - Failed check: {check}\n\
          - Failing tests: {tests}\n\n\
          Push a fix to this branch and lit takes the PR back on its next pass and removes the `{RETURNED}` label.\n"
     )
+}
+
+/// Seconds up to two minutes, minutes and seconds above.
+fn duration(seconds: i64) -> String {
+    if seconds <= 120 {
+        format!("{seconds}s")
+    } else {
+        format!("{} min {} s", seconds / 60, seconds % 60)
+    }
+}
+
+/// The note a source gets when its flight lands. `others` counts the other PRs aboard and never
+/// names them: a PR number in a comment links the PR it names.
+pub(super) fn landed_note(
+    flight: &str,
+    branch: &str,
+    others: usize,
+    from_intake: Option<i64>,
+) -> String {
+    let crew = match others {
+        0 => "flying solo".to_owned(),
+        1 => "with 1 other PR".to_owned(),
+        k => format!("with {k} other PRs"),
+    };
+    let mut note = format!("Wheels down. {flight} landed on `{branch}` {crew}.");
+    if let Some(t) = from_intake {
+        note.push_str(&format!("\n\nIntake to landed: {}.", duration(t)));
+    }
+    note + "\n"
 }
 
 fn pause(seconds: u64) {
@@ -910,7 +1043,7 @@ mod tests {
     fn the_note_names_the_main_commit_check_and_tests() {
         let (base, head) = ("b".repeat(40), "a".repeat(40));
         let tests: Vec<String> = (0..12).map(|i| format!("t{i}")).collect();
-        let note = returned_note(5, &base, &head, Some("suite"), &tests);
+        let note = returned_note(5, &base, &head, Some("suite"), &tests, false);
         assert!(note.starts_with("lit sent this PR back. Batch #5 failed with this PR in it, and lit keeps this head out of its batches until you push a fix.\n\n"));
         assert!(note.contains(&format!("- Main commit it failed against: `{base}`\n")));
         assert!(note.contains(&format!("- This PR's head: `{head}`\n")));
@@ -918,10 +1051,38 @@ mod tests {
         assert!(note.contains("`t9` and 2 more\n"));
         assert!(!note.contains("`t10`"));
         assert!(note.ends_with("removes the `lit-returned` label.\n"));
-        let bare = returned_note(5, &base, &head, None, &[]);
+        let bare = returned_note(5, &base, &head, None, &[], false);
         assert!(bare.contains("- Failed check: a required check; see the batch's checks\n"));
         assert!(
             bare.contains("- Failing tests: lit found no test receipts; see the batch's checks\n")
+        );
+    }
+    #[test]
+    fn a_go_around_opens_the_note_and_changes_nothing_after_it() {
+        let (base, head) = ("b".repeat(40), "a".repeat(40));
+        let tests = vec!["t1".to_owned()];
+        let plain = returned_note(5, &base, &head, Some("suite"), &tests, false);
+        let board = returned_note(5, &base, &head, Some("suite"), &tests, true);
+        assert!(board.starts_with("Go-around: batch #5 could not land with this PR aboard"));
+        assert!(board.ends_with(&plain));
+        assert!(plain.starts_with("lit sent this PR back."));
+        assert!(board.contains("- Failed check: `suite`\n- Failing tests: `t1`\n"));
+    }
+    #[test]
+    fn a_landing_note_counts_the_crew_and_leads_with_intake_to_landed() {
+        assert_eq!(
+            landed_note("Batch #12", "main", 31, Some(140)),
+            "Wheels down. Batch #12 landed on `main` with 31 other PRs.\n\nIntake to landed: 2 min 20 s.\n"
+        );
+        assert!(landed_note("Batch #12", "main", 1, Some(120)).contains("with 1 other PR."));
+        assert!(landed_note("Batch #12", "main", 1, Some(120)).contains("Intake to landed: 120s."));
+        assert!(landed_note("Batch abc", "main", 0, None).ends_with("flying solo.\n"));
+        // Only the batch PR is named, so a note never links the other sources.
+        assert_eq!(
+            landed_note("Batch #12", "main", 31, None)
+                .matches('#')
+                .count(),
+            1
         );
     }
 }

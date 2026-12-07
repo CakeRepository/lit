@@ -13,6 +13,7 @@ use crate::{
     json::{self, object, Value},
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
@@ -141,6 +142,17 @@ struct Intake<'a> {
     active: String,
     originals: bool,
     limit: Limit,
+    /// Seconds a lone ready PR waits for others whose required check is still running; 0 is off.
+    boarding: i64,
+    /// Print the departures-board lines of the log.
+    board: bool,
+    /// Comment on landed sources and open a returned source's note with a go-around line.
+    notes: bool,
+    /// Set by a tick: `register` then notes labelled PRs whose required check is still running.
+    scout: bool,
+    pending: RefCell<Vec<u64>>,
+    /// Set when `assemble` kept a lone source back to let `pending` ones board.
+    boarding_hold: Cell<bool>,
     direct: Option<String>,
     verified: Option<(String, String, Vec<Member>)>,
     preview: Option<(String, String, bool)>,
@@ -155,11 +167,17 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--direct-context",
             "--branch",
             "--max-batch",
+            "--boarding-window",
             "--repo-dir",
             "--label",
             "--since",
         ],
-        &["--original-prs-only", "--no-wait"],
+        &[
+            "--original-prs-only",
+            "--no-wait",
+            "--no-flight-board",
+            "--flight-notes",
+        ],
         &[],
     )
     .map_err(err)?;
@@ -186,6 +204,25 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
                     err("argument --max-batch: expected auto or a positive whole number".into())
                 })?,
         ),
+    };
+    let boarding = match a.optional("--boarding-window") {
+        None => 0,
+        Some(s) => {
+            s.parse::<i64>()
+                .ok()
+                .filter(|&n| {
+                    (0..=1440).contains(&n)
+                        && (s == "0" || !s.starts_with('0'))
+                        && s.bytes().all(|b| b.is_ascii_digit())
+                })
+                .ok_or_else(|| {
+                    err(
+                        "argument --boarding-window: expected a whole number of minutes, 0 to 1440"
+                            .into(),
+                    )
+                })?
+                * 60
+        }
     };
     if !matches!(action, "ready" | "drain" | "tick" | "withdraw" | "report") {
         return Err(err(format!("invalid intake action: {action}")));
@@ -263,6 +300,12 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         active,
         originals: a.has("--original-prs-only"),
         limit,
+        boarding,
+        board: !a.has("--no-flight-board"),
+        notes: a.has("--flight-notes"),
+        scout: false,
+        pending: RefCell::new(Vec::new()),
+        boarding_hold: Cell::new(false),
         direct: a.optional("--direct-context").map(str::to_owned),
         verified: None,
         preview: None,

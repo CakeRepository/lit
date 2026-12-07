@@ -200,6 +200,13 @@ impl Intake<'_> {
             let head = string(pr, "headRefOid").unwrap_or("");
             if let Some(why) = self.src.eligibility(pr, head)? {
                 println!("Hold #{n}: {why}");
+                // A head lit already sent back is never close; test that first.
+                if self.scout
+                    && refs.get(&rejected(*n)).map(String::as_str) != Some(head)
+                    && self.src.awaiting_check(pr, head, &why, &now()?)?
+                {
+                    self.pending.borrow_mut().push(*n);
+                }
                 continue;
             }
             let held = refs.get(&rejected(*n));
@@ -245,6 +252,35 @@ impl Intake<'_> {
         }
         Ok(())
     }
+    /// A batch about to leave with one PR, while others are still running the required check, waits
+    /// for them: at most `--boarding-window` after the lone PR went green, and never when nothing
+    /// else is close. True when the batch should wait this pass.
+    fn hold_for_boarding(&self, aboard: &str, green: &str, ready: usize) -> Result<bool> {
+        let pending = self.pending.borrow();
+        if self.boarding == 0 || pending.is_empty() || green.is_empty() {
+            return Ok(false);
+        }
+        let list = pending
+            .iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let waited = seconds(green, &now()?)?;
+        let branch = self.src.branch;
+        if waited >= self.boarding {
+            println!("Boarding closed: {aboard} went green {waited}s ago, past the {}s window; leaving with 1 aboard.", self.boarding);
+            return Ok(false);
+        }
+        let left = self.boarding - waited.max(0);
+        println!(
+            "Batch plan: holding 1 of {ready} ready PRs ({list} still running the required check; up to {left}s more of the {}s window since {aboard} went green).",
+            self.boarding
+        );
+        if self.board {
+            println!("Flight board [{branch}] | boarding | 1 aboard ({aboard}) | at check-in: {list} | departs within {left}s");
+        }
+        Ok(true)
+    }
     pub(super) fn pins(refs: &Refs) -> Vec<Member> {
         let mut pins = refs
             .iter()
@@ -263,8 +299,9 @@ impl Intake<'_> {
         &self,
         refs: &Refs,
         selected: Option<&[Member]>,
-        limit: Option<usize>,
+        cut: &Cut,
     ) -> Result<Option<(String, String)>> {
+        let limit = cut.limit;
         let base = refs
             .get(&self.target)
             .ok_or("Missing intake target branch")?;
@@ -278,6 +315,7 @@ impl Intake<'_> {
             .src
             .pull_many(&requests.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
         let mut source = Vec::new();
+        let mut green = Vec::new();
         for (n, h) in requests {
             let (pr, pinned) = &found[n];
             let reason = self.src.eligibility(pr, h)?;
@@ -293,17 +331,52 @@ impl Intake<'_> {
                 ("head", h.as_str().into()),
                 ("author", pr.field("author")?.field("login")?.clone()),
             ]));
+            // Only a fresh cut that may board reads the status time.
+            let board = cut.boarding && self.boarding > 0 && !self.pending.borrow().is_empty();
+            green.push(if board {
+                self.src
+                    .trusted(pr, h)
+                    .and_then(|s| string(s, "createdAt"))
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                String::new()
+            });
         }
-        if let Some(limit) = limit.filter(|&n| source.len() > n) {
-            println!(
-                "Batching {limit} of {} ready PRs; the rest wait for the next batch.",
-                source.len()
-            );
+        let ready = source.len();
+        let capped = limit.is_some_and(|n| ready > n);
+        if let Some(limit) = limit.filter(|&n| ready > n) {
             source.truncate(limit);
+            green.truncate(limit);
         }
         if source.is_empty() {
             return Ok(None);
         }
+        if cut.boarding && source.len() == 1 && limit != Some(1) {
+            let first = format!("#{}", source[0].field("number")?.number()?);
+            if self.hold_for_boarding(&first, &green[0], ready)? {
+                self.boarding_hold.set(true);
+                return Ok(None);
+            }
+        }
+        // A limit is named only when it cut the batch; a lane (a suspect group, a singleton) always is.
+        let mut reasons = Vec::new();
+        if capped || !cut.sized {
+            reasons.push(cut.why.as_str());
+        }
+        if capped {
+            reasons.push("the rest wait for the next batch");
+        }
+        reasons.retain(|r| !r.is_empty());
+        let detail = if reasons.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", reasons.join("; "))
+        };
+        println!(
+            "Batch plan: taking {} of {ready} ready PRs{detail}.",
+            source.len()
+        );
         self.fetch(
             std::iter::once(base.as_str()).chain(source.iter().map(|v| string(v, "head").unwrap())),
         )?;
@@ -488,4 +561,15 @@ impl Intake<'_> {
         edits.push((self.active.clone(), lock.into(), next));
         Ok(edits)
     }
+}
+
+/// How one batch is cut from the ready PRs.
+pub(super) struct Cut {
+    pub limit: Option<usize>,
+    /// Why this size, in the plan line.
+    pub why: String,
+    /// A fresh batch from the ready list: it may wait for PRs about to be ready.
+    pub boarding: bool,
+    /// `why` names the size limit, which is told only when it cut the batch.
+    pub sized: bool,
 }

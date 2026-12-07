@@ -694,6 +694,13 @@ def max_batch_option(text):
     return int(text)
 
 
+def minutes_option(text):
+    """--boarding-window: a whole number of minutes from 0 (off) to a day."""
+    if not re.fullmatch(r"0|[1-9]\d*", text) or int(text) > 1440:
+        raise argparse.ArgumentTypeError("expected a whole number of minutes, 0 to 1440")
+    return int(text)
+
+
 def intake_options(parser):
     parser.add_argument("repository")
     parser.add_argument("--branch", default="main")
@@ -716,6 +723,24 @@ def intake_options(parser):
         type=max_batch_option,
         metavar="N|auto",
         help="Most ready PRs in one fresh batch; auto sizes it from the recent share of red PRs",
+    )
+    parser.add_argument(
+        "--boarding-window",
+        type=minutes_option,
+        default=0,
+        metavar="MINUTES",
+        help="Longest a lone ready PR waits for others still running the required check, counted "
+        "from its green time (0 to 1440); 0, the default, never waits",
+    )
+    parser.add_argument(
+        "--no-flight-board",
+        action="store_true",
+        help="Leave out the departures-board lines of the log",
+    )
+    parser.add_argument(
+        "--flight-notes",
+        action="store_true",
+        help="Comment on each source when its batch lands, and open a returned PR's note with a go-around line",
     )
     parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L], withdraw N HEAD, report N"
     return parser
@@ -1107,6 +1132,9 @@ def main():
             original_prs_only=known.original_prs_only,
             max_batch=known.max_batch,
             direct_context=known.direct_context,
+            boarding_window=known.boarding_window,
+            flight_board=not known.no_flight_board,
+            flight_notes=known.flight_notes,
         )
         return 0
     args = p.parse_args()
