@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import re
+import time
 
 from . import github
 
@@ -42,6 +43,29 @@ def pin_ref(number):
 
 def reject_ref(number):
     return f"refs/heads/lit/rejected/{number}"
+
+
+# GitHub answers UNKNOWN for a few seconds while it recomputes mergeability, for example on every
+# open PR right after a push to the branch. Read such a source again this many times, this many
+# seconds apart, before holding it.
+SETTLE_READS, SETTLE_PAUSE = 3, 5
+
+
+def settle(sources, reread):
+    """`sources` ({number: (pr, pin)}) after reading again, a bounded number of times, each open
+    source whose merge state GitHub is still computing. `reread(numbers)` reads those again."""
+    for _ in range(SETTLE_READS):
+        unknown = sorted(
+            n for n, (pr, _) in sources.items()
+            if pr and pr.get("state") == "OPEN" and pr.get("mergeStateStatus") == "UNKNOWN"
+        )
+        if not unknown:
+            break
+        named = ", ".join(f"#{n}" for n in unknown)
+        print(f"GitHub is still computing whether {named} can merge; reading again in {SETTLE_PAUSE}s.", flush=True)
+        time.sleep(SETTLE_PAUSE)
+        sources.update(reread(unknown))
+    return sources
 
 
 def pull_many(repository, numbers):
@@ -168,7 +192,8 @@ def awaiting_check(repository, pr, head, context, reason, now):
 def verify_sources(repository, branch, members, context):
     if not members:
         raise Ineligible("A batch needs at least one pinned source")
-    sources = pull_many(repository, (n for n, _ in members))
+    numbers = [n for n, _ in members]
+    sources = settle(pull_many(repository, numbers), lambda unknown: pull_many(repository, unknown))
     green = {}
     for number, head in members:
         pr, pin = sources[number]

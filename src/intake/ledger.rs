@@ -76,6 +76,7 @@ impl Intake<'_> {
         args.extend(edits.into_iter().map(|(r, _, new)| format!("{new}:{r}")));
         self.repo
             .bytes(&args.iter().map(String::as_str).collect::<Vec<_>>(), None)?;
+        self.pushes.set(self.pushes.get() + 1);
         Ok(())
     }
     pub(super) fn fetch<'a>(&self, heads: impl IntoIterator<Item = &'a str>) -> Result<()> {
@@ -188,9 +189,26 @@ impl Intake<'_> {
         }
         Ok(())
     }
+    /// Pins each ready source at its head. When another coordinator (the batcher, or a second
+    /// `ready`) moves an intake ref first, reads the refs again and pins what is still missing.
     pub(super) fn register(&self, numbers: &[u64]) -> Result<()> {
+        let mut race = 0;
+        loop {
+            match self.register_once(numbers) {
+                Err(Error::Operation(e)) if race < LEASE_RACES && lease_lost(&e) => {
+                    race += 1;
+                    println!(
+                        "Another coordinator moved the intake refs first; reading them again: {}",
+                        direct::refusal(&e)
+                    );
+                }
+                result => return result,
+            }
+        }
+    }
+    fn register_once(&self, numbers: &[u64]) -> Result<()> {
         let refs = self.refs()?;
-        let sources = self.src.pull_many(numbers)?;
+        let sources = self.src.settle(self.src.pull_many(numbers)?)?;
         let mut edits = Vec::new();
         let mut admitted = 0;
         let mut returned = Vec::new();

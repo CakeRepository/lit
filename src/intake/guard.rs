@@ -2,6 +2,12 @@
 use super::*;
 /// A pending status older than this (seconds) is stuck, not close.
 const PENDING_FRESH: i64 = 3600;
+/// GitHub answers UNKNOWN for a few seconds while it recomputes mergeability, for example on every
+/// open PR right after a push to the branch. Read such a source again this many times, this many
+/// seconds apart, before holding it.
+const SETTLE_READS: usize = 3;
+const SETTLE_PAUSE: u64 = 5;
+type Pulled = BTreeMap<u64, (Value, Option<String>)>;
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
 pub(super) fn pin(n: u64) -> String {
     format!("refs/heads/lit/ready/{n}")
@@ -275,11 +281,37 @@ impl Sources<'_> {
                     .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
         )
     }
+    /// `sources` after reading again, a bounded number of times, each open source whose merge
+    /// state GitHub is still computing.
+    pub fn settle(&self, mut sources: Pulled) -> Result<Pulled> {
+        for _ in 0..SETTLE_READS {
+            let unknown: Vec<u64> = sources
+                .iter()
+                .filter(|(_, (pr, _))| {
+                    string(pr, "state") == Some("OPEN")
+                        && string(pr, "mergeStateStatus") == Some("UNKNOWN")
+                })
+                .map(|(n, _)| *n)
+                .collect();
+            if unknown.is_empty() {
+                break;
+            }
+            let named = unknown.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
+            println!(
+                "GitHub is still computing whether {} can merge; reading again in {SETTLE_PAUSE}s.",
+                named.join(", ")
+            );
+            pause(SETTLE_PAUSE);
+            sources.extend(self.pull_many(&unknown)?);
+        }
+        Ok(sources)
+    }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
         }
-        let sources = self.pull_many(&members.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+        let numbers = members.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+        let sources = self.settle(self.pull_many(&numbers)?)?;
         let mut times = Map::new();
         for (n, head) in members {
             let (pr, pin) = &sources[n];

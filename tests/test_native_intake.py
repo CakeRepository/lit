@@ -973,3 +973,87 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("--boarding-window", "5", "tick")
         record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["tip"], tip)
+
+    def test_a_ready_pr_github_still_marks_unknown_is_read_again_and_admitted(self):
+        # Right after a push to main GitHub answers UNKNOWN for a few seconds; lit reads again.
+        n, head = self.members[0]
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={})])
+        unknown = dict(self.prs[n], mergeStateStatus="UNKNOWN")
+        self.gql(f"p{n}:pullRequest", dict(repository={f"p{n}": unknown, f"r{n}": None}))
+        # The batcher's take-over read and its pinning read both see UNKNOWN.
+        self.rules[-1]["replies"] = [self.rules[-1]["reply"], self.rules[-1].pop("reply")] + [
+            dict(data=dict(repository={f"p{n}": self.prs[n], f"r{n}": dict(target=dict(oid=head))}))] * 8
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr=f"pr{n}", head=head))
+        side = self.parity("--original-prs-only", "tick")
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+
+    def test_ready_rereads_the_pins_when_another_coordinator_pinned_first(self):
+        # The remote pins source 1 itself during the first push, as the batcher would between
+        # lit's read of the refs and its push; lit reads the refs again and pins only source 2.
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(
+            "#!/bin/sh\n"
+            "cat >/dev/null\n"
+            '[ -e "$GIT_DIR/raced" ] && exit 0\n'
+            ': > "$GIT_DIR/raced"\n'
+            f"env -u GIT_QUARANTINE_PATH -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES "
+            f"git update-ref refs/heads/lit/ready/1 {self.members[0][1]}\n"
+        )
+        hook.chmod(0o755)
+        self.pulls([1, 2])
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        for n, head in self.members:
+            self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr=f"pr{n}", head=head))
+        side = self.parity("--original-prs-only", "ready", "1", "2")
+        self.assertTrue((side / "intake-remote.git" / "raced").exists())
+        enqueued = [m["body"]["variables"]["pr"] for m in self.mutations(side) if "enqueuePullRequest" in m["body"]["query"]]
+        self.assertEqual(enqueued, ["pr1", "pr2"])
+
+    def test_a_queue_failure_no_source_could_cause_goes_around_once_at_the_same_head(self):
+        from zipfile import ZipFile, ZIP_DEFLATED
+        n, head = self.members[0]
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=n, head=head, author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            solo, _ = Engine(repo, self.root / "solo").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{solo}", solo)
+        git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.lock(dict(base=self.base, tip=solo, members=[[n, head]], remaining=[], started=WHEN), parent=solo)
+        # The batch PR's own run passed; the merge queue then removed it for a failed check.
+        self.prs[78] = self.pr(78, solo)
+        self.pulls([n])
+        self.pulls([78])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=78, state="OPEN", headRefOid=solo, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(
+            nodes=[dict(id="removal-1", reason="failed_checks")])))))
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[
+            dict(id=456, head_branch=f"gh-readonly-queue/main/pr-78-{self.base}", head_sha="group",
+                 status="completed", run_attempt=1, created_at=WHEN)]))
+        zip_path = f"repos/{REPO}/actions/artifacts/213/zip"
+        self.get("actions/runs/456/artifacts?per_page=100&page=1", dict(artifacts=[
+            dict(name="lit-tests", expired=False, archive_download_url=zip_path)]))
+        # The failing test read only a file the source never touched.
+        with ZipFile(self.root / "flaky.zip", "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("suite/result.json", json.dumps(dict(job="suite", failed_reads={
+                "test_page": dict(tracked=["README"], absent=[], listings=[])})))
+        self.rules.append(dict(method="GET", path="/" + zip_path, file="flaky.zip"))
+        self.get(f"commits/{self.base}/status?per_page=100", dict(statuses=[
+            dict(context=CONTEXT, state="success", creator=dict(login="github-actions[bot]"))]))
+        self.rules.append(dict(method="POST", path=f"/repos/{REPO}/issues/78/comments", reply={}))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                 dict(pr="pr78", head=solo))
+        side = self.parity("drain", "--no-wait")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["requeued"], "removal-1")
+        self.assertEqual(record["tip"], solo)
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+        comment, enqueue = self.mutations(side)
+        self.assertEqual(comment["path"], f"/repos/{REPO}/issues/78/comments")
+        self.assertIn(f"`main` at `{self.base}` passed `{CONTEXT}`", comment["body"]["body"])
+        self.assertIn("- Failing tests: `test_page`\n", comment["body"]["body"])
+        self.assertEqual(enqueue["body"]["variables"], dict(pr="pr78", head=solo))

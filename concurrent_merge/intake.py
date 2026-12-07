@@ -12,7 +12,7 @@ import time
 import zipfile
 
 from . import github
-from .blame import changed_paths, verdict
+from .blame import changed_paths, suspects, verdict
 from .inputs import verified_changes
 from .intake_audit import audit
 from .proposal import create_pull, prior_pulls
@@ -30,6 +30,7 @@ from .intake_guard import (
     reject_ref,
     pull,
     pull_many,
+    settle,
     trusted_status,
     verify_sources,
 )
@@ -71,16 +72,18 @@ RETURNED = "lit-returned"
 NAMED_TESTS = 10
 
 
+def named_tests(tests):
+    named = ", ".join(f"`{t}`" for t in tests[:NAMED_TESTS])
+    if len(tests) > NAMED_TESTS:
+        named += f" and {len(tests) - NAMED_TESTS} more"
+    return named
+
+
 def returned_note(batch, base, head, check, tests, flight=False):
     """The comment that sends a failed source back to its author. With the flight board on, it
     opens with a kind line that calls the return a go-around."""
     check = f"`{check}`" if check else "a required check; see the batch's checks"
-    if tests:
-        named = ", ".join(f"`{t}`" for t in tests[:NAMED_TESTS])
-        if len(tests) > NAMED_TESTS:
-            named += f" and {len(tests) - NAMED_TESTS} more"
-    else:
-        named = "lit found no test receipts; see the batch's checks"
+    named = named_tests(tests) if tests else "lit found no test receipts; see the batch's checks"
     go_around = (
         f"Go-around: batch #{batch} could not land with this PR aboard, so it is circling back to you. "
         "Nothing is lost; the details below say what failed and what to fix.\n\n"
@@ -95,6 +98,18 @@ def returned_note(batch, base, head, check, tests, flight=False):
         f"- Failing tests: {named}\n\n"
         "Push a fix to this branch and lit takes the PR back on its next pass and removes the "
         f"`{RETURNED}` label.\n"
+    )
+
+
+def requeued_note(branch, head, context, tests):
+    """The comment on a batch lit queues again at the same head after a failure none of its PRs could cause."""
+    return (
+        "lit queued this batch again at the same head. The merge queue removed it for a failed "
+        "required check, but no PR aboard changed anything the failing tests read (lit's test "
+        f"receipts), and `{branch}` at `{head}` passed `{context}`. The queue runs every required "
+        "check again; nothing is marked as passed. lit does this once per batch: if it fails again, "
+        "its PRs go back to their authors as usual.\n\n"
+        f"- Failing tests: {named_tests(tests)}\n"
     )
 
 
@@ -281,6 +296,16 @@ def stack_depth_for(stack_depth, record):
     return 1 if stack_depth == 1 else 0
 
 
+# How many times in a row a pass re-reads the intake after another coordinator moved its refs
+# first. Each race means the other coordinator made progress, so it costs no failure budget.
+LEASE_RACES = 8
+
+
+def lease_lost(said):
+    """True when a leased push failed because another coordinator moved one of its refs first."""
+    return "(stale info)" in said or "cannot lock ref" in said
+
+
 def refusal(said):
     """The line of a refused push that says why: what the remote said, else git's rejection line."""
     said = said.removeprefix("git push:")
@@ -335,6 +360,7 @@ class Intake:
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
         self.pending = []
         self.boarding_hold = False
+        self.pushes = 0  # leased pushes that landed, so a long drain bounds only consecutive races
         self.repository, self.branch, self.context = repository, branch, context
         self.url = "https://github.com/" + repository + ".git"
         self.target = "refs/heads/" + branch
@@ -363,6 +389,7 @@ class Intake:
         leases = [f"--force-with-lease={ref}:{old}" for ref, old, _ in edits]
         specs = [f"{new}:{ref}" for ref, _, new in edits]
         self.repo.run("push", "--atomic", *leases, self.url, *specs)
+        self.pushes += 1
 
     def fetch_commits(self, heads):
         """Transfer missing immutable objects together. GitHub owns live readiness."""
@@ -405,9 +432,21 @@ class Intake:
             edits.append((history, "", old))
 
     def register(self, numbers):
+        """Pin each ready source at its head. When another coordinator (the batcher, or a second
+        `ready`) moves an intake ref first, read the refs again and pin what is still missing."""
+        for race in range(LEASE_RACES + 1):
+            try:
+                return self.register_once(numbers)
+            except RuntimeError as error:
+                if race == LEASE_RACES or not lease_lost(str(error)):
+                    raise
+                print(f"Another coordinator moved the intake refs first; reading them again: {refusal(str(error))}", flush=True)
+
+    def register_once(self, numbers):
         refs, edits, returned = self.refs(), [], []
         admitted = 0
-        for n, (pr, _) in pull_many(self.repository, numbers).items():
+        sources = settle(pull_many(self.repository, numbers), lambda unknown: pull_many(self.repository, unknown))
+        for n, (pr, _) in sources.items():
             head = pr["headRefOid"] if pr else ""
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
@@ -910,12 +949,18 @@ class Intake:
                 record,
                 "rechecking the existing batch after a native merge conflict",
             )
+        if removal and not red and record.get("requeued") == removal["id"]:
+            if green:
+                return self.admit_checked(refs, lock, record, pr, None)
+            return self.wait_reason(number, record, "queueing the batch again after a failure none of its PRs could cause")
         if removed or red:
             if reason in (None, "merge_conflict"):
                 reason = "failed_checks"
             members = record["members"]
             print(f"Batch #{number} left admission: {reason}", flush=True)
             log_round(record, now(), False)
+            if reason == "failed_checks" and removal and not red and self.requeue(refs, lock, record, number, trusted, removal):
+                return True
             # A red PR status names the check that failed; a queue removal does not.
             check = self.context if status in ("FAILURE", "ERROR") else None
             if reason == "failed_checks" and len(members) > 1:
@@ -952,6 +997,48 @@ class Intake:
             number,
             record,
             f"batch checks {status or 'pending'}, GitHub merge state {pr['mergeStateStatus']}",
+        )
+
+    def requeue(self, refs, lock, record, number, trusted, removal):
+        """Once per batch, queue a batch the merge queue removed for failed checks again at the same
+        head, when no failing test file read anything its PRs changed (lit's receipts) and the
+        branch it lands on passed the required check. The queue runs every check again."""
+        if "requeued" in record or record.get("stacked"):
+            return False
+        try:
+            changes = member_changes(self.repo, record)
+            failed = self.failed_reads(number, trusted) if changes else {}
+        except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            return False
+        if not failed or any(suspects(failed, changes).values()):
+            return False
+        head = refs[self.target]
+        if not self.passed(head):
+            return False
+        tests = sorted(failed)
+        print(
+            f"Batch #{number}: no PR aboard changed anything {named_tests(tests)} read, and {self.branch} "
+            f"at {head[:12]} passed {self.context}; queueing the same head once more.",
+            flush=True,
+        )
+        self.push([(self.active, lock, self.record(dict(record, requeued=removal["id"]), lock))])
+        try:
+            github.rest("POST", f"repos/{self.repository}/issues/{number}/comments",
+                        body=dict(body=requeued_note(self.branch, head, self.context, tests)))
+        except (github.GitHubError, OSError, ValueError):
+            print(f"Could not comment on batch #{number}.", flush=True)
+        return True
+
+    def passed(self, sha):
+        """Whether commit `sha` carries a successful required status posted by GitHub Actions."""
+        try:
+            data = github.rest("GET", f"repos/{self.repository}/commits/{sha}/status", dict(per_page=100))
+        except (github.GitHubError, OSError, ValueError):
+            return False
+        return any(
+            s.get("context") == self.context and s.get("state") == "success"
+            and (s.get("creator") or {}).get("login") == "github-actions[bot]"
+            for s in (data or {}).get("statuses") or []
         )
 
     def queue_instead(self, lock, record, why):
@@ -1342,17 +1429,29 @@ class Intake:
             self.pending = []
 
     def drain(self, wait=True):
-        for attempt in range(4):
+        failures = races = 0
+        pushed = self.pushes
+        while True:
             try:
                 return self._drain(wait)
             except (RuntimeError, subprocess.CalledProcessError, OSError) as error:
-                if attempt == 3:
+                # Another coordinator won a race for an intake ref: it moved the intake on, so
+                # read it again and resume from there without spending the failure budget.
+                # Only races with no push of ours in between count toward the bound.
+                if pushed != self.pushes:
+                    races, pushed = 0, self.pushes
+                if lease_lost(str(error)) and races < LEASE_RACES:
+                    races += 1
+                    print(f"Another coordinator moved the intake refs first; resuming from them: {refusal(str(error))}", flush=True)
+                    continue
+                if failures == 3:
                     raise
                 print(
                     f"Re-reading the durable intake after a failed operation: {error}",
                     flush=True,
                 )
-                time.sleep(2**attempt)
+                time.sleep(2**failures)
+                failures += 1
 
     def start_parallel(self, refs, lock, record, parallel):
         groups = record["remaining"]

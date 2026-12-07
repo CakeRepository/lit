@@ -221,7 +221,25 @@ impl Intake<'_> {
         group: Option<&str>,
         remaining: Vec<Value>,
     ) -> Result<Blamed> {
-        let measured = (|| -> Result<(Map, BTreeMap<String, Vec<String>>)> {
+        let (failed, changed) = self.measure(n, row, m, trusted, group).unwrap_or_else(|e| {
+            println!("Blame unavailable: {e}");
+            (Map::new(), BTreeMap::new())
+        });
+        let tests = failed.keys().cloned().collect();
+        let (remove, pending, why) = choose(m, remaining, failed, changed)?;
+        Ok((remove, pending, why, tests))
+    }
+    /// The failing test files with what each read, and the paths each member's own step of the
+    /// batch chain changed; both empty when the chain is not one step per member.
+    pub(super) fn measure(
+        &self,
+        n: u64,
+        row: &Value,
+        m: &[Member],
+        trusted: Option<&Value>,
+        group: Option<&str>,
+    ) -> Result<(Map, BTreeMap<String, Vec<String>>)> {
+        {
             let head = row.field("tip")?.string()?;
             let base = row.field("base")?.string()?;
             let chain = self.repo.text(
@@ -252,14 +270,7 @@ impl Intake<'_> {
                 );
             }
             Ok((self.failed_reads(n, trusted, group), changed))
-        })();
-        let (failed, changed) = measured.unwrap_or_else(|e| {
-            println!("Blame unavailable: {e}");
-            (Map::new(), BTreeMap::new())
-        });
-        let tests = failed.keys().cloned().collect();
-        let (remove, pending, why) = choose(m, remaining, failed, changed)?;
-        Ok((remove, pending, why, tests))
+        }
     }
     /// The failing test files, with what each read, from the receipts of batch `n`'s newest
     /// merge group, or of the run behind its PR status. Empty when the runs kept no receipts.

@@ -55,6 +55,19 @@ impl std::fmt::Display for Error {
 fn hold(s: impl Into<String>) -> Error {
     Error::Hold(s.into())
 }
+/// How many times in a row a pass re-reads the intake after another coordinator moved its refs
+/// first. Each race means the other coordinator made progress, so it costs no failure budget.
+const LEASE_RACES: usize = 8;
+/// True when a leased push failed because another coordinator moved one of its refs first.
+fn lease_lost(said: &str) -> bool {
+    said.contains("(stale info)") || said.contains("cannot lock ref")
+}
+/// Sleeps, except in a parity replay, which runs on a fixed clock.
+fn pause(seconds: u64) {
+    if crate::parity::epoch().is_none() {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+    }
+}
 fn string<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k)?.string().ok()
 }
@@ -169,6 +182,8 @@ struct Intake<'a> {
     verified: Option<(String, String, Vec<Member>)>,
     preview: Option<(String, String, bool)>,
     last_wait: Option<(u64, String, i64)>,
+    /// Leased pushes that landed, so a long drain bounds only consecutive races.
+    pushes: Cell<u64>,
 }
 fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
     let err = |s: String| Error::Usage(args::error("intake", HELP, s));
@@ -335,6 +350,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         verified: None,
         preview: None,
         last_wait: None,
+        pushes: Cell::new(0),
     };
     match action {
         "withdraw" => {

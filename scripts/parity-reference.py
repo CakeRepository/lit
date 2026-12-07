@@ -13,7 +13,7 @@ if epoch and sys.argv[1:2] == ["cached-run"]:
                                clock=lambda: datetime.fromtimestamp(int(epoch), timezone.utc),
                                rng=lambda: 0.5)
 if epoch and sys.argv[1:2] == ["intake"]:
-    from concurrent_merge import intake, intake_audit
+    from concurrent_merge import intake, intake_audit, intake_guard
 
     class Clock(datetime):
         @classmethod
@@ -21,7 +21,7 @@ if epoch and sys.argv[1:2] == ["intake"]:
             return cls.fromtimestamp(int(epoch), tz)
 
     intake.datetime = intake_audit.datetime = Clock
-    intake.time = SimpleNamespace(sleep=lambda _: None)
+    intake.time = intake_guard.time = SimpleNamespace(sleep=lambda _: None)
 
 from concurrent_merge.cli import main
 sys.exit(main())

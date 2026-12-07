@@ -3,7 +3,6 @@ use guard::{approved, batch_name, pin};
 use ledger::Cut;
 /// The most likely a flight in the air may be to go red for `--stack-depth auto` to stack behind it.
 const STACK_RED_LIMIT: f64 = 0.25;
-use std::time::Duration;
 const REMOVED: &str = "REMOVED_FROM_MERGE_QUEUE_EVENT";
 enum Step {
     Changed,
@@ -580,12 +579,29 @@ impl Intake<'_> {
                 "rechecking the existing batch after a native merge conflict".into(),
             );
         }
+        if removal.is_some_and(|r| !red && row.get("requeued") == r.get("id")) {
+            if green {
+                return self.checked(refs, lock, row, &pr, None);
+            }
+            return self.wait_reason(
+                n,
+                row,
+                "queueing the batch again after a failure none of its PRs could cause".into(),
+            );
+        }
         if removal.is_some() || red {
             let reason = reason
                 .filter(|r| *r != "merge_conflict")
                 .unwrap_or("failed_checks");
             println!("Batch #{n} left admission: {reason}");
             log_round(row, now().ok().as_deref(), false);
+            if reason == "failed_checks" && !red {
+                if let Some(removal) = removal {
+                    if self.requeue(refs, lock, row, n, &m, trusted, removal)? {
+                        return Ok(true);
+                    }
+                }
+            }
             // A red PR status names the check that failed; a queue removal does not.
             let check = red.then_some(self.src.context);
             if reason == "failed_checks" && m.len() > 1 {
@@ -637,6 +653,75 @@ impl Intake<'_> {
                 status.unwrap_or("pending")
             ),
         )
+    }
+    /// Once per batch, queues a batch the merge queue removed for failed checks again at the same
+    /// head, when no failing test file read anything its PRs changed (lit's receipts) and the
+    /// branch it lands on passed the required check. The queue runs every check again.
+    #[allow(clippy::too_many_arguments)]
+    fn requeue(
+        &self,
+        refs: &Refs,
+        lock: &str,
+        row: &Value,
+        n: u64,
+        m: &[Member],
+        trusted: Option<&Value>,
+        removal: &Value,
+    ) -> Result<bool> {
+        if row.get("requeued").is_some() || row.get("stacked").is_some_and(Value::truthy) {
+            return Ok(false);
+        }
+        let Ok((failed, changed)) = self.measure(n, row, m, trusted, None) else {
+            return Ok(false);
+        };
+        if failed.is_empty() {
+            return Ok(false);
+        }
+        let tests: Vec<String> = failed.keys().cloned().collect();
+        let verdict = crate::reports::verdict(failed, &changed)?;
+        if verdict.field("rerun")?.array()?.len() != tests.len() {
+            return Ok(false);
+        }
+        let head = refs.get(&self.target).ok_or("Missing target branch")?;
+        if !self.passed(head) {
+            return Ok(false);
+        }
+        println!(
+            "Batch #{n}: no PR aboard changed anything {} read, and {} at {} passed {}; queueing the same head once more.",
+            named_tests(&tests),
+            self.src.branch,
+            &head[..12],
+            self.src.context
+        );
+        self.change_record(lock, &with(row, "requeued", removal.field("id")?.clone())?)?;
+        let body = requeued_note(self.src.branch, head, self.src.context, &tests);
+        let sent = self.src.client.post(
+            &format!("repos/{}/issues/{n}/comments", self.src.repository),
+            object([("body", Value::String(body))]),
+        );
+        if sent.is_err() {
+            println!("Could not comment on batch #{n}.");
+        }
+        Ok(true)
+    }
+    /// Whether commit `sha` carries a successful required status posted by GitHub Actions.
+    fn passed(&self, sha: &str) -> bool {
+        let Ok(data) = self.src.client.get(&format!(
+            "repos/{}/commits/{sha}/status?per_page=100",
+            self.src.repository
+        )) else {
+            return false;
+        };
+        data.get("statuses")
+            .and_then(|s| s.array().ok())
+            .is_some_and(|statuses| {
+                statuses.iter().any(|s| {
+                    string(s, "context") == Some(self.src.context)
+                        && string(s, "state") == Some("success")
+                        && s.get("creator").and_then(|c| string(c, "login"))
+                            == Some("github-actions[bot]")
+                })
+            })
     }
     /// Tells each source in `reject` that batch `n` failed with it and sends it back to its
     /// author: one comment naming the main commit, the failing check and the failing tests,
@@ -889,16 +974,31 @@ impl Intake<'_> {
         result
     }
     pub(super) fn drain(&mut self, wait: bool) -> Result<()> {
-        for attempt in 0..4 {
+        let (mut failures, mut races, mut pushed) = (0, 0, self.pushes.get());
+        loop {
             match self.pass(wait) {
-                Err(Error::Operation(e)) if attempt < 3 => {
+                Err(Error::Operation(e)) => {
+                    // Another coordinator won a race for an intake ref: it moved the intake on, so
+                    // read it again and resume from there without spending the failure budget.
+                    // Only races with no push of ours in between count toward the bound.
+                    if pushed != self.pushes.get() {
+                        (races, pushed) = (0, self.pushes.get());
+                    }
+                    if lease_lost(&e) && races < LEASE_RACES {
+                        races += 1;
+                        println!("Another coordinator moved the intake refs first; resuming from them: {}", direct::refusal(&e));
+                        continue;
+                    }
+                    if failures == 3 {
+                        return Err(Error::Operation(e));
+                    }
                     println!("Re-reading the durable intake after a failed operation: {e}");
-                    pause(1 << attempt);
+                    pause(1 << failures);
+                    failures += 1;
                 }
                 result => return result,
             }
         }
-        unreachable!()
     }
     fn start_parallel(
         &mut self,
@@ -1283,16 +1383,7 @@ pub(super) fn returned_note(
     let tests = if tests.is_empty() {
         "lit found no test receipts; see the batch's checks".to_owned()
     } else {
-        let mut named = tests
-            .iter()
-            .take(NAMED_TESTS)
-            .map(|t| format!("`{t}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if tests.len() > NAMED_TESTS {
-            named.push_str(&format!(" and {} more", tests.len() - NAMED_TESTS));
-        }
-        named
+        named_tests(tests)
     };
     let go_around = if flight {
         format!("Go-around: batch #{batch} could not land with this PR aboard, so it is circling back to you. Nothing is lost; the details below say what failed and what to fix.
@@ -1308,6 +1399,32 @@ pub(super) fn returned_note(
          - Failed check: {check}\n\
          - Failing tests: {tests}\n\n\
          Push a fix to this branch and lit takes the PR back on its next pass and removes the `{RETURNED}` label.\n"
+    )
+}
+
+fn named_tests(tests: &[String]) -> String {
+    let mut named = tests
+        .iter()
+        .take(NAMED_TESTS)
+        .map(|t| format!("`{t}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if tests.len() > NAMED_TESTS {
+        named.push_str(&format!(" and {} more", tests.len() - NAMED_TESTS));
+    }
+    named
+}
+
+/// The comment on a batch lit queues again at the same head after a failure none of its PRs could cause.
+pub(super) fn requeued_note(branch: &str, head: &str, context: &str, tests: &[String]) -> String {
+    format!(
+        "lit queued this batch again at the same head. The merge queue removed it for a failed \
+         required check, but no PR aboard changed anything the failing tests read (lit's test \
+         receipts), and `{branch}` at `{head}` passed `{context}`. The queue runs every required \
+         check again; nothing is marked as passed. lit does this once per batch: if it fails again, \
+         its PRs go back to their authors as usual.\n\n\
+         - Failing tests: {}\n",
+        named_tests(tests)
     )
 }
 
@@ -1340,15 +1457,33 @@ pub(super) fn landed_note(
     note + "\n"
 }
 
-fn pause(seconds: u64) {
-    if crate::parity::epoch().is_none() {
-        std::thread::sleep(Duration::from_secs(seconds));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_ref_another_coordinator_moved_first_counts_as_a_race() {
+        assert!(lease_lost(
+            "git push: To x
+ ! [rejected]  abc -> lit/active/main (stale info)"
+        ));
+        assert!(lease_lost(
+            "git push: remote: error: cannot lock ref 'refs/heads/lit/ready/1': reference already exists"
+        ));
+        assert!(!lease_lost(
+            "git push: remote: error: GH006: Protected branch update failed"
+        ));
+        assert!(!lease_lost("git fetch: unable to access"));
+    }
+    #[test]
+    fn the_requeue_note_names_the_green_branch_and_promises_nothing_passed() {
+        let note = requeued_note("main", "abc", "CI / tests", &["a.test.tsx".into()]);
+        assert!(note.contains("`main` at `abc` passed `CI / tests`"));
+        assert!(note.contains("nothing is marked as passed"));
+        assert!(note.ends_with(
+            "- Failing tests: `a.test.tsx`
+"
+        ));
+    }
     fn flight(sources: usize, red: Option<[f64; 2]>) -> Value {
         let h = "a".repeat(40);
         let rows: Vec<String> = (1..=sources).map(|n| format!("[{n},\"{h}\"]")).collect();
