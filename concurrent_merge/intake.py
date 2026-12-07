@@ -265,6 +265,22 @@ def batch_limit(max_batch, record):
     return max_batch
 
 
+STACK_RED_LIMIT = 0.25
+
+
+def flight_red(record):
+    """How likely the flight in the air is to go red: one or more of its sources is red."""
+    return 1 - (1 - red_share(record.get("red"))) ** len(record.get("members", ()))
+
+
+def stack_depth_for(stack_depth, record):
+    """Flights that may be stacked behind the one in the air: 0 or 1. `auto` stacks only while the
+    flight in the air is at most STACK_RED_LIMIT likely to go red; `plan` never cuts."""
+    if stack_depth == "auto":
+        return 1 if flight_red(record) <= STACK_RED_LIMIT else 0
+    return 1 if stack_depth == 1 else 0
+
+
 def refusal(said):
     """The line of a refused push that says why: what the remote said, else git's rejection line."""
     said = said.removeprefix("git push:")
@@ -301,7 +317,7 @@ def direct_overlap(branch, footprints, extra):
 class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
-        direct_context=None, boarding=0, flight_board=True, flight_notes=False,
+        direct_context=None, boarding=0, flight_board=True, flight_notes=False, stack_depth=0,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -312,7 +328,10 @@ class Intake:
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
         self.flight_board = flight_board  # departures-board log lines
+        self.group_seen = False  # the flight in the air has a protected group
         self.flight_notes = flight_notes  # comments on landed and returned PRs
+        # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
+        self.stack_depth = stack_depth
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
         self.pending = []
         self.boarding_hold = False
@@ -465,7 +484,7 @@ class Intake:
                 )
         return record
 
-    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False, isolated_sibling=False, guard=()):
+    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False, isolated_sibling=False, guard=(), successor_of=None):
         self.fetch_commits([refs[self.target]])
         members = manifest(self.repo, batch_name(base, tip), tip, refs[self.target])
         green = verify_sources(self.repository, self.branch, members, self.context)
@@ -486,6 +505,8 @@ class Intake:
             record["isolating"] = True
         if isolated_sibling:
             record["isolated_sibling"] = True
+        if successor_of is not None:
+            record["successor_of"] = successor_of
         # A single source is a one-member batch too: its batch PR runs the full suites on the exact
         # tree the queue will build, and the queue group reuses that run while main has not moved.
         # (A record marked "individual" by an older coordinator still advances on the original PR.)
@@ -636,7 +657,7 @@ class Intake:
             if record.get("fresh"):
                 next["after_fresh"] = True
             next_lock = self.record(next, lock)
-        elif red and self.max_batch == "auto" and not self.original_prs_only:
+        elif red and "auto" in (self.max_batch, self.stack_depth) and not self.original_prs_only:
             # Keep the red counts between batches; an idle record has nothing left to do.
             next_lock = self.record(dict(remaining=[], red=red), lock)
         else:
@@ -724,12 +745,23 @@ class Intake:
             return "waiting"
         return True
 
+    def group_on_branch(self, refs, group):
+        """Whether the protected group is built directly on the branch, so that a failure of it is
+        this batch's own and not a predecessor's."""
+        try:
+            self.fetch_commits([refs[self.target], group])
+            return self.repo.run("merge-base", "--is-ancestor", group + "^1", refs[self.target], check=False).returncode == 0
+        except (RuntimeError, Ineligible, subprocess.SubprocessError):
+            return False
+
     def advance(self, refs, lock, record):
+        self.group_seen = False
         if record.get("individual"):
             return self.advance_individual(refs, lock, record)
-        progress = self.direct(refs, lock, record)
-        if progress is not None:
-            return progress
+        if "successor_of" not in record:
+            progress = self.direct(refs, lock, record)
+            if progress is not None:
+                return progress
         try:
             row = self.batch_pr(record)
         except Ineligible as error:
@@ -743,6 +775,8 @@ class Intake:
             return True
         number, tip = row["number"], record["tip"]
         if row["state"] == "MERGED":
+            if self.staged_after(record):
+                return False  # Account for both landings in queue order after promotion.
             self.fetch_commits([refs[self.target]])
             self.repo.run("merge-base", "--is-ancestor", tip, refs[self.target])
             print(
@@ -794,7 +828,12 @@ class Intake:
         if pr["isInMergeQueue"]:
             entry = pr.get("mergeQueueEntry") or {}
             group = (entry.get("headCommit") or {}).get("oid")
-            if len(record["members"]) > 1 and entry.get("position") == 1 and group:
+            self.group_seen = bool(group)
+            fast = not self.staged_after(record) and len(record["members"]) > 1 and entry.get("position") == 1 and group
+            if fast and record.get("stacked") and not self.group_on_branch(refs, group):
+                print(f"Batch #{number}: group {group[:12]} is not built on {self.branch} yet; its predecessor may own a failure.", flush=True)
+                fast = False
+            if fast:
                 try:
                     failed = failed_queue_check(self.repository, number, tip, group)
                 except (RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -809,6 +848,15 @@ class Intake:
                                     **(dict(reject=remove) if remove else {}))
                     self.return_to_authors(number, record, remove, failed, tests)
                     return True
+            if group and not record.get("isolating") and not record["remaining"]:
+                if self.stack_depth == "plan":
+                    self.plan_stack(refs, record, number)
+                elif stack_depth_for(self.stack_depth, record) >= 1:
+                    try:
+                        if self.start_successor(refs, lock, record, number):
+                            return True
+                    except Ineligible as why:
+                        print(f"Parallel lane held: {why}", flush=True)
             detail = (
                 f"protected group {group[:12]} assigned"
                 if group
@@ -820,6 +868,8 @@ class Intake:
                 f"native queue {entry.get('state')}, position {entry.get('position')}, {detail}",
             )
         if pr["mergeStateStatus"] == "DIRTY":
+            if self.staged_after(record):
+                return self.wait_reason(number, record, "waiting for predecessor settlement before recollecting a conflict")
             print(
                 f"Batch #{number} conflicts with current main; recollecting.",
                 flush=True,
@@ -837,21 +887,30 @@ class Intake:
         status = trusted.get("state")
         removal = removed[-1] if removed else None
         reason = removal["reason"] if removal else None
+        red = status in ("FAILURE", "ERROR")
+        green = status == "SUCCESS" and pr["mergeStateStatus"] == "CLEAN" and pr["reviewDecision"] in (None, "APPROVED")
+        if self.staged_after(record) and (removal or red):
+            return self.wait_reason(number, record, "waiting for predecessor settlement before handling a failed admission")
+        if record.get("stacked") and reason == "failed_checks" and not red:
+            if "confirm_removal" not in record:
+                updated = dict(record, confirm_removal=removal["id"])
+                self.push([(self.active, lock, self.record(updated, lock))])
+                return True
+            if record["confirm_removal"] == removal["id"]:
+                if green:
+                    return self.admit_checked(refs, lock, record, pr, None)
+                return self.wait_reason(number, record, "waiting to confirm the failed group after promotion")
         # A conflicting predecessor may itself fail and leave. That rejection
         # contains no failed test from this batch. Keep its existing green PR.
-        if reason == "merge_conflict" and status not in ("FAILURE", "ERROR"):
-            if (
-                status == "SUCCESS"
-                and pr["mergeStateStatus"] == "CLEAN"
-                and pr["reviewDecision"] in (None, "APPROVED")
-            ):
+        if reason == "merge_conflict" and not red:
+            if green:
                 return self.admit_checked(refs, lock, record, pr, removal)
             return self.wait_reason(
                 number,
                 record,
                 "rechecking the existing batch after a native merge conflict",
             )
-        if removed or status in ("FAILURE", "ERROR"):
+        if removed or red:
             if reason in (None, "merge_conflict"):
                 reason = "failed_checks"
             members = record["members"]
@@ -883,14 +942,11 @@ class Intake:
                 if rejected:
                     self.return_to_authors(number, record, members, check, tests)
             return True
-        if (
-            status == "SUCCESS"
-            and pr["mergeStateStatus"] == "CLEAN"
-            and pr["reviewDecision"] in (None, "APPROVED")
-        ):
-            progress = self.direct_batch(refs, lock, record, pr)
-            if progress is not None:
-                return progress
+        if green:
+            if "successor_of" not in record:
+                progress = self.direct_batch(refs, lock, record, pr)
+                if progress is not None:
+                    return progress
             return self.admit_checked(refs, lock, record, pr, None)
         return self.wait_reason(
             number,
@@ -1016,12 +1072,49 @@ class Intake:
                 failed.update(run_receipts(self.repository, each, directory))
         return failed
 
-    def in_flight(self, refs, record):
-        """Say why no new batch leaves while one is in the air, and what is waiting for it."""
+    def stacking_clause(self, record, successor, waiting):
+        """What stacking does for the flight in the air; empty while --stack-depth is off or when it
+        has nothing to say that is true."""
+        if not self.stack_depth:
+            return ""
+        if successor:
+            return f"; flight {successor['tip'][:12]} is stacked behind it (depth 1 of 1)"
+        if record.get("isolating") or record.get("remaining") or not waiting:
+            return ""
+        if self.stack_depth != "plan" and stack_depth_for(self.stack_depth, record) == 0:
+            return (f"; stacking holds at depth 0: this flight is {flight_red(record):.2f} likely to go red "
+                    f"(limit {STACK_RED_LIMIT:.2f})")
+        if self.group_seen:
+            return ""
+        verb = "would stack" if self.stack_depth == "plan" else "stacks"
+        return f"; a ready PR {verb} behind it once GitHub assigns it a protected group"
+
+    def pinned_ready(self, refs, exclude=()):
+        """The pinned ready PRs, lowest number first, that are not in `exclude`."""
+        return sorted((int(m[1]), h) for r, h in refs.items()
+                      if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r)) and int(m[1]) not in exclude)
+
+    def plan_stack(self, refs, record, number):
+        """Log-only stacking: say what depth 1 would have cut behind this flight, and when."""
+        held = {n for n, _ in record["members"]}
+        fresh = self.pinned_ready(refs, held)
+        if not fresh:
+            return
+        try:
+            age = f"{int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s after it took off"
+        except (KeyError, TypeError, ValueError):
+            age = "while it is in the air"
+        listed = ", ".join(f"#{n}" for n, _ in fresh)
+        print(f"Stack plan: would stack {listed} behind flight {record['tip'][:12]} (#{number}), {age}; nothing was cut.", flush=True)
+
+    def in_flight(self, refs, record, successor=None):
+        """Say why no new batch leaves while one is in the air, and what is waiting for it.
+        `successor` is the record of the flight stacked behind this one, if any."""
         aboard = {n for n, _ in record.get("members", [])}
+        stacked = {n for n, _ in (successor or {}).get("members", [])}
         waiting = sorted(
             int(m[1]) for r in refs if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r))
-            and int(m[1]) not in aboard
+            and int(m[1]) not in aboard | stacked
         )
         listed = ", ".join(f"#{n}" for n in waiting)
         queue = (
@@ -1030,7 +1123,9 @@ class Intake:
             else f"{len(waiting)} ready PRs wait for it ({listed})"
         )
         tip = record["tip"][:12]
-        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}.", flush=True)
+        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}{self.stacking_clause(record, successor, waiting)}.", flush=True)
+        if self.flight_board and successor:
+            print(f"Flight board [{self.branch}] | flight {successor['tip'][:12]} | lands with flight {tip}, behind it", flush=True)
         if self.flight_board:
             try:
                 air = f"in the air {int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s"
@@ -1106,7 +1201,7 @@ class Intake:
         owner, name = self.repository.split("/")
         queue = graphql(
             """query($o:String!,$r:String!,$b:String!){repository(owner:$o,name:$r){
-              mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number} headCommit{oid}}}}}}""",
+              mergeQueue(branch:$b){entries(last:1){nodes{pullRequest{number headRefOid} headCommit{oid}}}}}}""",
             dict(o=owner, r=name, b=self.branch),
         )["repository"]["mergeQueue"]
         if queue is None:
@@ -1143,6 +1238,9 @@ class Intake:
     def admit_checked(self, refs, lock, record, pr, removal):
         number, tip = pr["number"], record["tip"]
         predecessor = self.queue_boundary()
+        expected = self.staged_after(record)
+        if expected and (not predecessor or predecessor["pullRequest"] != expected or not (predecessor.get("headCommit") or {}).get("oid")):
+            return self.wait_reason(number, record, f"waiting for native predecessor #{expected['number']}")
         if predecessor and self.preview_conflict(predecessor, tip):
             return self.wait_reason(
                 number,
@@ -1176,6 +1274,9 @@ class Intake:
                 )
                 self.push([(self.active, lock, self.record(updated, lock))])
                 return True
+        if expected and not record.get("stacked"):
+            # Only a flight that was queued behind another can have a failure that is not its own.
+            self.push([(self.active, lock, self.record(dict(record, stacked=True), lock))])
         enqueue(pr["id"], tip)
         print(f"Enqueued batch #{number} on its exact head.", flush=True)
         return False
@@ -1289,9 +1390,58 @@ class Intake:
             return True
         return False
 
-    def advance_parallel(self, refs, parallel, lock):
+    def successor_record(self, companion):
+        """The record of the flight stacked behind the active one, or None (an isolated sibling is not one)."""
+        if not companion or not self.stack_depth:
+            return None
+        try:
+            record = self.state(companion)
+        except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+            return None
+        return record if "successor_of" in record and "tip" in record else None
+
+    def staged_after(self, record):
+        if self.active.startswith("refs/heads/lit/parallel/"):
+            return record.get("successor_of")
+
+    def start_successor(self, refs, lock, record, number):
+        parallel = "refs/heads/lit/parallel/" + self.branch
+        if self.active == parallel or parallel in refs:
+            return False
+        fresh = self.pinned_ready(refs, {n for n, _ in record["members"]})
+        prepared = (
+            self.assemble(refs, fresh, batch_limit(self.max_batch, record), f"stacked behind flight {record['tip'][:12]} (#{number}) at depth 1; {limit_note(self.max_batch, record)}")
+            if fresh else None
+        )
+        if not prepared:
+            return False
+        primary, self.active = self.active, parallel
+        try:
+            previous = dict(headRefOid=record["tip"], number=number)
+            self.claim(refs, *prepared, successor_of=previous, guard=[(primary, lock, self.record(record, lock))])
+        finally:
+            self.active = primary
+        print(f"Prepared batch {prepared[1][:12]} behind native PR #{number}.", flush=True)
+        if self.flight_board:
+            print(
+                f"Flight board [{self.branch}] | flight {prepared[1][:12]} | lands with flight {record['tip'][:12]}, behind it (depth 1)",
+                flush=True,
+            )
+        return True
+
+    def advance_parallel(self, refs, parallel, lock, primary_lock, primary_record):
         record = self.state(lock)
-        if len(record["members"]) != 1 or record["remaining"]:
+        if "successor_of" in record and "tip" not in primary_record:
+            pending = primary_record.get("remaining")
+            if pending:
+                record = dict(record, remaining=pending, fresh=True)
+                if "closing" in record:
+                    record["closing"] = dict(record["closing"], pending=pending)
+            if "red" in primary_record:
+                record = dict(record, red=primary_record["red"])
+            self.push([(self.active, primary_lock, self.record(record, lock)), (parallel, lock, "")])
+            return True
+        if ("successor_of" not in record and len(record["members"]) != 1) or record["remaining"]:
             raise Ineligible("Invalid parallel singleton record")
         primary, limit = self.active, self.max_batch
         self.active, self.max_batch = parallel, 1
@@ -1312,7 +1462,7 @@ class Intake:
                 raise Ineligible("A parallel wrapper is active. Withdraw its admission before submitting originals.")
             if companion:
                 try:
-                    if self.advance_parallel(refs, parallel, companion):
+                    if self.advance_parallel(refs, parallel, companion, lock, record):
                         continue
                 except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as why:
                     print(f"Parallel lane held: {why}", flush=True)
@@ -1352,7 +1502,7 @@ class Intake:
                         except Ineligible as why:
                             print(f"Parallel lane held: {why}", flush=True)
                     if not wait:
-                        self.in_flight(refs, record)
+                        self.in_flight(refs, record, self.successor_record(companion))
                         print(f"Batch {record['tip'][:12]} is still being checked; the next pass resumes.", flush=True)
                         return
                     time.sleep(30)
@@ -1398,7 +1548,7 @@ class Intake:
 
 def main(
     argv=None, *, repository, branch="main", context, original_prs_only=False, max_batch=None,
-    direct_context=None, boarding_window=0, flight_board=True, flight_notes=False,
+    direct_context=None, boarding_window=0, flight_board=True, flight_notes=False, stack_depth=0,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1442,6 +1592,7 @@ def main(
     api = Intake(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
         direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board, flight_notes=flight_notes,
+        stack_depth=stack_depth,
     )
     if args.action == "withdraw":
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):

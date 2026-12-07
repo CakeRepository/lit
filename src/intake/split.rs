@@ -1,6 +1,6 @@
 use super::*;
 use std::io::{Cursor, Read};
-fn counts(red: Option<&Value>) -> Result<(f64, f64)> {
+pub(super) fn counts(red: Option<&Value>) -> Result<(f64, f64)> {
     let Some(v) = red.filter(|v| v.truthy()) else {
         return Ok((0., 0.));
     };

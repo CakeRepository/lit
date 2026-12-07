@@ -814,7 +814,7 @@ class IntakeCommandTests(unittest.TestCase):
             ["--repo-dir", "/tmp/lit", "tick", "--label", "lit-ready"],
             repository="owner/repo", branch="dev", context="CI / tests", original_prs_only=False,
             max_batch=None, direct_context=None, boarding_window=0, flight_board=True,
-            flight_notes=False,
+            flight_notes=False, stack_depth=0,
         )
 
     def test_cli_reads_the_boarding_window_the_flight_board_and_flight_notes(self):

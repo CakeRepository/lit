@@ -45,6 +45,17 @@ inputs:
       when nothing else is close or past this bound. Off unless set: empty or 0 is off, and a
       host opts in with 5 (1 to 1440). Needs a lit release that has the option.
     default: ""
+  stack-depth:
+    description: >-
+      "1" cuts the next batch from newly ready PRs while a batch is in the merge queue and submits it
+      behind that batch; "auto" does so only while the batch in the air is at most 25% likely to go
+      red (from the recent red share, which lit keeps between batches); "plan" only logs what "1" would
+      have stacked; "0" keeps one batch in the air. Needs merge-queue build concurrency of at least 2,
+      spare CI workers, and a merge-group completion check that looks only at the group's own entry
+      (or skips wrappers already reachable from the branch): a check that re-verifies the sources of
+      every wrapper between the branch and the group head fails a stacked batch whose predecessor
+      landed first. Empty uses the binary's default (0); the option needs a lit release that has it.
+    default: ""
   flight-board:
     description: >-
       Departures-board lines in the log (a batch in the air, a lone PR boarding, a landing). On
@@ -72,6 +83,7 @@ runs:
         LIT_DIRECT_CONTEXT: ${{ inputs.direct-context }}
         LIT_BOARDING_WINDOW: ${{ inputs.boarding-window }}
         LIT_FLIGHT_BOARD: ${{ inputs.flight-board }}
+        LIT_STACK_DEPTH: ${{ inputs.stack-depth }}
         LIT_FLIGHT_NOTES: ${{ inputs.flight-notes }}
       run: |
         set -euo pipefail
@@ -84,6 +96,7 @@ runs:
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
         if [[ -n $LIT_BOARDING_WINDOW && $LIT_BOARDING_WINDOW != 0 ]]; then args+=(--boarding-window "$LIT_BOARDING_WINDOW"); fi
+        if [[ -n $LIT_STACK_DEPTH ]]; then args+=(--stack-depth "$LIT_STACK_DEPTH"); fi
         case "$(printf '%s' "$LIT_FLIGHT_BOARD" | tr '[:upper:]' '[:lower:]')" in false|off|0) args+=(--no-flight-board) ;; esac
         if [[ $(printf '%s' "$LIT_FLIGHT_NOTES" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--flight-notes); fi
         if [[ -n $LIT_CACHE ]]; then args+=(--repo-dir "$LIT_CACHE"); fi
