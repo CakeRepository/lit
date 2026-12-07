@@ -455,6 +455,7 @@ impl Intake<'_> {
                 .get("headCommit")
                 .and_then(|c| string(c, "oid"))
                 .is_some()
+                && self.stack_depth(row)? >= 1
                 && !row.get("isolating").is_some_and(Value::truthy)
                 && remaining.is_empty()
             {
@@ -639,8 +640,45 @@ impl Intake<'_> {
         }
         Ok(())
     }
+    /// Flights that may stack behind the one in the air: 0, or 1 (auto: 0 once red is common).
+    fn stack_depth(&self, row: &Value) -> Result<usize> {
+        Ok(match self.stack {
+            Stack::Off => 0,
+            Stack::One => 1,
+            Stack::Auto => {
+                usize::from(split::limit(Limit::Auto, row.get("red"))?.unwrap_or(1) >= 2)
+            }
+        })
+    }
+    /// The tip of the flight stacked behind the active one, if any.
+    fn successor_tip(&mut self, lock: Option<&String>) -> Option<String> {
+        let lock = lock?;
+        if self.stack == Stack::Off {
+            return None;
+        }
+        string(&self.state(lock).ok()?, "tip").map(str::to_owned)
+    }
+    /// What stacking does for the flight in the air; empty while `--stack-depth` is off.
+    fn stacking_clause(&self, row: &Value, successor: Option<&str>) -> Result<String> {
+        Ok(if self.stack == Stack::Off {
+            String::new()
+        } else if let Some(tip) = successor {
+            format!(
+                "; flight {} is stacked behind it (depth 1 of 1)",
+                &tip[..12]
+            )
+        } else if self.stack_depth(row)? == 0 {
+            let (r, t) = split::counts(row.get("red"))?;
+            format!(
+                "; stacking holds at depth 0 while the recent red share is {:.2}",
+                (r + 0.1) / (t + 5.)
+            )
+        } else {
+            "; a ready PR stacks behind it once GitHub assigns it a protected group".to_owned()
+        })
+    }
     /// Says why no new batch leaves while one is in the air, and what is waiting for it.
-    fn in_flight(&self, refs: &Refs, row: &Value) -> Result<()> {
+    fn in_flight(&self, refs: &Refs, row: &Value, successor: Option<&str>) -> Result<()> {
         let aboard = members(row.field("members")?)?;
         let tip: String = row.field("tip")?.string()?.chars().take(12).collect();
         let waiting: Vec<String> = Self::pins(refs)
@@ -654,9 +692,17 @@ impl Intake<'_> {
             k => format!("{k} ready PRs wait for it ({})", waiting.join(", ")),
         };
         println!(
-            "Batch plan: no new batch while {tip} is in flight with {} aboard; {queue}.",
-            aboard.len()
+            "Batch plan: no new batch while {tip} is in flight with {} aboard; {queue}{}.",
+            aboard.len(),
+            self.stacking_clause(row, successor)?
         );
+        if let (true, Some(next)) = (self.board, successor) {
+            println!(
+                "Flight board [{}] | flight {} | lands with flight {tip}, behind it",
+                self.src.branch,
+                &next[..12]
+            );
+        }
         if self.board {
             let air = string(row, "started")
                 .and_then(|s| seconds(s, &now().ok()?).ok())
@@ -893,7 +939,11 @@ impl Intake<'_> {
         }
         let cut = Cut {
             limit: split::limit(self.limit, row.get("red"))?,
-            why: format!("behind native PR #{number}; {}", split::limit_note(self.limit, row.get("red"))?),
+            why: format!(
+                "stacked behind flight {} (#{number}) at depth 1; {}",
+                &row.field("tip")?.string()?[..12],
+                split::limit_note(self.limit, row.get("red"))?
+            ),
             boarding: false,
         };
         let Some((base, tip)) = self.assemble(refs, Some(&fresh), &cut)? else {
@@ -918,6 +968,14 @@ impl Intake<'_> {
         edits.push((self.active.clone(), lock.into(), self.record(row, lock)?));
         self.push(edits)?;
         println!("Prepared batch {} behind native PR #{number}.", &tip[..12]);
+        if self.board {
+            let ahead: String = row.field("tip")?.string()?.chars().take(12).collect();
+            println!(
+                "Flight board [{}] | flight {} | lands with flight {ahead}, behind it (depth 1)",
+                self.src.branch,
+                &tip[..12]
+            );
+        }
         Ok(true)
     }
     fn advance_parallel(
@@ -1036,7 +1094,8 @@ impl Intake<'_> {
                         continue;
                     }
                     if !wait {
-                        self.in_flight(&refs, &row)?;
+                        let successor = self.successor_tip(companion);
+                        self.in_flight(&refs, &row, successor.as_deref())?;
                         println!(
                             "Batch {} is still being checked; the next pass resumes.",
                             &tip[..12]

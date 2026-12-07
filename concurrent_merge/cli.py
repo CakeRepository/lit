@@ -694,6 +694,15 @@ def max_batch_option(text):
     return int(text)
 
 
+def stack_depth_option(text):
+    """--stack-depth: auto, 0 (off) or 1. Deeper stacks need the ref layout in the README first."""
+    if text == "auto":
+        return text
+    if text not in ("0", "1"):
+        raise argparse.ArgumentTypeError("expected auto, 0 or 1; deeper stacks are not supported yet")
+    return int(text)
+
+
 def minutes_option(text):
     """--boarding-window: a whole number of minutes, 0 for off."""
     if not re.fullmatch(r"0|[1-9]\d*", text):
@@ -731,6 +740,15 @@ def intake_options(parser):
         metavar="MINUTES",
         help="Longest a lone ready PR waits for others still running the required check, counted "
         "from its green time; 0 turns the wait off (default 5)",
+    )
+    parser.add_argument(
+        "--stack-depth",
+        type=stack_depth_option,
+        default=0,
+        metavar="0|1|auto",
+        help="Flights stacked behind the one in the air: the next batch is cut from newly ready PRs and "
+        "submitted behind it once GitHub assigns it a protected group; auto stacks while the recent red "
+        "share is low; 0 keeps one flight at a time (default 0)",
     )
     parser.add_argument(
         "--no-flight-board",
@@ -1129,6 +1147,7 @@ def main():
             direct_context=known.direct_context,
             boarding_window=known.boarding_window,
             flight_board=not known.no_flight_board,
+            **({"stack_depth": known.stack_depth} if known.stack_depth else {}),
         )
         return 0
     args = p.parse_args()

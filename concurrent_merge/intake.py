@@ -269,6 +269,13 @@ def batch_limit(max_batch, record):
     return max_batch
 
 
+def stack_depth_for(stack_depth, record):
+    """Flights that may be stacked behind the one in the air: 0, or 1 (auto: 0 once red is common)."""
+    if stack_depth == "auto":
+        return 1 if group_size(record.get("red")) >= 2 else 0
+    return stack_depth
+
+
 def refusal(said):
     """The line of a refused push that says why: what the remote said, else git's rejection line."""
     said = said.removeprefix("git push:")
@@ -305,7 +312,7 @@ def direct_overlap(branch, footprints, extra):
 class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
-        direct_context=None, boarding=0, flight_board=True,
+        direct_context=None, boarding=0, flight_board=True, stack_depth=0,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -316,6 +323,8 @@ class Intake:
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
         self.flight_board = flight_board
+        # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
+        self.stack_depth = stack_depth
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
         self.pending = []
         self.boarding_hold = False
@@ -808,7 +817,7 @@ class Intake:
                                     **(dict(reject=remove) if remove else {}))
                     self.return_to_authors(number, record, remove, failed, tests)
                     return True
-            if group and not record.get("isolating") and not record["remaining"]:
+            if group and not record.get("isolating") and not record["remaining"] and stack_depth_for(self.stack_depth, record) >= 1:
                 try:
                     if self.start_successor(refs, lock, record, number):
                         return True
@@ -1029,7 +1038,18 @@ class Intake:
                 failed.update(run_receipts(self.repository, each, directory))
         return failed
 
-    def in_flight(self, refs, record):
+    def stacking_clause(self, record, successor):
+        """What stacking does for the flight in the air; empty while --stack-depth is off."""
+        depth = stack_depth_for(self.stack_depth, record)
+        if self.stack_depth == 0:
+            return ""
+        if successor:
+            return f"; flight {successor[:12]} is stacked behind it (depth 1 of 1)"
+        if depth == 0:
+            return f"; stacking holds at depth 0 while the recent red share is {red_share(record.get('red')):.2f}"
+        return "; a ready PR stacks behind it once GitHub assigns it a protected group"
+
+    def in_flight(self, refs, record, successor=None):
         """Say why no new batch leaves while one is in the air, and what is waiting for it."""
         aboard = {n for n, _ in record.get("members", [])}
         waiting = sorted(
@@ -1043,7 +1063,9 @@ class Intake:
             else f"{len(waiting)} ready PRs wait for it ({listed})"
         )
         tip = record["tip"][:12]
-        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}.", flush=True)
+        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}{self.stacking_clause(record, successor)}.", flush=True)
+        if self.flight_board and successor:
+            print(f"Flight board [{self.branch}] | flight {successor[:12]} | lands with flight {tip}, behind it", flush=True)
         if self.flight_board:
             try:
                 air = f"in the air {int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s"
@@ -1306,6 +1328,15 @@ class Intake:
             return True
         return False
 
+    def successor_tip(self, companion):
+        """The tip of the flight stacked behind the active one, or None."""
+        if not companion or not self.stack_depth:
+            return None
+        try:
+            return self.state(companion).get("tip")
+        except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+            return None
+
     def staged_after(self, record):
         if self.active.startswith("refs/heads/lit/parallel/"):
             return record.get("successor_of")
@@ -1318,7 +1349,7 @@ class Intake:
         fresh = sorted((int(m[1]), h) for r, h in refs.items()
                        if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r)) and int(m[1]) not in held)
         prepared = (
-            self.assemble(refs, fresh, batch_limit(self.max_batch, record), f"behind native PR #{number}; {limit_note(self.max_batch, record)}")
+            self.assemble(refs, fresh, batch_limit(self.max_batch, record), f"stacked behind flight {record['tip'][:12]} (#{number}) at depth 1; {limit_note(self.max_batch, record)}")
             if fresh else None
         )
         if not prepared:
@@ -1330,6 +1361,11 @@ class Intake:
         finally:
             self.active = primary
         print(f"Prepared batch {prepared[1][:12]} behind native PR #{number}.", flush=True)
+        if self.flight_board:
+            print(
+                f"Flight board [{self.branch}] | flight {prepared[1][:12]} | lands with flight {record['tip'][:12]}, behind it (depth 1)",
+                flush=True,
+            )
         return True
 
     def advance_parallel(self, refs, parallel, lock, primary_lock, primary_record):
@@ -1405,7 +1441,7 @@ class Intake:
                         except Ineligible as why:
                             print(f"Parallel lane held: {why}", flush=True)
                     if not wait:
-                        self.in_flight(refs, record)
+                        self.in_flight(refs, record, self.successor_tip(companion))
                         print(f"Batch {record['tip'][:12]} is still being checked; the next pass resumes.", flush=True)
                         return
                     time.sleep(30)
@@ -1450,7 +1486,7 @@ class Intake:
 
 def main(
     argv=None, *, repository, branch="main", context, original_prs_only=False, max_batch=None,
-    direct_context=None, boarding_window=5, flight_board=True,
+    direct_context=None, boarding_window=5, flight_board=True, stack_depth=0,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1494,6 +1530,7 @@ def main(
     api = Intake(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
         direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board,
+        stack_depth=stack_depth,
     )
     if args.action == "withdraw":
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):

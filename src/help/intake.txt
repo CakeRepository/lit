@@ -1,7 +1,8 @@
 usage: concurrent-merge intake [-h] [--branch BRANCH] --context CONTEXT
                                [--direct-context CONTEXT]
                                [--original-prs-only] [--max-batch N|auto]
-                               [--boarding-window MINUTES] [--no-flight-board]
+                               [--boarding-window MINUTES] [--stack-depth 0|1|auto]
+                               [--no-flight-board]
                                repository
 
 positional arguments:
@@ -23,6 +24,12 @@ options:
                         Longest a lone ready PR waits for others still running
                         the required check, counted from its green time; 0
                         turns the wait off (default 5)
+  --stack-depth 0|1|auto
+                        Flights stacked behind the one in the air: the next
+                        batch is cut from newly ready PRs and submitted behind
+                        it once GitHub assigns it a protected group; auto
+                        stacks while the recent red share is low; 0 keeps one
+                        flight at a time (default 0)
   --no-flight-board     Leave out the departures-board lines and the landing
                         and go-around notes
 

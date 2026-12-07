@@ -134,6 +134,13 @@ enum Limit {
     Fixed(usize),
     Auto,
 }
+/// Flights stacked behind the one in the air (`--stack-depth`).
+#[derive(Clone, Copy, PartialEq)]
+enum Stack {
+    Off,
+    One,
+    Auto,
+}
 struct Intake<'a> {
     src: guard::Sources<'a>,
     repo: Repo,
@@ -144,6 +151,7 @@ struct Intake<'a> {
     limit: Limit,
     /// Seconds a lone ready PR waits for others whose required check is still running; 0 is off.
     boarding: i64,
+    stack: Stack,
     /// Print the departures board and send the landing and go-around notes.
     board: bool,
     /// Set by a tick: `register` then notes labelled PRs whose required check is still running.
@@ -166,6 +174,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--branch",
             "--max-batch",
             "--boarding-window",
+            "--stack-depth",
             "--repo-dir",
             "--label",
             "--since",
@@ -213,6 +222,15 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
                 })?
                 * 60
         }
+    };
+    let stack = match a.optional("--stack-depth") {
+        None | Some("0") => Stack::Off,
+        Some("1") => Stack::One,
+        Some("auto") => Stack::Auto,
+        Some(_) => return Err(err(
+            "argument --stack-depth: expected auto, 0 or 1; deeper stacks are not supported yet"
+                .into(),
+        )),
     };
     if !matches!(action, "ready" | "drain" | "tick" | "withdraw" | "report") {
         return Err(err(format!("invalid intake action: {action}")));
@@ -291,6 +309,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         originals: a.has("--original-prs-only"),
         limit,
         boarding,
+        stack,
         board: !a.has("--no-flight-board"),
         scout: false,
         pending: RefCell::new(Vec::new()),

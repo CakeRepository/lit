@@ -342,7 +342,7 @@ class IntakeCLI(unittest.TestCase):
             git(self.remote, "update-ref", "-d", f"refs/heads/lit/ready/{n}", head)
         self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
                  [dict(number=n, pull_request={}) for n, _ in fresh])
-        side = self.parity("--max-batch", "auto", "--direct-context", "full", "tick")
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick")
         staged = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
         self.assertEqual(staged["members"], fresh)
         self.assertEqual(staged["successor_of"], dict(number=77, headRefOid=self.tip))
@@ -368,9 +368,28 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("drain", "--no-wait")
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
+    def test_without_stack_depth_a_ready_source_waits_for_the_flight_ahead(self):
+        # The default is the one-flight-at-a-time behaviour: nothing is cut or submitted behind the flight.
+        tip, fresh = self.prepare_pipeline()
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        self.assertNotIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+        self.assertNotIn("createPullRequest", json.dumps(self.mutations(side)))
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 4)
+
+    def test_the_stacked_flights_board_lines_are_identical_in_both_implementations(self):
+        tip, fresh = self.prepare_pipeline()
+        for n, head in fresh:
+            git(self.remote, "update-ref", "-d", f"refs/heads/lit/ready/{n}", head)
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n, _ in fresh])
+        # parity() fails unless Python and Rust print the same lines, board and plan lines included.
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick", board=True)
+        self.assertIn("successor_of", git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
+
     def test_replaced_predecessor_holds_green_successor_and_a_withdrawal_closes_it(self):
         tip, _ = self.prepare_pipeline(replace_tail=True)
-        side = self.parity("drain", "--no-wait")
+        side = self.parity("--stack-depth", "1", "drain", "--no-wait")
         self.assertNotIn("enqueuePullRequest", json.dumps(self.mutations(side)))
         self.resume_from(side)
         self.prs[3]["reviewDecision"] = "CHANGES_REQUESTED"
@@ -386,7 +405,7 @@ class IntakeCLI(unittest.TestCase):
 
     def test_promoted_successor_rechecks_a_speculative_failure_before_returning_sources(self):
         tip, fresh = self.prepare_pipeline()
-        side = self.parity("drain", "--no-wait")
+        side = self.parity("--stack-depth", "1", "drain", "--no-wait")
         self.resume_from(side)
         self.pipeline_pulls(tip, previous="CLOSED", removed=[dict(id="old-ejection", reason="failed_checks")])
         self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))

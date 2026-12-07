@@ -45,6 +45,13 @@ inputs:
       when nothing else is close or past this bound. 0 turns the wait off. Empty uses the binary's
       default (5); the option needs a lit release that has it.
     default: ""
+  stack-depth:
+    description: >-
+      "1" cuts the next batch from newly ready PRs while a batch is in the merge queue and submits it
+      behind that batch; "auto" does so while the recent share of red PRs is low; "0" keeps one batch
+      in the air. Needs merge-queue build concurrency of at least 2 and spare CI workers. Empty uses
+      the binary's default (0); the option needs a lit release that has it.
+    default: ""
   flight-board:
     description: >-
       "true" prints the departures-board lines, comments on each PR when its batch lands (who it
@@ -67,6 +74,7 @@ runs:
         LIT_DIRECT_CONTEXT: ${{ inputs.direct-context }}
         LIT_BOARDING_WINDOW: ${{ inputs.boarding-window }}
         LIT_FLIGHT_BOARD: ${{ inputs.flight-board }}
+        LIT_STACK_DEPTH: ${{ inputs.stack-depth }}
       run: |
         set -euo pipefail
         # Give git the token only for this step and only for github.com, never in a config file.
@@ -78,6 +86,7 @@ runs:
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
         if [[ -n $LIT_BOARDING_WINDOW ]]; then args+=(--boarding-window "$LIT_BOARDING_WINDOW"); fi
+        if [[ -n $LIT_STACK_DEPTH ]]; then args+=(--stack-depth "$LIT_STACK_DEPTH"); fi
         if [[ $LIT_FLIGHT_BOARD == false ]]; then args+=(--no-flight-board); fi
         if [[ -n $LIT_CACHE ]]; then args+=(--repo-dir "$LIT_CACHE"); fi
         args+=(tick --label "$LIT_LABEL")
