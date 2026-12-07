@@ -1,6 +1,7 @@
 usage: concurrent-merge intake [-h] [--branch BRANCH] --context CONTEXT
                                [--direct-context CONTEXT]
                                [--original-prs-only] [--max-batch N|auto]
+                               [--boarding-window MINUTES] [--no-flight-board]
                                repository
 
 positional arguments:
@@ -18,6 +19,12 @@ options:
                         combined batch PR
   --max-batch N|auto    Most ready PRs in one fresh batch; auto sizes it from
                         the recent share of red PRs
+  --boarding-window MINUTES
+                        Longest a lone ready PR waits for others still running
+                        the required check, counted from its green time; 0
+                        turns the wait off (default 5)
+  --no-flight-board     Leave out the departures-board lines and the landing
+                        and go-around notes
 
 Then an action: ready N..., drain [--no-wait], tick [--label L], withdraw N
 HEAD, report N

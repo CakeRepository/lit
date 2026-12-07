@@ -813,8 +813,23 @@ class IntakeCommandTests(unittest.TestCase):
         intake_main.assert_called_once_with(
             ["--repo-dir", "/tmp/lit", "tick", "--label", "lit-ready"],
             repository="owner/repo", branch="dev", context="CI / tests", original_prs_only=False,
-            max_batch=None, direct_context=None,
+            max_batch=None, direct_context=None, boarding_window=5, flight_board=True,
         )
+
+    def test_cli_reads_the_boarding_window_and_the_flight_board_switch(self):
+        from concurrent_merge.cli import main
+
+        for extra, expected in (([], (5, True)), (["--boarding-window", "0"], (0, True)),
+                                (["--boarding-window", "12", "--no-flight-board"], (12, False))):
+            argv = ["concurrent-merge", "intake", "owner/repo", "--context", "c", *extra, "tick"]
+            with patch("sys.argv", argv), patch("concurrent_merge.intake.main") as intake_main:
+                self.assertEqual(main(), 0)
+            kwargs = intake_main.call_args.kwargs
+            self.assertEqual((kwargs["boarding_window"], kwargs["flight_board"]), expected)
+        for bad in ("-1", "05", "soon", "1.5"):
+            argv = ["concurrent-merge", "intake", "owner/repo", "--context", "c", "--boarding-window", bad, "tick"]
+            with patch("sys.argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit):
+                main()
 
     def test_cli_reads_max_batch_as_auto_or_a_number(self):
         from concurrent_merge.cli import main

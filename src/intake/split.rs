@@ -36,6 +36,21 @@ pub(super) fn limit(limit: Limit, red: Option<&Value>) -> Result<Option<usize>> 
         }
     })
 }
+/// What the plan line says about the size limit, and where it came from.
+pub(super) fn limit_note(limit: Limit, red: Option<&Value>) -> Result<String> {
+    Ok(match limit {
+        Limit::All => "no batch limit".to_owned(),
+        Limit::Fixed(n) => format!("max-batch {n}"),
+        Limit::Auto => {
+            let (r, t) = counts(red)?;
+            format!(
+                "auto limit {} from a recent red share of {:.2}",
+                self::limit(limit, red)?.unwrap_or(0),
+                (r + 0.1) / (t + 5.)
+            )
+        }
+    })
+}
 type Split = (Vec<Member>, Vec<Value>, String);
 /// A split plus the failing test files it was decided from.
 type Blamed = (Vec<Member>, Vec<Value>, String, Vec<String>);
@@ -330,6 +345,27 @@ mod tests {
         ];
         assert_eq!(queue_runs(&rows, "main", 12, None), vec!["8", "9"]);
         assert!(queue_runs(&rows, "main", 13, None).is_empty());
+    }
+    #[test]
+    fn the_plan_line_says_where_the_size_came_from() {
+        let none = limit_note(Limit::Auto, None).unwrap();
+        assert_eq!(none, "auto limit 32 from a recent red share of 0.02");
+        let one_red = counted(&Value::Object(Map::new()), 1, 1).unwrap();
+        assert_eq!(
+            limit_note(Limit::Auto, one_red.get("red")).unwrap(),
+            "auto limit 4 from a recent red share of 0.18"
+        );
+        assert_eq!(limit_note(Limit::Fixed(8), None).unwrap(), "max-batch 8");
+        assert_eq!(limit_note(Limit::All, None).unwrap(), "no batch limit");
+    }
+    #[test]
+    fn one_red_leaves_auto_at_four_and_it_takes_most_prs_red_to_reach_one() {
+        for tested in 1..=3 {
+            let row = counted(&Value::Object(Map::new()), 1, tested).unwrap();
+            assert!(limit(Limit::Auto, row.get("red")).unwrap().unwrap() >= 4);
+        }
+        let row = counted(&Value::Object(Map::new()), 3, 3).unwrap();
+        assert_eq!(limit(Limit::Auto, row.get("red")).unwrap(), Some(1));
     }
     #[test]
     fn fresh_size_and_decayed_returns() {

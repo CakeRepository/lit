@@ -253,6 +253,19 @@ impl Sources<'_> {
         };
         Ok(Some(reason.into()))
     }
+    /// True when `reason` (from `eligibility`) is the only thing between this PR and a batch and
+    /// its required check is still running: not failed, not missing, so a moment from now it may be ready.
+    pub fn awaiting_check(&self, pr: &Value, head: &str, reason: &str) -> Result<bool> {
+        Ok(
+            (reason.starts_with("source review or branch requirements are incomplete")
+                || reason.starts_with("required status is missing"))
+                && approved(pr)?
+                && matches!(
+                    self.trusted(pr, head).and_then(|s| string(s, "state")),
+                    Some("PENDING" | "EXPECTED")
+                ),
+        )
+    }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
@@ -411,4 +424,50 @@ pub(super) fn manifest(repo: &Repo, name: &str, head: &str, target: &str) -> Res
         }
     }
     Ok(members)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn pr(state: &str, merge: &str, review: &str, head: &str) -> Value {
+        json::parse(&format!(
+            r#"{{"state":"OPEN","isDraft":false,"baseRefName":"main","isCrossRepository":false,
+            "headRepository":{{"nameWithOwner":"o/r"}},"headRefName":"topic","headRefOid":"{head}",
+            "unresolvedReview":false,"isInMergeQueue":false,"autoMergeRequest":null,
+            "reviewDecision":{review},"mergeStateStatus":"{merge}",
+            "commits":{{"nodes":[{{"commit":{{"oid":"{}","status":{{"contexts":[{{"context":"trusted",
+            "state":"{state}","createdAt":"2023-11-14T22:13:00Z","creator":{{"login":"github-actions"}},
+            "targetUrl":"https://github.com/o/r/actions/runs/9"}}]}}}}}}]}}}}"#,
+            "a".repeat(40)
+        ))
+        .unwrap()
+    }
+    /// Only a running required check, with nothing else wrong, counts as close to ready.
+    #[test]
+    fn only_a_running_required_check_is_close_to_ready() {
+        let client = Client::new();
+        let src = Sources {
+            repository: "o/r",
+            branch: "main",
+            context: "trusted",
+            client: &client,
+        };
+        let head = "a".repeat(40);
+        let close = |pr: &Value| {
+            let reason = src.eligibility(pr, &head).unwrap().unwrap_or_default();
+            src.awaiting_check(pr, &head, &reason).unwrap()
+        };
+        assert!(close(&pr("PENDING", "BLOCKED", "null", &head)));
+        assert!(close(&pr("EXPECTED", "BLOCKED", "\"APPROVED\"", &head)));
+        assert!(!close(&pr("FAILURE", "BLOCKED", "null", &head)));
+        assert!(!close(&pr("ERROR", "BLOCKED", "null", &head)));
+        assert!(!close(&pr("SUCCESS", "CLEAN", "null", &head)));
+        assert!(!close(&pr(
+            "PENDING",
+            "BLOCKED",
+            "\"CHANGES_REQUESTED\"",
+            &head
+        )));
+        assert!(!close(&pr("PENDING", "BLOCKED", "null", &"b".repeat(40))));
+    }
 }

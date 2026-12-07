@@ -144,6 +144,17 @@ def eligibility(repository, branch, pr, head, context):
     return None
 
 
+def awaiting_check(repository, pr, head, context, reason):
+    """True when `reason` (from `eligibility`) is all that keeps this PR from a batch and its
+    required check is still running: not failed, not missing, so soon it may be ready."""
+    return bool(
+        reason
+        and reason.startswith(("source review or branch requirements are incomplete", "required status is missing"))
+        and pr["reviewDecision"] in (None, "APPROVED")
+        and (trusted_status(repository, pr, head, context) or {}).get("state") in ("PENDING", "EXPECTED")
+    )
+
+
 def verify_sources(repository, branch, members, context):
     if not members:
         raise Ineligible("A batch needs at least one pinned source")

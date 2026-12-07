@@ -59,7 +59,8 @@ class SizedIntakeTests(unittest.TestCase):
             patch.object(api, "finish") as finish,
         ):
             api._drain(wait=False)
-        self.assertEqual(assemble.call_args_list[0].args, ({api.active: "lock"}, [[4, "d"]]))
+        self.assertEqual(assemble.call_args_list[0].args,
+                         ({api.active: "lock"}, [[4, "d"]], None, "re-testing a suspect group"))
         finish.assert_called_once()
 
     def test_a_never_failed_pr_goes_between_suspect_halves(self):
