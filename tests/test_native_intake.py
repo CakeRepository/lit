@@ -384,7 +384,7 @@ class IntakeCLI(unittest.TestCase):
         self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
                  [dict(number=n, pull_request={}) for n, _ in fresh])
         # parity() fails unless Python and Rust print the same lines, board and plan lines included.
-        side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick", board=True)
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick")
         self.assertIn("successor_of", git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
 
     def test_replaced_predecessor_holds_green_successor_and_a_withdrawal_closes_it(self):

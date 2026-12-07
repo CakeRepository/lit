@@ -947,6 +947,7 @@ impl Intake<'_> {
                 split::limit_note(self.limit, row.get("red"))?
             ),
             boarding: false,
+            sized: false,
         };
         let Some((base, tip)) = self.assemble(refs, Some(&fresh), &cut)? else {
             return Ok(false);
