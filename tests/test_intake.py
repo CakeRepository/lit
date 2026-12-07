@@ -813,20 +813,24 @@ class IntakeCommandTests(unittest.TestCase):
         intake_main.assert_called_once_with(
             ["--repo-dir", "/tmp/lit", "tick", "--label", "lit-ready"],
             repository="owner/repo", branch="dev", context="CI / tests", original_prs_only=False,
-            max_batch=None, direct_context=None, boarding_window=5, flight_board=True,
+            max_batch=None, direct_context=None, boarding_window=0, flight_board=True,
+            flight_notes=False,
         )
 
-    def test_cli_reads_the_boarding_window_and_the_flight_board_switch(self):
+    def test_cli_reads_the_boarding_window_the_flight_board_and_flight_notes(self):
         from concurrent_merge.cli import main
 
-        for extra, expected in (([], (5, True)), (["--boarding-window", "0"], (0, True)),
-                                (["--boarding-window", "12", "--no-flight-board"], (12, False))):
+        for extra, expected in (
+            ([], (0, True, False)), (["--boarding-window", "0"], (0, True, False)),
+            (["--boarding-window", "5", "--flight-notes"], (5, True, True)),
+            (["--boarding-window", "1440", "--no-flight-board"], (1440, False, False)),
+        ):
             argv = ["concurrent-merge", "intake", "owner/repo", "--context", "c", *extra, "tick"]
             with patch("sys.argv", argv), patch("concurrent_merge.intake.main") as intake_main:
                 self.assertEqual(main(), 0)
             kwargs = intake_main.call_args.kwargs
-            self.assertEqual((kwargs["boarding_window"], kwargs["flight_board"]), expected)
-        for bad in ("-1", "05", "soon", "1.5"):
+            self.assertEqual((kwargs["boarding_window"], kwargs["flight_board"], kwargs["flight_notes"]), expected)
+        for bad in ("-1", "05", "soon", "1.5", "1441"):
             argv = ["concurrent-merge", "intake", "owner/repo", "--context", "c", "--boarding-window", bad, "tick"]
             with patch("sys.argv", argv), patch("sys.stderr"), self.assertRaises(SystemExit):
                 main()

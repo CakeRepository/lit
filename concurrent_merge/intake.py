@@ -98,23 +98,19 @@ def returned_note(batch, base, head, check, tests, flight=False):
     )
 
 
-# Seconds from a source's green check to main that lit aims for.
-TARGET = 120
+def duration(seconds):
+    """Seconds up to two minutes, minutes and seconds above."""
+    return f"{seconds}s" if seconds <= 120 else f"{seconds // 60} min {seconds % 60} s"
 
 
-def landed_note(flight, branch, others, from_green, from_intake):
-    """The note a source gets when its flight lands: who it flew with and how long it took."""
-    crew = "with this PR flying solo" if not others else "with " + ", ".join(f"#{n}" for n in others) + " aboard"
-    if from_green is None:
-        time_line = "Its flight time was not recorded."
-    else:
-        intake = f" (the batch took {from_intake}s from intake)" if from_intake is not None else ""
-        verdict = (
-            f"on time against lit's {TARGET}s target" if from_green <= TARGET
-            else f"{from_green - TARGET}s late against lit's {TARGET}s target"
-        )
-        time_line = f"Flight time: {from_green}s from green check to {branch}{intake}, {verdict}."
-    return f"Wheels down. {flight} landed on `{branch}` {crew}.\n\n{time_line}\n"
+def landed_note(flight, branch, others, from_intake):
+    """The note a source gets when its flight lands. `others` counts the other PRs aboard, never
+    names them: a PR number in a comment links the PR it names."""
+    crew = "flying solo" if not others else f"with {others} other PR{'s' if others != 1 else ''}"
+    note = f"Wheels down. {flight} landed on `{branch}` {crew}."
+    if from_intake is not None:
+        note += f"\n\nIntake to landed: {duration(from_intake)}."
+    return note + "\n"
 
 
 def log_round(record, end, landed):
@@ -312,7 +308,7 @@ def direct_overlap(branch, footprints, extra):
 class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
-        direct_context=None, boarding=0, flight_board=True, stack_depth=0,
+        direct_context=None, boarding=0, flight_board=True, flight_notes=False, stack_depth=0,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -322,7 +318,8 @@ class Intake:
         self.direct_context = direct_context
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
-        self.flight_board = flight_board
+        self.flight_board = flight_board  # departures-board log lines
+        self.flight_notes = flight_notes  # comments on landed and returned PRs
         # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
         self.stack_depth = stack_depth
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
@@ -405,7 +402,12 @@ class Intake:
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
                 print(f"Hold #{n}: {reason}", flush=True)
-                if self.scout and awaiting_check(self.repository, pr, head, self.context, reason):
+                # A head lit already sent back is never close; test that first.
+                if (
+                    self.scout
+                    and refs.get(reject_ref(n)) != head
+                    and awaiting_check(self.repository, pr, head, self.context, reason, datetime.now(timezone.utc))
+                ):
                     self.pending.append(n)
                 continue
             held = refs.get(reject_ref(n))
@@ -503,7 +505,7 @@ class Intake:
         self.push([(self.active, refs.get(self.active, ""), lock), *branches, *guard])
         return lock, record
 
-    def hold_for_boarding(self, aboard, green):
+    def hold_for_boarding(self, aboard, green, ready):
         """A batch about to leave with one PR, while others are still running the required check,
         waits for them: at most `boarding` seconds after the lone PR went green, and never when
         nothing else is close. True when the batch should wait this pass."""
@@ -519,10 +521,9 @@ class Intake:
             )
             return False
         left = self.boarding - max(waited, 0)
-        verb = "is" if len(self.pending) == 1 else "are"
         print(
-            f"Boarding: {aboard} is ready and {listed} {verb} still running the required check; "
-            f"holding the batch for up to {left}s more (window {self.boarding}s from {aboard} going green).",
+            f"Batch plan: holding 1 of {ready} ready PRs ({listed} still running the required check; "
+            f"up to {left}s more of the {self.boarding}s window since {aboard} went green).",
             flush=True,
         )
         if self.flight_board:
@@ -533,7 +534,7 @@ class Intake:
             )
         return True
 
-    def assemble(self, refs, selected=None, limit=None, why="", boarding=False):
+    def assemble(self, refs, selected=None, limit=None, why="", boarding=False, sized=False):
         base = refs[self.target]
         pins = {
             int(ref.rsplit("/", 1)[1]): head
@@ -560,16 +561,19 @@ class Intake:
             else:
                 greens.append("")
         ready = len(rows)
-        if limit and ready > limit:
+        capped = bool(limit) and ready > limit
+        if capped:
             # Lowest PR numbers first; the rest stay pinned for the next batch.
-            print(f"Batching {limit} of {ready} ready PRs; the rest wait for the next batch.", flush=True)
             rows, greens = rows[:limit], greens[:limit]
         if not rows:
             return None
-        print(f"Batch plan: taking {len(rows)} of {ready} ready PRs ({why}).", flush=True)
-        if boarding and len(rows) == 1 and limit != 1 and self.hold_for_boarding(f"#{rows[0]['number']}", greens[0]):
+        if boarding and len(rows) == 1 and limit != 1 and self.hold_for_boarding(f"#{rows[0]['number']}", greens[0], ready):
             self.boarding_hold = True
             return None
+        # A limit is named only when it cut the batch; a lane (a suspect group, a singleton) always is.
+        reasons = [r for r in (why if capped or not sized else "", "the rest wait for the next batch" if capped else "") if r]
+        detail = f" ({'; '.join(reasons)})" if reasons else ""
+        print(f"Batch plan: taking {len(rows)} of {ready} ready PRs{detail}.", flush=True)
         self.fetch_commits([base, *(p["head"] for p in rows)])
         changes = verified_changes(self.repo, dict(base=base, changes=rows))
         engine = Engine(self.repo, self.repo.path / "lit-state")
@@ -760,9 +764,11 @@ class Intake:
                 flush=True,
             )
             log_round(record, row.get("mergedAt"), True)
-            self.landed_notes(f"Batch #{number}", record, row.get("mergedAt"))
+            landed = record
             record = counted(record, 0, len(record["members"]))
             self.finish(refs, lock, record, record["members"])
+            # After the closing push: a push that loses its race is retried, and must not repeat the notes.
+            self.landed_notes(f"Batch #{number}", landed, row.get("mergedAt"))
             return True
         if "closing" in record:
             if row["state"] == "OPEN":
@@ -1077,27 +1083,26 @@ class Intake:
             )
 
     def landed_notes(self, flight, record, end):
-        """One short note to each source on a landed flight: who it flew with and how long it took."""
-        if not self.flight_board:
+        """The flight-board line for a landed batch and, with flight notes on, one short comment on
+        each source. A comment that cannot be posted never fails a landing."""
+        if not self.flight_board and not self.flight_notes:
             return
-        def elapsed(start):
-            try:
-                delta = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
-                return int(delta) if delta >= 0 else None
-            except (TypeError, ValueError):
-                return None
+        try:
+            rnd = int((datetime.fromisoformat(end) - datetime.fromisoformat(record["started"])).total_seconds())
+            rnd = rnd if rnd >= 0 else None
+        except (KeyError, TypeError, ValueError):
+            rnd = None
         members = record["members"]
-        rnd = elapsed(record.get("started"))
-        if end:
+        if self.flight_board and end:
             tail = f", {rnd}s from intake" if rnd is not None else ""
             print(f"Flight board [{self.branch}] | {flight} | {len(members)} aboard | landed{tail}", flush=True)
-        green = record.get("source_green_at", {})
+        if not self.flight_notes:
+            return
         for n, _ in members:
-            body = landed_note(flight, self.branch, [o for o, _ in members if o != n],
-                               elapsed(green.get(str(n))), rnd)
+            note = landed_note(flight, self.branch, len(members) - 1, rnd)
             try:
-                github.rest("POST", f"repos/{self.repository}/issues/{n}/comments", body=dict(body=body))
-            except (github.GitHubError, OSError, ValueError):
+                github.rest("POST", f"repos/{self.repository}/issues/{n}/comments", body=dict(body=note))
+            except Exception:
                 continue
             print(f"Told #{n} how its flight went.", flush=True)
 
@@ -1109,7 +1114,7 @@ class Intake:
             issue = f"repos/{self.repository}/issues/{source}"
             try:
                 github.rest("POST", f"{issue}/comments",
-                            body=dict(body=returned_note(number, record["base"], head, check, tests, self.flight_board)))
+                            body=dict(body=returned_note(number, record["base"], head, check, tests, self.flight_notes)))
                 github.rest("POST", f"{issue}/labels", body=dict(labels=[RETURNED]))
             except (github.GitHubError, OSError, ValueError):
                 print(f"Could not return #{source} to its author; its rejection still holds.", flush=True)
@@ -1460,7 +1465,8 @@ class Intake:
                     if n not in suspects
                 ]
                 prepared = (
-                    self.assemble(refs, fresh, batch_limit(self.max_batch, record), limit_note(self.max_batch, record))
+                    self.assemble(refs, fresh, batch_limit(self.max_batch, record), limit_note(self.max_batch, record),
+                                  sized=True)
                     if fresh else None
                 )
                 if prepared:
@@ -1470,7 +1476,7 @@ class Intake:
                 prepared = self.assemble(refs, groups[0], None, "re-testing a suspect group")
             else:
                 prepared = self.assemble(
-                    refs, None, batch_limit(self.max_batch, record), limit_note(self.max_batch, record), True
+                    refs, None, batch_limit(self.max_batch, record), limit_note(self.max_batch, record), True, True
                 )
             if prepared:
                 self.claim(refs, *prepared, remaining=groups[1:], red=record.get("red"), isolating=bool(groups))
@@ -1486,7 +1492,7 @@ class Intake:
 
 def main(
     argv=None, *, repository, branch="main", context, original_prs_only=False, max_batch=None,
-    direct_context=None, boarding_window=5, flight_board=True, stack_depth=0,
+    direct_context=None, boarding_window=0, flight_board=True, flight_notes=False, stack_depth=0,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1529,7 +1535,7 @@ def main(
         parser.error("--repo-dir must be a dedicated bare repository")
     api = Intake(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
-        direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board,
+        direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board, flight_notes=flight_notes,
         stack_depth=stack_depth,
     )
     if args.action == "withdraw":

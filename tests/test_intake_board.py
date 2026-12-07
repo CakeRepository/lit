@@ -28,13 +28,6 @@ class PlanLineTests(unittest.TestCase):
         self.assertEqual(limit_note(8, {}), "max-batch 8")
         self.assertEqual(limit_note(None, {}), "no batch limit")
 
-    def test_one_red_never_takes_auto_below_four(self):
-        # The size follows the share of red PRs among those that finished; a single red among the
-        # last few only moves it from 32 to 4, and it takes a red share past a third to reach 1.
-        for tested in (1, 2, 3):
-            self.assertGreaterEqual(intake.group_size([1, tested]), 4)
-        self.assertEqual(intake.group_size([3, 3]), 1)
-
     def test_assemble_says_how_many_are_ready_how_many_it_takes_and_why(self):
         api = Intake("owner/repo", "main", "trusted", Mock(path=Path("unused.git")))
         refs = {api.target: "f" * 40, **{f"refs/heads/lit/ready/{i}": f"{i:040x}" for i in range(1, 6)}}
@@ -47,8 +40,29 @@ class PlanLineTests(unittest.TestCase):
             patch.object(intake, "Engine"),
         ):
             lines = said(lambda: api.assemble(refs, None, 3, "max-batch 3"))
-        self.assertIn("Batching 3 of 5 ready PRs; the rest wait for the next batch.", lines)
-        self.assertIn("Batch plan: taking 3 of 5 ready PRs (max-batch 3).", lines)
+        self.assertEqual([line for line in lines if "ready PRs" in line],
+                         ["Batch plan: taking 3 of 5 ready PRs (max-batch 3; the rest wait for the next batch)."])
+
+    def test_the_plan_line_names_a_limit_only_when_it_bound_and_never_prints_empty_parentheses(self):
+        api = Intake("owner/repo", "main", "trusted", Mock(path=Path("unused.git")))
+        refs = {api.target: "f" * 40, **{f"refs/heads/lit/ready/{i}": f"{i:040x}" for i in range(1, 4)}}
+        sources = {i: ({"author": {"login": "a"}}, f"{i:040x}") for i in range(1, 4)}
+        for limit, sized, expected in (
+            (32, True, "Batch plan: taking 3 of 3 ready PRs."),  # the auto limit of 32 did not bind
+            (None, True, "Batch plan: taking 3 of 3 ready PRs."),
+            (None, False, "Batch plan: taking 3 of 3 ready PRs (re-testing a suspect group)."),
+        ):
+            with (
+                patch.object(intake, "pull_many", return_value=sources),
+                patch.object(intake, "eligibility", return_value=None),
+                patch.object(api, "fetch_commits"),
+                patch.object(intake, "verified_changes", return_value=[]),
+                patch.object(intake, "Engine"),
+            ):
+                lines = said(lambda: api.assemble(refs, None, limit, "re-testing a suspect group" if not sized else "auto limit 32", False, sized))
+            plan = [line for line in lines if line.startswith("Batch plan")]
+            self.assertEqual(plan, [expected])
+            self.assertFalse(any("()" in line for line in lines))
 
     def test_a_batch_in_the_air_says_what_waits_for_it(self):
         api = Intake("owner/repo", "main", "trusted", Mock())
@@ -87,9 +101,10 @@ class BoardingTests(unittest.TestCase):
         api, verified, lines = self.cut()
         self.assertTrue(api.boarding_hold)
         verified.assert_not_called()
-        boarding = next(line for line in lines if line.startswith("Boarding:"))
-        self.assertIn("#1 is ready and #5, #7 are still running the required check", boarding)
-        self.assertRegex(boarding, r"for up to 2[34]\ds more \(window 300s")
+        boarding = next(line for line in lines if line.startswith("Batch plan: holding"))
+        self.assertRegex(boarding, r"^Batch plan: holding 1 of 1 ready PRs \(#5, #7 still running the required check; "
+                                   r"up to 2[34]\ds more of the 300s window since #1 went green\)\.$")
+        self.assertFalse(any(line.startswith("Batch plan: taking") for line in lines))  # no limit named, none bound
         self.assertTrue(any(line.startswith("Flight board [main] | boarding | 1 aboard (#1)") for line in lines))
 
     def test_the_wait_ends_when_the_window_has_passed(self):
@@ -164,7 +179,18 @@ class BoardingTests(unittest.TestCase):
     def test_only_a_running_required_check_counts_as_close(self):
         def close(pr):
             reason = eligibility("owner/repo", "main", pr, "a" * 40, "trusted")
-            return awaiting_check("owner/repo", pr, "a" * 40, "trusted", reason)
+            return awaiting_check("owner/repo", pr, "a" * 40, "trusted", reason, datetime.now(timezone.utc))
+
+        def aged(seconds, **over):
+            pr = self.pr("PENDING", **over)
+            pr["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["createdAt"] = ago(seconds)
+            return pr
+
+        self.assertTrue(close(aged(3500)))
+        self.assertFalse(close(aged(3700)))  # a pending status over an hour old is stale, not close
+        self.assertTrue(close(self.pr("PENDING", mergeStateStatus="UNSTABLE")))
+        self.assertFalse(close(self.pr("PENDING", mergeStateStatus="DIRTY")))  # a conflict is not close
+        self.assertFalse(close(self.pr("PENDING", mergeStateStatus="BEHIND")))
 
         self.assertTrue(close(self.pr("PENDING")))
         self.assertTrue(close(self.pr("EXPECTED")))
@@ -187,6 +213,18 @@ class BoardingTests(unittest.TestCase):
                     api.register([5, 6])
             self.assertEqual(api.pending, expected)
 
+    def test_a_head_lit_sent_back_is_never_close_even_while_its_check_runs(self):
+        api = Intake("owner/repo", "main", "trusted", Mock(), boarding=300)
+        api.scout = True
+        sources = {5: (self.pr("PENDING"), None), 6: (self.pr("PENDING"), None)}
+        refs = {intake.reject_ref(5): "a" * 40, intake.reject_ref(6): "c" * 40}  # 6 was rejected at another head
+        with (patch.object(intake, "pull_many", return_value=sources), patch.object(api, "refs", return_value=refs),
+              patch.object(intake, "awaiting_check", wraps=intake.awaiting_check) as awaiting, patch("builtins.print")):
+            with self.assertRaises(intake.Ineligible):
+                api.register([5, 6])
+        self.assertEqual(api.pending, [6])
+        self.assertEqual([c.args[1] for c in awaiting.call_args_list], [sources[6][0]])  # the rejected head never asked
+
     def test_tick_scouts_and_forgets(self):
         api = Intake("owner/repo", "main", "trusted", Mock())
         seen = []
@@ -202,19 +240,17 @@ class BoardingTests(unittest.TestCase):
 
 
 class FlightNoteTests(unittest.TestCase):
-    def test_a_landing_note_names_the_crew_and_the_time_against_the_target(self):
-        on_time = landed_note("Batch #12", "main", [5, 7], 97, 140)
+    def test_a_landing_note_counts_the_crew_and_leads_with_intake_to_landed(self):
         self.assertEqual(
-            on_time,
-            "Wheels down. Batch #12 landed on `main` with #5, #7 aboard.\n\n"
-            "Flight time: 97s from green check to main (the batch took 140s from intake), "
-            "on time against lit's 120s target.\n",
+            landed_note("Batch #12", "main", 31, 140),
+            "Wheels down. Batch #12 landed on `main` with 31 other PRs.\n\n"
+            "Intake to landed: 2 min 20 s.\n",
         )
-        late = landed_note("Batch #12", "main", [], 200, None)
-        self.assertIn("flying solo", late)
-        self.assertIn("Flight time: 200s from green check to main, 80s late against lit's 120s target.", late)
-        self.assertIn("Its flight time was not recorded.", landed_note("Batch #12", "main", [3], None, 10))
-        self.assertIn("on time", landed_note("Batch #12", "main", [], 120, None))
+        self.assertIn("with 1 other PR.", landed_note("Batch #12", "main", 1, 120))
+        self.assertIn("Intake to landed: 120s.", landed_note("Batch #12", "main", 1, 120))
+        self.assertTrue(landed_note("Batch #12", "main", 0, None).endswith("flying solo.\n"))
+        # Only the batch PR is named: a PR number in a comment links that PR.
+        self.assertEqual(landed_note("Batch #12", "main", 31, 140).count("#"), 1)
 
     def test_a_go_around_opens_the_return_note_and_changes_nothing_after_it(self):
         plain = returned_note(5, "b" * 40, "a" * 40, "suite", ["t1"])
@@ -225,12 +261,10 @@ class FlightNoteTests(unittest.TestCase):
         self.assertIn("- Failing tests: `t1`\n", board)
         self.assertTrue(plain.startswith("lit sent this PR back."))
 
-    def landed(self, board=True, fail=False):
-        api = Intake("owner/repo", "main", "trusted", Mock(), flight_board=board)
-        record = dict(members=[[1, "a" * 40], [2, "b" * 40]], started="2023-11-14T22:10:00+00:00",
-                      source_green_at={"1": "2023-11-14T22:11:30+00:00"})
-        error = github.GitHubError("GitHub 403")
-        with patch(Intake.__module__ + ".github.rest", side_effect=error if fail else None) as rest:
+    def landed(self, board=True, notes=True, error=None):
+        api = Intake("owner/repo", "main", "trusted", Mock(), flight_board=board, flight_notes=notes)
+        record = dict(members=[[1, "a" * 40], [2, "b" * 40]], started="2023-11-14T22:10:00+00:00")
+        with patch(Intake.__module__ + ".github.rest", side_effect=error) as rest:
             lines = said(lambda: api.landed_notes("Batch #9", record, "2023-11-14T22:13:00+00:00"))
         return rest, lines
 
@@ -238,22 +272,32 @@ class FlightNoteTests(unittest.TestCase):
         rest, lines = self.landed()
         self.assertEqual([c.args[:2] for c in rest.call_args_list], [
             ("POST", "repos/owner/repo/issues/1/comments"), ("POST", "repos/owner/repo/issues/2/comments")])
-        first, second = (c.kwargs["body"]["body"] for c in rest.call_args_list)
-        self.assertIn("with #2 aboard", first)
-        self.assertIn("Flight time: 90s from green check to main (the batch took 180s from intake), on time", first)
-        self.assertIn("Its flight time was not recorded.", second)  # #2 has no recorded green time
+        for call in rest.call_args_list:
+            self.assertEqual(call.kwargs["body"]["body"], landed_note("Batch #9", "main", 1, 180))
         self.assertEqual(lines, ["Flight board [main] | Batch #9 | 2 aboard | landed, 180s from intake",
                                  "Told #1 how its flight went.", "Told #2 how its flight went."])
 
-    def test_the_board_off_posts_nothing(self):
-        rest, lines = self.landed(board=False)
+    def test_notes_are_opt_in_and_the_board_line_stays_on(self):
+        rest, lines = self.landed(notes=False)
+        rest.assert_not_called()
+        self.assertEqual(lines, ["Flight board [main] | Batch #9 | 2 aboard | landed, 180s from intake"])
+
+    def test_everything_off_prints_and_posts_nothing(self):
+        rest, lines = self.landed(board=False, notes=False)
         rest.assert_not_called()
         self.assertEqual(lines, [])
 
-    def test_a_refused_note_never_blocks_a_landing(self):
-        rest, lines = self.landed(fail=True)
-        self.assertEqual(rest.call_count, 2)
-        self.assertEqual(lines, ["Flight board [main] | Batch #9 | 2 aboard | landed, 180s from intake"])
+    def test_a_note_that_cannot_be_posted_never_fails_a_landing(self):
+        for error in (github.GitHubError("GitHub 403"), OSError("reset"), ValueError("bad"), RuntimeError("boom")):
+            rest, lines = self.landed(error=error)
+            self.assertEqual(rest.call_count, 2)
+            self.assertEqual(lines, ["Flight board [main] | Batch #9 | 2 aboard | landed, 180s from intake"])
+
+    def test_minutes_appear_only_above_two_minutes(self):
+        self.assertEqual(intake.duration(120), "120s")
+        self.assertEqual(intake.duration(121), "2 min 1 s")
+        for word in ("on time", "late", "target"):
+            self.assertNotIn(word, landed_note("Batch #1", "main", 1, 500))
 
 
 if __name__ == "__main__":

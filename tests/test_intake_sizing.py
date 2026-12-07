@@ -159,9 +159,42 @@ class SizedIntakeTests(unittest.TestCase):
             patch.object(api, "batch_pr", return_value=dict(number=9, state="MERGED")),
             patch.object(api, "fetch_commits"),
             patch.object(api, "finish") as finish,
+            patch("concurrent_merge.github.rest") as rest,
         ):
             self.assertTrue(api.advance(refs, "lock", record))
         self.assertEqual(finish.call_args.args[2]["red"], [0.8, 5.2])
+        rest.assert_not_called()  # landing comments are opt-in
+
+    def merged(self, finish, notes=True):
+        api = Intake("owner/repo", "main", "trusted", Mock(), flight_notes=notes)
+        record = dict(base="b", tip="t", members=[[1, "a"], [2, "b"]], remaining=[], started="2023-11-14T22:10:00+00:00")
+        row = dict(number=9, state="MERGED", mergedAt="2023-11-14T22:13:00+00:00")
+        with (
+            patch.object(api, "batch_pr", return_value=row),
+            patch.object(api, "fetch_commits"),
+            patch.object(api, "finish", side_effect=finish),
+            patch("concurrent_merge.github.rest") as rest,
+            patch("builtins.print"),
+        ):
+            try:
+                api.advance({api.target: "m"}, "lock", record)
+            except RuntimeError:
+                pass
+        return rest
+
+    def test_landing_notes_go_out_once_after_the_closing_push_succeeds(self):
+        rest = self.merged(lambda *a, **k: None)
+        self.assertEqual([c.args[:2] for c in rest.call_args_list], [
+            ("POST", "repos/owner/repo/issues/1/comments"), ("POST", "repos/owner/repo/issues/2/comments")])
+
+    def test_a_closing_push_that_fails_sends_no_landing_note(self):
+        def lose(*_a, **_k):
+            raise RuntimeError("push lost its race")
+
+        self.merged(lose).assert_not_called()
+
+    def test_a_landing_note_is_not_sent_unless_asked_for(self):
+        self.merged(lambda *a, **k: None, notes=False).assert_not_called()
 
 
 if __name__ == "__main__":
