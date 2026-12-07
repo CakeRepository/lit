@@ -1,7 +1,8 @@
 usage: concurrent-merge intake [-h] [--branch BRANCH] --context CONTEXT
                                [--direct-context CONTEXT]
                                [--original-prs-only] [--max-batch N|auto]
-                               [--boarding-window MINUTES] [--stack-depth 0|1|auto]
+                               [--boarding-window MINUTES]
+                               [--stack-depth 0|1|auto|plan]
                                [--no-flight-board] [--flight-notes]
                                repository
 
@@ -24,12 +25,15 @@ options:
                         Longest a lone ready PR waits for others still running
                         the required check, counted from its green time (0 to
                         1440); 0, the default, never waits
-  --stack-depth 0|1|auto
-                        Flights stacked behind the one in the air: the next
-                        batch is cut from newly ready PRs and submitted behind
-                        it once GitHub assigns it a protected group; auto
-                        stacks while the recent red share is low; 0 keeps one
-                        flight at a time (default 0)
+  --stack-depth 0|1|auto|plan
+                        Flights stacked behind the one in the air. 1 cuts the
+                        next batch from newly ready PRs and submits it behind
+                        that flight once GitHub assigns it a protected group.
+                        auto does so only while the flight in the air is at
+                        most 25% likely to go red (1-(1-p)^n for the recent
+                        red share p, kept between batches, and n sources
+                        aboard). plan only logs what 1 would have stacked. 0
+                        keeps one flight at a time (default 0)
   --no-flight-board     Leave out the departures-board lines of the log
   --flight-notes        Comment on each source when its batch lands, and open
                         a returned PR's note with a go-around line

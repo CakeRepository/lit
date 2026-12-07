@@ -265,11 +265,20 @@ def batch_limit(max_batch, record):
     return max_batch
 
 
+STACK_RED_LIMIT = 0.25
+
+
+def flight_red(record):
+    """How likely the flight in the air is to go red: one or more of its sources is red."""
+    return 1 - (1 - red_share(record.get("red"))) ** len(record.get("members", ()))
+
+
 def stack_depth_for(stack_depth, record):
-    """Flights that may be stacked behind the one in the air: 0, or 1 (auto: 0 once red is common)."""
+    """Flights that may be stacked behind the one in the air: 0 or 1. `auto` stacks only while the
+    flight in the air is at most STACK_RED_LIMIT likely to go red; `plan` never cuts."""
     if stack_depth == "auto":
-        return 1 if group_size(record.get("red")) >= 2 else 0
-    return stack_depth
+        return 1 if flight_red(record) <= STACK_RED_LIMIT else 0
+    return 1 if stack_depth == 1 else 0
 
 
 def refusal(said):
@@ -319,6 +328,7 @@ class Intake:
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
         self.flight_board = flight_board  # departures-board log lines
+        self.group_seen = False  # the flight in the air has a protected group
         self.flight_notes = flight_notes  # comments on landed and returned PRs
         # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
         self.stack_depth = stack_depth
@@ -647,7 +657,7 @@ class Intake:
             if record.get("fresh"):
                 next["after_fresh"] = True
             next_lock = self.record(next, lock)
-        elif red and self.max_batch == "auto" and not self.original_prs_only:
+        elif red and "auto" in (self.max_batch, self.stack_depth) and not self.original_prs_only:
             # Keep the red counts between batches; an idle record has nothing left to do.
             next_lock = self.record(dict(remaining=[], red=red), lock)
         else:
@@ -735,7 +745,17 @@ class Intake:
             return "waiting"
         return True
 
+    def group_on_branch(self, refs, group):
+        """Whether the protected group is built directly on the branch, so that a failure of it is
+        this batch's own and not a predecessor's."""
+        try:
+            self.fetch_commits([refs[self.target], group])
+            return self.repo.run("merge-base", "--is-ancestor", group + "^1", refs[self.target], check=False).returncode == 0
+        except (RuntimeError, Ineligible, subprocess.SubprocessError):
+            return False
+
     def advance(self, refs, lock, record):
+        self.group_seen = False
         if record.get("individual"):
             return self.advance_individual(refs, lock, record)
         if "successor_of" not in record:
@@ -808,7 +828,12 @@ class Intake:
         if pr["isInMergeQueue"]:
             entry = pr.get("mergeQueueEntry") or {}
             group = (entry.get("headCommit") or {}).get("oid")
-            if not self.staged_after(record) and len(record["members"]) > 1 and entry.get("position") == 1 and group:
+            self.group_seen = bool(group)
+            fast = not self.staged_after(record) and len(record["members"]) > 1 and entry.get("position") == 1 and group
+            if fast and record.get("stacked") and not self.group_on_branch(refs, group):
+                print(f"Batch #{number}: group {group[:12]} is not built on {self.branch} yet; its predecessor may own a failure.", flush=True)
+                fast = False
+            if fast:
                 try:
                     failed = failed_queue_check(self.repository, number, tip, group)
                 except (RuntimeError, ValueError, KeyError, TypeError) as exc:
@@ -823,12 +848,15 @@ class Intake:
                                     **(dict(reject=remove) if remove else {}))
                     self.return_to_authors(number, record, remove, failed, tests)
                     return True
-            if group and not record.get("isolating") and not record["remaining"] and stack_depth_for(self.stack_depth, record) >= 1:
-                try:
-                    if self.start_successor(refs, lock, record, number):
-                        return True
-                except Ineligible as why:
-                    print(f"Parallel lane held: {why}", flush=True)
+            if group and not record.get("isolating") and not record["remaining"]:
+                if self.stack_depth == "plan":
+                    self.plan_stack(refs, record, number)
+                elif stack_depth_for(self.stack_depth, record) >= 1:
+                    try:
+                        if self.start_successor(refs, lock, record, number):
+                            return True
+                    except Ineligible as why:
+                        print(f"Parallel lane held: {why}", flush=True)
             detail = (
                 f"protected group {group[:12]} assigned"
                 if group
@@ -863,7 +891,7 @@ class Intake:
         green = status == "SUCCESS" and pr["mergeStateStatus"] == "CLEAN" and pr["reviewDecision"] in (None, "APPROVED")
         if self.staged_after(record) and (removal or red):
             return self.wait_reason(number, record, "waiting for predecessor settlement before handling a failed admission")
-        if "successor_of" in record and reason == "failed_checks" and not red:
+        if record.get("stacked") and reason == "failed_checks" and not red:
             if "confirm_removal" not in record:
                 updated = dict(record, confirm_removal=removal["id"])
                 self.push([(self.active, lock, self.record(updated, lock))])
@@ -1044,23 +1072,49 @@ class Intake:
                 failed.update(run_receipts(self.repository, each, directory))
         return failed
 
-    def stacking_clause(self, record, successor):
-        """What stacking does for the flight in the air; empty while --stack-depth is off."""
-        depth = stack_depth_for(self.stack_depth, record)
-        if self.stack_depth == 0:
+    def stacking_clause(self, record, successor, waiting):
+        """What stacking does for the flight in the air; empty while --stack-depth is off or when it
+        has nothing to say that is true."""
+        if not self.stack_depth:
             return ""
         if successor:
-            return f"; flight {successor[:12]} is stacked behind it (depth 1 of 1)"
-        if depth == 0:
-            return f"; stacking holds at depth 0 while the recent red share is {red_share(record.get('red')):.2f}"
-        return "; a ready PR stacks behind it once GitHub assigns it a protected group"
+            return f"; flight {successor['tip'][:12]} is stacked behind it (depth 1 of 1)"
+        if record.get("isolating") or record.get("remaining") or not waiting:
+            return ""
+        if self.stack_depth != "plan" and stack_depth_for(self.stack_depth, record) == 0:
+            return (f"; stacking holds at depth 0: this flight is {flight_red(record):.2f} likely to go red "
+                    f"(limit {STACK_RED_LIMIT:.2f})")
+        if self.group_seen:
+            return ""
+        verb = "would stack" if self.stack_depth == "plan" else "stacks"
+        return f"; a ready PR {verb} behind it once GitHub assigns it a protected group"
+
+    def pinned_ready(self, refs, exclude=()):
+        """The pinned ready PRs, lowest number first, that are not in `exclude`."""
+        return sorted((int(m[1]), h) for r, h in refs.items()
+                      if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r)) and int(m[1]) not in exclude)
+
+    def plan_stack(self, refs, record, number):
+        """Log-only stacking: say what depth 1 would have cut behind this flight, and when."""
+        held = {n for n, _ in record["members"]}
+        fresh = self.pinned_ready(refs, held)
+        if not fresh:
+            return
+        try:
+            age = f"{int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s after it took off"
+        except (KeyError, TypeError, ValueError):
+            age = "while it is in the air"
+        listed = ", ".join(f"#{n}" for n, _ in fresh)
+        print(f"Stack plan: would stack {listed} behind flight {record['tip'][:12]} (#{number}), {age}; nothing was cut.", flush=True)
 
     def in_flight(self, refs, record, successor=None):
-        """Say why no new batch leaves while one is in the air, and what is waiting for it."""
+        """Say why no new batch leaves while one is in the air, and what is waiting for it.
+        `successor` is the record of the flight stacked behind this one, if any."""
         aboard = {n for n, _ in record.get("members", [])}
+        stacked = {n for n, _ in (successor or {}).get("members", [])}
         waiting = sorted(
             int(m[1]) for r in refs if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r))
-            and int(m[1]) not in aboard
+            and int(m[1]) not in aboard | stacked
         )
         listed = ", ".join(f"#{n}" for n in waiting)
         queue = (
@@ -1069,9 +1123,9 @@ class Intake:
             else f"{len(waiting)} ready PRs wait for it ({listed})"
         )
         tip = record["tip"][:12]
-        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}{self.stacking_clause(record, successor)}.", flush=True)
+        print(f"Batch plan: no new batch while {tip} is in flight with {len(aboard)} aboard; {queue}{self.stacking_clause(record, successor, waiting)}.", flush=True)
         if self.flight_board and successor:
-            print(f"Flight board [{self.branch}] | flight {successor[:12]} | lands with flight {tip}, behind it", flush=True)
+            print(f"Flight board [{self.branch}] | flight {successor['tip'][:12]} | lands with flight {tip}, behind it", flush=True)
         if self.flight_board:
             try:
                 air = f"in the air {int((datetime.now(timezone.utc) - datetime.fromisoformat(record['started'])).total_seconds())}s"
@@ -1220,6 +1274,9 @@ class Intake:
                 )
                 self.push([(self.active, lock, self.record(updated, lock))])
                 return True
+        if expected and not record.get("stacked"):
+            # Only a flight that was queued behind another can have a failure that is not its own.
+            self.push([(self.active, lock, self.record(dict(record, stacked=True), lock))])
         enqueue(pr["id"], tip)
         print(f"Enqueued batch #{number} on its exact head.", flush=True)
         return False
@@ -1333,14 +1390,15 @@ class Intake:
             return True
         return False
 
-    def successor_tip(self, companion):
-        """The tip of the flight stacked behind the active one, or None."""
+    def successor_record(self, companion):
+        """The record of the flight stacked behind the active one, or None (an isolated sibling is not one)."""
         if not companion or not self.stack_depth:
             return None
         try:
-            return self.state(companion).get("tip")
+            record = self.state(companion)
         except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError):
             return None
+        return record if "successor_of" in record and "tip" in record else None
 
     def staged_after(self, record):
         if self.active.startswith("refs/heads/lit/parallel/"):
@@ -1350,9 +1408,7 @@ class Intake:
         parallel = "refs/heads/lit/parallel/" + self.branch
         if self.active == parallel or parallel in refs:
             return False
-        held = {n for n, _ in record["members"]}
-        fresh = sorted((int(m[1]), h) for r, h in refs.items()
-                       if (m := re.fullmatch(r"refs/heads/lit/ready/([1-9]\d*)", r)) and int(m[1]) not in held)
+        fresh = self.pinned_ready(refs, {n for n, _ in record["members"]})
         prepared = (
             self.assemble(refs, fresh, batch_limit(self.max_batch, record), f"stacked behind flight {record['tip'][:12]} (#{number}) at depth 1; {limit_note(self.max_batch, record)}")
             if fresh else None
@@ -1446,7 +1502,7 @@ class Intake:
                         except Ineligible as why:
                             print(f"Parallel lane held: {why}", flush=True)
                     if not wait:
-                        self.in_flight(refs, record, self.successor_tip(companion))
+                        self.in_flight(refs, record, self.successor_record(companion))
                         print(f"Batch {record['tip'][:12]} is still being checked; the next pass resumes.", flush=True)
                         return
                     time.sleep(30)

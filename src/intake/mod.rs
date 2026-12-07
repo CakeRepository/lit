@@ -140,6 +140,8 @@ enum Stack {
     Off,
     One,
     Auto,
+    /// Only logs what one stacked flight would have been.
+    Plan,
 }
 struct Intake<'a> {
     src: guard::Sources<'a>,
@@ -152,6 +154,8 @@ struct Intake<'a> {
     /// Seconds a lone ready PR waits for others whose required check is still running; 0 is off.
     boarding: i64,
     stack: Stack,
+    /// The flight in the air has a protected group (set by each `advance`).
+    group_seen: Cell<bool>,
     /// Print the departures-board lines of the log.
     board: bool,
     /// Comment on landed sources and open a returned source's note with a go-around line.
@@ -237,8 +241,9 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         None | Some("0") => Stack::Off,
         Some("1") => Stack::One,
         Some("auto") => Stack::Auto,
+        Some("plan") => Stack::Plan,
         Some(_) => return Err(err(
-            "argument --stack-depth: expected auto, 0 or 1; deeper stacks are not supported yet"
+            "argument --stack-depth: expected auto, plan, 0 or 1; deeper stacks are not supported yet"
                 .into(),
         )),
     };
@@ -320,6 +325,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         limit,
         boarding,
         stack,
+        group_seen: Cell::new(false),
         board: !a.has("--no-flight-board"),
         notes: a.has("--flight-notes"),
         scout: false,

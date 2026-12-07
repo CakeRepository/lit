@@ -294,7 +294,7 @@ class IntakeCLI(unittest.TestCase):
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
         self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN))
 
-    def prepare_pipeline(self, *, replace_tail=False, create=True):
+    def prepare_pipeline(self, *, replace_tail=False, create=True, **observed):
         self.pinned_batch()
         fresh = [self.extra_pr(n) for n in (3, 4)]
         for n, head in fresh:
@@ -308,7 +308,7 @@ class IntakeCLI(unittest.TestCase):
         self.full_suite(78)
         self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1, state="AWAITING_CHECKS", headCommit=dict(oid=self.tip)))
         self.gql("LitQueueChecks", dict(repository=dict(pullRequest=self.prs[77])))
-        self.pipeline_pulls(tip, create=create)
+        self.pipeline_pulls(tip, create=create, **observed)
         tail = dict(pullRequest=dict(number=77, headRefOid=self.base if replace_tail else self.tip), headCommit=dict(oid=self.tip))
         self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[tail])))))
         if not replace_tail:
@@ -345,7 +345,7 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick")
         staged = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
         self.assertEqual(staged["members"], fresh)
-        self.assertEqual(staged["successor_of"], dict(number=77, headRefOid=self.tip))
+        self.assertEqual(staged["successor_of"], dict(headRefOid=self.tip, number=77))
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "main"), self.base)
         self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
         self.assertIn("createPullRequest", json.dumps(self.mutations(side)))
@@ -377,15 +377,133 @@ class IntakeCLI(unittest.TestCase):
         self.assertNotIn("createPullRequest", json.dumps(self.mutations(side)))
         self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 4)
 
-    def test_the_stacked_flights_board_lines_are_identical_in_both_implementations(self):
-        tip, fresh = self.prepare_pipeline()
-        for n, head in fresh:
-            git(self.remote, "update-ref", "-d", f"refs/heads/lit/ready/{n}", head)
-        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
-                 [dict(number=n, pull_request={}) for n, _ in fresh])
-        # parity() fails unless Python and Rust print the same lines, board and plan lines included.
-        side = self.parity("--max-batch", "auto", "--direct-context", "full", "--stack-depth", "1", "tick")
+    def lane(self, **observed):
+        """P in the native queue with its group and a successor in the parallel lane that was
+        enqueued while staged."""
+        tip, fresh = self.prepare_pipeline(create=False, **observed)
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{tip}", tip)
+        self.lock(dict(base=self.base, tip=tip, members=fresh, remaining=[], started=WHEN, stacked=True,
+                       successor_of=dict(headRefOid=self.tip, number=77)), parent=tip, ref="refs/heads/lit/parallel/main")
+        return tip, fresh
+
+    def held_lane(self, side):
+        """Nothing was closed, returned or promoted: the lane and the primary record are as they were."""
+        self.assertEqual(self.mutations(side), [])
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/lit/parallel/main"),
+                         git(self.remote, "rev-parse", "refs/heads/lit/parallel/main"))
+        self.assertEqual(json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B",
+                                        "refs/heads/lit/active/main"))["tip"], self.tip)
+
+    def test_a_successor_that_merged_while_its_predecessor_is_unsettled_is_not_accounted_yet(self):
+        self.lane(following="MERGED")
+        self.held_lane(self.parity("drain", "--no-wait"))
+
+    def test_a_successor_with_a_conflict_waits_for_its_predecessor_before_recollecting(self):
+        self.lane()
+        self.prs[78]["mergeStateStatus"] = "DIRTY"
+        self.held_lane(self.parity("drain", "--no-wait"))
+
+    def test_a_successor_with_a_red_status_waits_for_its_predecessor_before_blame(self):
+        self.lane()
+        self.prs[78]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "FAILURE"
+        self.held_lane(self.parity("drain", "--no-wait"))
+
+    def test_a_successor_the_queue_removed_waits_for_its_predecessor_before_blame(self):
+        self.lane(removed=[dict(id="r1", reason="failed_checks")])
+        self.held_lane(self.parity("drain", "--no-wait"))
+
+    def test_a_promoted_successor_carries_the_predecessors_pending_groups_and_red_counts(self):
+        tip, fresh = self.lane()
+        pending = [[self.members[0]], [self.members[1]]]
+        # P went red and split: it has no flight of its own, only suspect groups and red counts.
+        self.lock(dict(remaining=pending, red=[1.0, 2.0]))
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        current = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual((current["tip"], current["members"]), (tip, fresh))
+        self.assertEqual((current["remaining"], current["red"], current["fresh"]), (pending, [1.0, 2.0], True))
+
+    def solo_flight(self, removed, **record):
+        """A one-source flight (#78) that the native queue removed once, for `removed`."""
+        from zipfile import ZipFile, ZIP_DEFLATED
+        n, head = self.members[0]
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=n, head=head, author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            solo, _ = Engine(repo, self.root / "solo").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{solo}", solo)
+        git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.lock(dict(base=self.base, tip=solo, members=[[n, head]], remaining=[], started=WHEN, **record), parent=solo)
+        self.prs[78] = self.pr(78, solo)
+        self.pulls([n])
+        self.pulls([78])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=78, state="OPEN", headRefOid=solo, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=removed)))))
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[]))
+        zip_path = f"repos/{REPO}/actions/artifacts/212/zip"
+        self.get("actions/runs/123/artifacts?per_page=100&page=1", dict(artifacts=[
+            dict(name="lit-tests", expired=False, archive_download_url=zip_path)]))
+        with ZipFile(self.root / "solo.zip", "w", compression=ZIP_DEFLATED) as archive:
+            archive.writestr("suite/result.json", json.dumps(dict(job="suite", failed_reads={
+                "test_1": dict(tracked=["feature-1"], absent=[], listings=[])})))
+        self.rules.append(dict(method="GET", path="/" + zip_path, file="solo.zip"))
+        self.returned(n)
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
+
+    def test_a_flight_that_flew_stacked_confirms_its_first_removal_once(self):
+        self.solo_flight([dict(id="r1", reason="failed_checks")], stacked=True, successor_of=dict(headRefOid=self.base, number=76))
+        # The first removal is only noted; the next look re-admits the green wrapper instead of blaming.
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr="pr78", head=json.loads(
+            git(self.remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))["tip"]))
+        side = self.parity("drain", "--no-wait")
+        kept = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(kept["confirm_removal"], "r1")
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+
+    def test_a_second_removal_blames_the_flights_own_sources(self):
+        self.solo_flight([dict(id="r2", reason="failed_checks")], stacked=True, confirm_removal="r1",
+                         successor_of=dict(headRefOid=self.base, number=76))
+        side = self.parity("drain", "--no-wait")
+        n, head = self.members[0]
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/{n} {head}")
+        self.assertIn("/pulls/78", json.dumps(self.mutations(side)))
+
+    def test_a_promoted_flight_that_never_flew_stacked_blames_its_own_failure_at_once(self):
+        # successor_of alone (it was promoted before it was ever enqueued) buys no confirmation run.
+        self.solo_flight([dict(id="r1", reason="failed_checks")], successor_of=dict(headRefOid=self.base, number=76))
+        side = self.parity("drain", "--no-wait")
+        n, head = self.members[0]
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/{n} {head}")
+
+    def test_auto_holds_the_stack_when_the_flight_in_the_air_is_likely_to_go_red_and_stacks_when_not(self):
+        self.prepare_pipeline()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN, red=[3.0, 3.0]))
+        side = self.parity("--direct-context", "full", "--stack-depth", "auto", "drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        self.assertEqual(self.mutations(side), [])
+
+    def test_auto_stacks_while_the_flight_in_the_air_is_unlikely_to_go_red(self):
+        self.prepare_pipeline()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN, red=[0.0, 40.0]))
+        side = self.parity("--direct-context", "full", "--stack-depth", "auto", "drain", "--no-wait")
         self.assertIn("successor_of", git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/parallel/main"))
+
+    def test_plan_mode_names_what_it_would_stack_and_cuts_nothing(self):
+        self.prepare_pipeline()
+        side = self.parity("--direct-context", "full", "--stack-depth", "plan", "drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        self.assertEqual(self.mutations(side), [])
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 4)
+
+    def test_a_deeper_stack_is_refused(self):
+        run = lit(self.root, {}, "intake", REPO, "--context", CONTEXT, "--stack-depth", "2", "drain")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("expected auto, plan, 0 or 1; deeper stacks are not supported yet", run.stdout + run.stderr)
 
     def test_replaced_predecessor_holds_green_successor_and_a_withdrawal_closes_it(self):
         tip, _ = self.prepare_pipeline(replace_tail=True)
@@ -604,16 +722,21 @@ class IntakeCLI(unittest.TestCase):
     def test_a_failed_batch_returns_the_implicated_source_and_rechecks_the_other(self):
         self.failed_batch(early=False)
 
+    def test_a_promoted_flights_failed_group_is_not_blamed_while_it_is_not_built_on_main(self):
+        self.failed_batch(early=True, stacked=True)
+
     def test_a_running_group_with_a_published_receipt_identifies_the_failing_source(self):
         self.failed_batch(early=True, receipt_ready=True)
 
-    def failed_batch(self, early, receipt_ready=False):
+    def failed_batch(self, early, receipt_ready=False, stacked=False):
         from zipfile import ZipFile, ZIP_DEFLATED
         first = git(self.remote, "rev-parse", self.tip + "^1")
         git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
         for n, head in self.members:
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
         record = dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN)
+        if stacked:
+            record.update(stacked=True, successor_of=dict(headRefOid=self.base, number=76))
         tree = git(self.remote, "rev-parse", self.tip + "^{tree}")
         lock = git(self.remote, "commit-tree", tree, "-p", self.tip, "-m", json.dumps(record))
         git(self.remote, "update-ref", "refs/heads/lit/active/main", lock)
@@ -662,6 +785,14 @@ class IntakeCLI(unittest.TestCase):
         self.returned(2)
         side = self.parity("--max-batch", "auto", "drain", "--no-wait")
         remote = side / "intake-remote.git"
+        if stacked:
+            # The group's first parent is not on main, so a failure may be the predecessor's: no blame yet.
+            self.assertEqual(self.mutations(side), [])
+            self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
+            self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 2)
+            kept = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+            self.assertNotIn("closing", kept)
+            return
         next_batch = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         if early and not receipt_ready:
             self.assertEqual(next_batch["members"], [self.members[0]])

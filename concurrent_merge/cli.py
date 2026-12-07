@@ -695,11 +695,11 @@ def max_batch_option(text):
 
 
 def stack_depth_option(text):
-    """--stack-depth: auto, 0 (off) or 1. Deeper stacks need the ref layout in the README first."""
-    if text == "auto":
+    """--stack-depth: auto, plan, 0 (off) or 1. Deeper stacks need the ref layout in the README first."""
+    if text in ("auto", "plan"):
         return text
     if text not in ("0", "1"):
-        raise argparse.ArgumentTypeError("expected auto, 0 or 1; deeper stacks are not supported yet")
+        raise argparse.ArgumentTypeError("expected auto, plan, 0 or 1; deeper stacks are not supported yet")
     return int(text)
 
 
@@ -745,10 +745,12 @@ def intake_options(parser):
         "--stack-depth",
         type=stack_depth_option,
         default=0,
-        metavar="0|1|auto",
-        help="Flights stacked behind the one in the air: the next batch is cut from newly ready PRs and "
-        "submitted behind it once GitHub assigns it a protected group; auto stacks while the recent red "
-        "share is low; 0 keeps one flight at a time (default 0)",
+        metavar="0|1|auto|plan",
+        help="Flights stacked behind the one in the air. 1 cuts the next batch from newly ready PRs and "
+        "submits it behind that flight once GitHub assigns it a protected group. auto does so only while the "
+        "flight in the air is at most 25%% likely to go red (1-(1-p)^n for the recent red share p, kept "
+        "between batches, and n sources aboard). plan only logs what 1 would have stacked. 0 keeps one "
+        "flight at a time (default 0)",
     )
     parser.add_argument(
         "--no-flight-board",
@@ -1153,7 +1155,7 @@ def main():
             boarding_window=known.boarding_window,
             flight_board=not known.no_flight_board,
             flight_notes=known.flight_notes,
-            **({"stack_depth": known.stack_depth} if known.stack_depth else {}),
+            stack_depth=known.stack_depth,
         )
         return 0
     args = p.parse_args()

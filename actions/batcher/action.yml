@@ -48,9 +48,13 @@ inputs:
   stack-depth:
     description: >-
       "1" cuts the next batch from newly ready PRs while a batch is in the merge queue and submits it
-      behind that batch; "auto" does so while the recent share of red PRs is low; "0" keeps one batch
-      in the air. Needs merge-queue build concurrency of at least 2 and spare CI workers. Empty uses
-      the binary's default (0); the option needs a lit release that has it.
+      behind that batch; "auto" does so only while the batch in the air is at most 25% likely to go
+      red (from the recent red share, which lit keeps between batches); "plan" only logs what "1" would
+      have stacked; "0" keeps one batch in the air. Needs merge-queue build concurrency of at least 2,
+      spare CI workers, and a merge-group completion check that looks only at the group's own entry
+      (or skips wrappers already reachable from the branch): a check that re-verifies the sources of
+      every wrapper between the branch and the group head fails a stacked batch whose predecessor
+      landed first. Empty uses the binary's default (0); the option needs a lit release that has it.
     default: ""
   flight-board:
     description: >-

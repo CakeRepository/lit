@@ -545,7 +545,9 @@ impl Intake<'_> {
         }
         let red = record.get("red").filter(|v| v.truthy());
         let next = if !pending.is_empty()
-            || (red.is_some() && self.limit == Limit::Auto && !self.originals)
+            || (red.is_some()
+                && (self.limit == Limit::Auto || self.stack == Stack::Auto)
+                && !self.originals)
         {
             let mut row = object([("remaining", Value::Array(pending))]);
             if let Some(red) = red {
