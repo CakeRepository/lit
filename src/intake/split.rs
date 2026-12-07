@@ -75,53 +75,83 @@ fn select(v: &Value, m: &[Member]) -> Result<Vec<Member>> {
         })
         .collect()
 }
+/// The members of `groups` as one round, or as rounds of at most `limit` once the cause that
+/// kept them apart has left: a member is not repeated, and the order is kept.
+pub(super) fn pool(groups: &[Value], limit: Option<usize>) -> Result<Vec<Value>> {
+    let mut seen = BTreeSet::new();
+    let mut all = Vec::new();
+    for g in groups {
+        for m in members(g)? {
+            if seen.insert(m.0) {
+                all.push(m);
+            }
+        }
+    }
+    let size = limit.unwrap_or(all.len()).max(1);
+    Ok(all.chunks(size).map(rows).collect())
+}
+fn numbers(m: &[Member]) -> String {
+    m.iter()
+        .map(|(n, _)| format!("#{n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+/// Who leaves a failed batch and which groups retry. Blame sends back every source that is
+/// the only one a failing test could have seen, halves the sources still in doubt, and clears
+/// the rest: they leave isolation and board the next ordinary batch. Once a source is sent
+/// back, the groups left by earlier failures retry as one round (at most `limit`), since that
+/// source may be what split them.
 fn choose(
     m: &[Member],
     rest: Vec<Value>,
     failed: Map,
     changed: BTreeMap<String, Vec<String>>,
+    limit: Option<usize>,
 ) -> Result<Split> {
     if failed.is_empty() || changed.is_empty() {
         return Ok(halves(m, rest, "no receipts or chain: halving".into()));
     }
     let verdict = crate::reports::verdict(failed, &changed)?;
-    let keep = select(verdict.field("keep")?, m)?;
     let action = verdict.field("action")?.string()?;
-    if action == "eject" {
-        let remove = select(verdict.field("eject")?, m)?;
-        let why = format!(
-            "blame names #{}",
-            remove.first().ok_or("Empty eject verdict")?.0
-        );
-        let mut pending = Vec::new();
-        if !keep.is_empty() {
-            pending.push(rows(&keep));
-        }
-        pending.extend(rest);
-        return Ok((remove, pending, why));
+    if action != "eject" && action != "bisect" {
+        return Ok(halves(m, rest, format!("blame: {action}, halving")));
     }
-    if action == "bisect" && !keep.is_empty() {
-        let suspects = select(verdict.field("bisect")?, m)?;
-        let mut groups = vec![rows(&keep)];
-        if !suspects.is_empty() {
-            let (a, b) = suspects.split_at((suspects.len() / 2).max(1));
-            groups.push(rows(a));
-            if !b.is_empty() {
-                groups.push(rows(b));
-            }
+    let remove = select(verdict.field("eject")?, m)?;
+    let doubt = select(verdict.field("bisect")?, m)?;
+    let keep = select(verdict.field("keep")?, m)?;
+    let mut groups = Vec::new();
+    if !doubt.is_empty() {
+        let (a, b) = doubt.split_at((doubt.len() / 2).max(1));
+        groups.push(rows(a));
+        if !b.is_empty() {
+            groups.push(rows(b));
         }
+    }
+    if remove.is_empty() {
         groups.extend(rest);
-        let why = format!(
-            "blame suspects {}",
-            suspects
-                .iter()
-                .map(|(n, _)| format!("#{n}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        return Ok((vec![], groups, why));
+    } else {
+        groups.extend(pool(&rest, limit)?);
     }
-    Ok(halves(m, rest, format!("blame: {action}, halving")))
+    let mut why = Vec::new();
+    if !remove.is_empty() {
+        why.push(format!("blame names {}", numbers(&remove)));
+    }
+    if !doubt.is_empty() {
+        why.push(format!("blame suspects {}", numbers(&doubt)));
+    }
+    if !keep.is_empty() {
+        why.push(format!("clears {} for the next batch", numbers(&keep)));
+    }
+    Ok((remove, groups, why.join("; ")))
+}
+/// How many of `m` this split decided: those it sent back or cleared, not those still in a
+/// group that retries.
+pub(super) fn decided(m: &[Member], pending: &[Value]) -> Result<usize> {
+    let mut waiting = BTreeSet::new();
+    for g in pending {
+        waiting.extend(members(g)?.into_iter().map(|(n, _)| n));
+    }
+    Ok(m.iter().filter(|(n, _)| !waiting.contains(n)).count())
 }
 fn receipts(client: &Client, repository: &str, run: &str) -> Result<Map> {
     let endpoint = format!("repos/{repository}/actions/runs/{run}/artifacts");
@@ -258,7 +288,8 @@ impl Intake<'_> {
             (Map::new(), BTreeMap::new())
         });
         let tests = failed.keys().cloned().collect();
-        let (remove, pending, why) = choose(m, remaining, failed, changed)?;
+        let limit = limit(self.limit, row.get("red"))?;
+        let (remove, pending, why) = choose(m, remaining, failed, changed, limit)?;
         Ok((remove, pending, why, tests))
     }
     /// The failing test files, with what each read, from the receipts of batch `n`'s newest

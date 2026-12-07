@@ -165,6 +165,10 @@ struct Intake<'a> {
     pending: RefCell<Vec<u64>>,
     /// Set when `assemble` kept a lone source back to let `pending` ones board.
     boarding_hold: Cell<bool>,
+    /// The other lane's record while this lane advances. A direct landing checks first whether
+    /// its batch PR holds a protected merge-queue group: landing would move the branch under that
+    /// group and restart its run.
+    peer: RefCell<Option<Value>>,
     direct: Option<String>,
     verified: Option<(String, String, Vec<Member>)>,
     preview: Option<(String, String, bool)>,
@@ -331,6 +335,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         scout: false,
         pending: RefCell::new(Vec::new()),
         boarding_hold: Cell::new(false),
+        peer: RefCell::new(None),
         direct: a.optional("--direct-context").map(str::to_owned),
         verified: None,
         preview: None,

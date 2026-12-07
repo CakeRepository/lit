@@ -31,7 +31,6 @@ pub(crate) fn verdict(
     changes: &BTreeMap<String, Vec<String>>,
 ) -> Result<Value> {
     let mut suspects = BTreeMap::new();
-    let mut named = BTreeSet::new();
     let mut unexplained = Vec::new();
     for (unit, reads) in failed {
         let mut seen = observed(&reads, "tracked")?;
@@ -47,7 +46,6 @@ pub(crate) fn verdict(
                         || p.match_indices('/').any(|(i, _)| dirs.contains(&p[..i]))
                 })
             {
-                named.insert(id.clone());
                 hits.push(id.clone());
             }
         }
@@ -61,11 +59,32 @@ pub(crate) fn verdict(
     let (act, eject, bisect, keep) = if !unexplained.is_empty() {
         ("rerun-on-base", empty.clone(), array(all), empty)
     } else {
-        let keep = array(all.difference(&named).cloned());
-        if named.len() == 1 {
-            ("eject", array(named), empty, keep)
+        // A failing unit that only one change could have seen names that change for certain.
+        // Every unit those certain changes explain is accounted for; the changes the rest could
+        // have seen are still suspects, and every other change is cleared.
+        let mut certain = BTreeSet::new();
+        for unit in suspects.values() {
+            let unit = strings(unit)?;
+            if unit.len() == 1 {
+                certain.extend(unit);
+            }
+        }
+        let mut doubt = BTreeSet::new();
+        for unit in suspects.values() {
+            let unit = strings(unit)?;
+            if unit.is_disjoint(&certain) {
+                doubt.extend(unit);
+            }
+        }
+        let keep = array(
+            all.iter()
+                .filter(|c| !certain.contains(*c) && !doubt.contains(*c))
+                .cloned(),
+        );
+        if doubt.is_empty() {
+            ("eject", array(certain), empty, keep)
         } else {
-            ("bisect", empty, array(named), keep)
+            ("bisect", array(certain), array(doubt), keep)
         }
     };
     Ok(object([

@@ -123,6 +123,29 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(git(remote, "rev-parse", "refs/heads/" + self.branch), self.tip)
         self.assertEqual(git(self.remote, "for-each-ref", "--format=%(refname)", "refs/heads/lit"), "")
 
+    def test_a_tick_releases_the_pin_of_a_pr_whose_label_was_removed(self):
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1", [])
+        side = self.parity("tick")
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    def test_suspects_left_after_one_leaves_isolation_retry_together(self):
+        # #2 was re-pushed while suspected, so its pin no longer names the suspected head.
+        git(self.remote, "update-ref", "refs/heads/lit/ready/1", self.members[0][1])
+        three = self.extra_pr(3)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/3", three[1])
+        self.lock(dict(remaining=[[self.members[0]], [self.members[1]], [three]]), parent=self.base)
+        for n in (1, 3):
+            self.full_suite(n)
+        self.pulls([1, 3])
+        side = self.parity("--max-batch", "auto", "--direct-context", "full", "drain", "--no-wait")
+        # Both land in one batch, not one isolation round each; the record keeps only the red history.
+        self.assertEqual(self.landed_order(side), ["1", "3"])
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record, dict(remaining=[], red=[0.0, 2.0]))
+        self.assertEqual(self.refs(side, "refs/heads/lit/ready"), "")
+
     def lock(self, record, parent=None, ref="refs/heads/lit/active/main"):
         parent = parent or self.tip
         tree = git(self.remote, "rev-parse", parent + "^{tree}")
@@ -803,7 +826,8 @@ class IntakeCLI(unittest.TestCase):
             self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), "")
             self.assertEqual(git(remote, "rev-parse", "main"), self.base)
             return
-        self.assertEqual(next_batch["red"], [1.0, 1.0])
+        # Blame named #2 and cleared #1 in the same round, so both count as decided.
+        self.assertEqual(next_batch["red"], [1.0, 2.0])
         self.assertEqual(next_batch["members"], [self.members[0]])
         self.assertEqual(next_batch["tip"], first)
         self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/lit/ready"), "refs/heads/lit/ready/1")

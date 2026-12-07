@@ -52,15 +52,16 @@ class SizedIntakeTests(unittest.TestCase):
             api._drain(wait=False)
         self.assertEqual(assemble.call_args.args[2], 32)
         record = dict(remaining=[[[4, "d"]], [[5, "e"]]], red=[1, 2])
+        pins = {"refs/heads/lit/ready/4": "d", "refs/heads/lit/ready/5": "e"}
         with (
-            patch.object(api, "refs", return_value={api.active: "lock"}),
+            patch.object(api, "refs", return_value={api.active: "lock", **pins}),
             patch.object(api, "state", side_effect=[record, {}]),
             patch.object(api, "assemble", side_effect=[None, None]) as assemble,
             patch.object(api, "finish") as finish,
         ):
             api._drain(wait=False)
         self.assertEqual(assemble.call_args_list[0].args,
-                         ({api.active: "lock"}, [[4, "d"]], None, "re-testing a suspect group"))
+                         ({api.active: "lock", **pins}, [[4, "d"]], None, "re-testing a suspect group"))
         finish.assert_called_once()
 
     def test_a_never_failed_pr_goes_between_suspect_halves(self):

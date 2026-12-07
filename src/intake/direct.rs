@@ -40,6 +40,31 @@ pub(super) fn overlap(branch: &str, members: &[Footprint], extra: &[String]) -> 
 }
 
 impl Intake<'_> {
+    /// The number of `record`'s batch PR while it holds a protected merge-queue group. Reads
+    /// only; a record with no batch PR yet, or one that cannot be read, holds none.
+    pub(super) fn holds_group(&self, record: &Value) -> Option<u64> {
+        let tip = string(record, "tip")?;
+        let name = guard::batch_name(string(record, "base")?, tip);
+        let rows =
+            crate::propose::prior(self.src.client, self.src.repository, self.src.branch, &name)
+                .ok()?;
+        let row = rows.into_iter().find(|r| {
+            string(r, "headRefOid") == Some(tip)
+                && r.get("isCrossRepository") == Some(&Value::Bool(false))
+        })?;
+        let n = row.field("number").ok()?.number().ok()?;
+        let (pr, _) = self.src.pull(n).ok()?;
+        let group = pr
+            .get("mergeQueueEntry")
+            .and_then(|e| e.get("headCommit"))
+            .and_then(|c| string(c, "oid"));
+        (pr.get("isInMergeQueue") == Some(&Value::Bool(true)) && group.is_some()).then_some(n)
+    }
+    /// The other lane's batch PR, when it holds a protected merge-queue group right now.
+    fn peer_holds(&self) -> Option<u64> {
+        let peer = self.peer.borrow().clone()?;
+        self.holds_group(&peer)
+    }
     fn queue_instead(&self, lock: &str, row: &Value, why: String) -> Result<Option<bool>> {
         println!("Batch {} goes through the merge queue: {why}", short(row)?);
         self.change_record(lock, &with(row, "direct", Value::String(why))?)?;
@@ -135,6 +160,13 @@ impl Intake<'_> {
         if let Some(why) = overlap(self.src.branch, &changes, &names(base, tip)?) {
             return self.queue_instead(lock, row, why);
         }
+        if let Some(n) = self.peer_holds() {
+            return self.queue_instead(
+                lock,
+                row,
+                format!("batch #{n} holds a protected merge-queue group, and landing directly would restart its run"),
+            );
+        }
         self.land(refs, lock, row, m, remaining).map(Some)
     }
     /// Land a batch whose PR passed the full-suite status at its exact tip, built on the current
@@ -160,6 +192,10 @@ impl Intake<'_> {
                 .and_then(|s| string(s, "state"))
                 != Some("SUCCESS")
         {
+            return Ok(None);
+        }
+        if let Some(n) = self.peer_holds() {
+            println!("Batch {} waits behind batch #{n} in the merge queue: that batch holds a protected group, and landing directly would restart its run.", short(row)?);
             return Ok(None);
         }
         self.land(refs, lock, row, m, remaining).map(Some)

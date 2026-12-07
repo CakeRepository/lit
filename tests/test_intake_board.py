@@ -158,7 +158,7 @@ class BoardingTests(unittest.TestCase):
         api = Intake("owner/repo", "main", "trusted", Mock(), boarding=300)
         record = dict(remaining=[[[4, "d" * 40]]])
         with (
-            patch.object(api, "refs", return_value={api.active: "lock"}),
+            patch.object(api, "refs", return_value={api.active: "lock", "refs/heads/lit/ready/4": "d" * 40}),
             patch.object(api, "state", side_effect=[record, {}]),
             patch.object(api, "assemble", return_value=None) as assemble,
             patch.object(api, "finish"),
@@ -231,6 +231,7 @@ class BoardingTests(unittest.TestCase):
         with (
             patch("concurrent_merge.intake.github.rest_pages", return_value=iter([{"number": 4, "pull_request": {}}])),
             patch.object(api, "take_over"),
+            patch.object(api, "release_unlabelled"),
             patch.object(api, "register", side_effect=lambda _: seen.append(api.scout)),
             patch.object(api, "drain", side_effect=lambda **_: seen.append(api.scout)),
         ):

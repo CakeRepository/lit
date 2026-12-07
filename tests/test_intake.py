@@ -708,6 +708,7 @@ class BatcherTests(unittest.TestCase):
         with (
             patch("concurrent_merge.intake.github.rest_pages", return_value=iter(rows)) as pages,
             patch.object(intake, "take_over") as take_over,
+            patch.object(intake, "release_unlabelled") as release,
             patch.object(intake, "register") as register,
             patch.object(intake, "drain") as drain,
         ):
@@ -716,6 +717,7 @@ class BatcherTests(unittest.TestCase):
         self.assertEqual(pages.call_args.args[0], "repos/owner/repo/issues")
         self.assertEqual(pages.call_args.args[1]["labels"], "lit-ready")
         register.assert_called_once_with([4, 7])  # #5 is an issue, not a PR
+        release.assert_called_once_with([4, 7], "lit-ready")
         drain.assert_called_once_with(wait=False)
 
     def test_tick_still_resumes_the_intake_when_nothing_new_is_ready(self):
@@ -723,6 +725,7 @@ class BatcherTests(unittest.TestCase):
         with (
             patch("concurrent_merge.intake.github.rest_pages", return_value=iter([{"number": 4, "pull_request": {}}])),
             patch.object(intake, "take_over"),
+            patch.object(intake, "release_unlabelled"),
             patch.object(intake, "register", side_effect=Ineligible("None ready")),
             patch.object(intake, "drain") as drain,
         ):
