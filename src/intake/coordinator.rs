@@ -468,7 +468,7 @@ impl Intake<'_> {
                             println!("Batch #{n}: {why}");
                             self.close_rejecting(
                                 lock,
-                                &split::counted(row, remove.len(), remove.len())?,
+                                &split::counted(row, remove.len(), split::decided(&m, &pending)?)?,
                                 &remove,
                                 pending,
                                 &remove,
@@ -594,7 +594,7 @@ impl Intake<'_> {
                 println!("Batch #{n}: {why}");
                 self.close_rejecting(
                     lock,
-                    &split::counted(row, remove.len(), remove.len())?,
+                    &split::counted(row, remove.len(), split::decided(&m, &pending)?)?,
                     &remove,
                     pending,
                     &remove,
@@ -848,6 +848,13 @@ impl Intake<'_> {
             .filter(|r| r.get("pull_request").is_some())
             .map(|r| r.field("number")?.number())
             .collect::<std::result::Result<Vec<_>, String>>()?;
+        match self.release_unlabelled(&numbers, label) {
+            Ok(()) => (),
+            Err(Error::Operation(e) | Error::Hold(e)) => {
+                println!("Could not release unlabelled pins: {e}")
+            }
+            Err(e) => return Err(e),
+        }
         if numbers.is_empty() {
             println!("No open PRs carry the {} label.", repr(&label.into()));
         } else {
@@ -887,6 +894,52 @@ impl Intake<'_> {
         let result = self.drain(false);
         self.pending.borrow_mut().clear();
         result
+    }
+    /// Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
+    /// A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business.
+    fn release_unlabelled(&mut self, labelled: &[u64], label: &str) -> Result<()> {
+        if self.originals {
+            return Ok(());
+        }
+        let refs = self.refs()?;
+        let mut aboard = BTreeSet::new();
+        let lanes = [
+            self.active.clone(),
+            format!("refs/heads/lit/parallel/{}", self.src.branch),
+        ];
+        for lane in &lanes {
+            let Some(lock) = refs.get(lane) else {
+                continue;
+            };
+            let record = self.state(lock)?;
+            if record.get("originals").is_some() {
+                return Ok(());
+            }
+            if let Some(m) = record.get("members") {
+                aboard.extend(members(m)?.into_iter().map(|(n, _)| n));
+            }
+        }
+        let labelled: BTreeSet<_> = labelled.iter().copied().collect();
+        let gone: Vec<Member> = Self::pins(&refs)
+            .into_iter()
+            .filter(|(n, _)| !labelled.contains(n) && !aboard.contains(n))
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.push(
+            gone.iter()
+                .map(|(n, h)| (pin(*n), h.clone(), String::new()))
+                .collect(),
+        )?;
+        for (n, h) in &gone {
+            println!(
+                "Released #{n} at {}: it no longer carries the {} label.",
+                &h[..h.len().min(12)],
+                repr(&label.into())
+            );
+        }
+        Ok(())
     }
     pub(super) fn drain(&mut self, wait: bool) -> Result<()> {
         for attempt in 0..4 {
@@ -1003,6 +1056,44 @@ impl Intake<'_> {
         }
         Ok(false)
     }
+    /// The suspect groups without the members whose pin moved or was dropped (a new push, or
+    /// readiness withdrawn). A member that left may be the cause that split the groups, so the
+    /// rest then retry together, in rounds of at most the batch limit; a round that goes red
+    /// is split again.
+    fn prune(&self, refs: &Refs, groups: Vec<Value>, red: Option<&Value>) -> Result<Vec<Value>> {
+        let mut left = Vec::new();
+        let mut kept = Vec::new();
+        for g in &groups {
+            let (stay, gone): (Vec<Member>, Vec<Member>) = members(g)?
+                .into_iter()
+                .partition(|(n, h)| refs.get(&pin(*n)) == Some(h));
+            left.extend(gone);
+            if !stay.is_empty() {
+                kept.push(rows(&stay));
+            }
+        }
+        if left.is_empty() {
+            return Ok(groups);
+        }
+        let pooled = split::pool(&kept, split::limit(self.limit, red)?)?;
+        let names = |m: &[Member]| {
+            m.iter()
+                .map(|(n, _)| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let count: usize = pooled
+            .iter()
+            .map(|g| members(g).map_or(0, |m| m.len()))
+            .sum();
+        println!(
+            "Suspect {} left isolation (new push or readiness withdrawn); the other {count} suspects retry together in {} round{}.",
+            names(&left),
+            pooled.len(),
+            if pooled.len() == 1 { "" } else { "s" }
+        );
+        Ok(pooled)
+    }
     fn staged_after<'a>(&self, row: &'a Value) -> Option<&'a Value> {
         row.get("successor_of")
             .filter(|_| self.active.starts_with("refs/heads/lit/parallel/"))
@@ -1112,11 +1203,13 @@ impl Intake<'_> {
         {
             return Err(hold("Invalid parallel singleton record"));
         }
+        *self.peer.borrow_mut() = Some(row.clone());
         let primary = std::mem::replace(&mut self.active, parallel.to_owned());
         let limit = std::mem::replace(&mut self.limit, Limit::Fixed(1));
         let result = self.advance(refs, lock, &candidate);
         self.limit = limit;
         self.active = primary;
+        *self.peer.borrow_mut() = None;
         result
     }
     fn pass(&mut self, wait: bool) -> Result<()> {
@@ -1170,7 +1263,10 @@ impl Intake<'_> {
                     Step::Waiting => pause(2),
                 }
             } else if let Some(tip) = tip {
-                if !self.advance(&refs, lock, &row)? {
+                *self.peer.borrow_mut() = companion.and_then(|other| self.state(other).ok());
+                let advanced = self.advance(&refs, lock, &row);
+                *self.peer.borrow_mut() = None;
+                if !advanced? {
                     if companion.is_none()
                         && row.get("isolating").is_some_and(Value::truthy)
                         && match self.start_parallel(&refs, lock, &row, &parallel) {
@@ -1196,7 +1292,7 @@ impl Intake<'_> {
                     pause(30);
                 }
             } else {
-                let all = span(&row, "remaining")?;
+                let all = self.prune(&refs, span(&row, "remaining")?, row.get("red"))?;
                 let first = all.first().map(members).transpose()?;
                 let rest: Vec<Value> = all.iter().skip(1).cloned().collect();
                 if companion.is_none()

@@ -65,17 +65,22 @@ def suspects(failed, changes):
 def verdict(failed, changes):
     """What to do about a failed group: action eject, bisect or rerun-on-base, with the ids."""
     blamed = suspects(failed, changes)
-    named = sorted({c for hits in blamed.values() for c in hits})
     unexplained = sorted(u for u, hits in blamed.items() if not hits)
     if unexplained:
         # Some failing file saw none of the changes: decide on the base first.
         return dict(action="rerun-on-base", rerun=unexplained, eject=[],
                     bisect=sorted(changes), keep=[], suspects=blamed)
-    if len(named) == 1:
-        return dict(action="eject", rerun=[], eject=named, bisect=[],
-                    keep=sorted(set(changes) - set(named)), suspects=blamed)
-    return dict(action="bisect", rerun=[], eject=[], bisect=named,
-                keep=sorted(set(changes) - set(named)), suspects=blamed)
+    # A failing unit that only one change could have seen names that change for certain.
+    # Every unit those certain changes explain is accounted for; the changes the rest could
+    # have seen are still suspects, and every other change is cleared.
+    certain = {hits[0] for hits in blamed.values() if len(hits) == 1}
+    doubt = sorted({c for hits in blamed.values() if certain.isdisjoint(hits) for c in hits})
+    keep = sorted(set(changes) - certain - set(doubt))
+    if not doubt:
+        return dict(action="eject", rerun=[], eject=sorted(certain), bisect=[],
+                    keep=keep, suspects=blamed)
+    return dict(action="bisect", rerun=[], eject=sorted(certain), bisect=doubt,
+                keep=keep, suspects=blamed)
 
 
 def failed_reads(receipts):

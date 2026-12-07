@@ -21,6 +21,17 @@ class BlameTests(unittest.TestCase):
         self.assertEqual(verdict(self.failed, changes)["action"], "bisect")
         self.assertEqual(verdict(self.failed, changes)["keep"], ["3"])
 
+    def test_a_file_only_one_change_could_see_names_it_even_beside_doubt(self):
+        failed = {"t1": dict(tracked=["src/a.ts"]), "t2": dict(tracked=["src/b.ts", "src/c.ts"]),
+                  "t3": dict(tracked=["src/a.ts", "src/d.ts"])}
+        changes = {"1": {"src/a.ts"}, "2": {"src/b.ts"}, "3": {"src/c.ts"}, "4": {"src/d.ts"}, "5": {"x"}}
+        result = verdict(failed, changes)
+        # t1 names #1, which also explains t3; t2 still leaves #2 and #3 in doubt.
+        self.assertEqual((result["action"], result["eject"], result["bisect"], result["keep"]),
+                         ("bisect", ["1"], ["2", "3"], ["4", "5"]))
+        failed.pop("t2")
+        self.assertEqual((verdict(failed, changes)["action"], verdict(failed, changes)["eject"]), ("eject", ["1"]))
+
     def test_a_failure_no_change_explains_is_decided_on_the_base(self):
         result = verdict(self.failed, {"1": {"src/b.ts"}})
         self.assertEqual(result["action"], "rerun-on-base")

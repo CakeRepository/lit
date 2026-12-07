@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from concurrent_merge.engine import Repo
 from concurrent_merge.github import GitHubError
 from concurrent_merge.intake import (
-    Intake, direct_overlap, member_changes, refusal, queue_runs, run_receipts, split_failed,
+    Intake, decided, direct_overlap, member_changes, refusal, queue_runs, run_receipts, split_failed,
 )
 
 MEMBERS = [[1, "a"], [2, "b"], [3, "c"], [4, "d"]]
@@ -18,18 +18,46 @@ CHANGES = {"1": {"web/a.ts"}, "2": {"web/b.ts"}, "3": {"psa/c.sql"}, "4": {"docs
 
 
 class SplitTests(unittest.TestCase):
-    def test_one_suspect_goes_back_and_the_rest_retry_together(self):
+    def test_one_suspect_goes_back_and_the_rest_board_the_next_batch(self):
         failed = {"web/a.test.ts": dict(tracked=["web/a.ts", "web/shared.ts"])}
         remove, pending, why = split_failed(MEMBERS, [[[9, "z"]]], failed, CHANGES)
         self.assertEqual(remove, [[1, "a"]])
-        self.assertEqual(pending, [[[2, "b"], [3, "c"], [4, "d"]], [[9, "z"]]])
-        self.assertIn("#1", why)
+        # Cleared sources leave isolation; only an earlier failure's group still waits.
+        self.assertEqual(pending, [[[9, "z"]]])
+        self.assertEqual(why, "blame names #1; clears #2, #3, #4 for the next batch")
+        self.assertEqual(decided(MEMBERS, pending), 4)
 
-    def test_several_suspects_are_halved_and_the_others_stay_together(self):
+    def test_every_source_a_failing_file_alone_could_see_goes_back_in_one_round(self):
         failed = {"t1": dict(tracked=["web/a.ts"]), "t2": dict(tracked=["web/b.ts"])}
-        remove, pending, _ = split_failed(MEMBERS, [], failed, CHANGES)
+        remove, pending, why = split_failed(MEMBERS, [], failed, CHANGES)
+        self.assertEqual(remove, [[1, "a"], [2, "b"]])
+        self.assertEqual(pending, [])
+        self.assertIn("blame names #1, #2", why)
+
+    def test_sources_still_in_doubt_are_halved_and_the_cleared_board_the_next_batch(self):
+        failed = {"t1": dict(tracked=["web/a.ts", "web/b.ts"])}
+        remove, pending, why = split_failed(MEMBERS, [[[9, "z"]]], failed, CHANGES)
         self.assertEqual(remove, [])
-        self.assertEqual(pending, [[[3, "c"], [4, "d"]], [[1, "a"]], [[2, "b"]]])
+        self.assertEqual(pending, [[[1, "a"]], [[2, "b"]], [[9, "z"]]])
+        self.assertEqual(why, "blame suspects #1, #2; clears #3, #4 for the next batch")
+        self.assertEqual(decided(MEMBERS, pending), 2)
+
+    def test_a_certain_source_goes_back_while_the_doubtful_are_halved(self):
+        failed = {"t1": dict(tracked=["docs/d.md"]), "t2": dict(tracked=["web/a.ts", "web/b.ts"])}
+        remove, pending, _ = split_failed(MEMBERS, [], failed, CHANGES)
+        self.assertEqual(remove, [[4, "d"]])
+        self.assertEqual(pending, [[[1, "a"]], [[2, "b"]]])
+
+    def test_a_source_sent_back_pools_the_groups_earlier_failures_left(self):
+        failed = {"t": dict(tracked=["web/a.ts"])}
+        earlier = [[[9, "z"]], [[8, "y"], [7, "x"]], [[9, "z"], [6, "w"]]]
+        _, pending, _ = split_failed(MEMBERS, earlier, failed, CHANGES)
+        self.assertEqual(pending, [[[9, "z"], [8, "y"], [7, "x"], [6, "w"]]])
+        _, pending, _ = split_failed(MEMBERS, earlier, failed, CHANGES, limit=3)
+        self.assertEqual(pending, [[[9, "z"], [8, "y"], [7, "x"]], [[6, "w"]]])
+        # Without anyone sent back, nothing says the cause left: the groups stay apart.
+        doubtful = {"t": dict(tracked=["web/a.ts", "web/b.ts"])}
+        self.assertEqual(split_failed(MEMBERS, earlier, doubtful, CHANGES)[1][2:], earlier)
 
     def test_listing_a_directory_sees_a_file_added_under_it(self):
         failed = {"t": dict(tracked=[], listings=["psa"])}

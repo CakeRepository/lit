@@ -189,30 +189,57 @@ def member_changes(repo, record):
     }
 
 
-def split_failed(members, remaining, failed, changes):
-    """(sources to send back, groups to retry) for a failed combined run.
+def pool(groups, limit=None):
+    """The members of `groups` as one round, or as rounds of at most `limit` once the cause that
+    kept them apart has left: a member is not repeated, and the order is kept."""
+    seen, flat = set(), []
+    for group in groups:
+        for n, head in group:
+            if n not in seen:
+                seen.add(n)
+                flat.append([n, head])
+    size = max(1, limit or len(flat))
+    return [flat[i:i + size] for i in range(0, len(flat), size)]
+
+
+def split_failed(members, remaining, failed, changes, limit=None):
+    """(sources to send back, groups to retry, why) for a failed combined run.
 
     With the failing test files' reads (cached-units receipts) and each member's
-    changed paths, blame names who could have caused it: one suspect goes back
-    and the rest retry together; several suspects are halved while the others
-    retry together. Without receipts, or when a failing file saw no member's
-    change, the batch is halved as before."""
+    changed paths, blame sends back every source that is the only one a failing
+    file could have seen, halves the sources still in doubt, and clears the rest:
+    they leave isolation and board the next ordinary batch. Once a source is sent
+    back, the groups earlier failures left retry as one round (at most `limit`),
+    since that source may be what split them. Without receipts, or when a failing
+    file saw no member's change, the batch is halved as before."""
     by_id = {str(n): [n, head] for n, head in members}
     mid = len(members) // 2
     halves = ([members[:mid], members[mid:], *remaining], "no receipts or chain: halving")
     if not failed or not changes:
         return [], *halves
     result = verdict(failed, changes)
+    if result["action"] not in ("eject", "bisect"):
+        return [], *halves[:1], f"blame: {result['action']}, halving"
+    remove = [by_id[c] for c in result["eject"]]
+    doubt = [by_id[c] for c in result["bisect"]]
     keep = [by_id[c] for c in result["keep"]]
-    if result["action"] == "eject":
-        groups = [keep] if keep else []
-        return [by_id[c] for c in result["eject"]], [*groups, *remaining], f"blame names #{result['eject'][0]}"
-    if result["action"] == "bisect" and keep:
-        named = [by_id[c] for c in result["bisect"]]
-        half = max(1, len(named) // 2)
-        groups = [keep, named[:half], named[half:]] if len(named) > 1 else [keep, named]
-        return [], [g for g in groups if g] + list(remaining), f"blame suspects {', '.join('#' + c for c in result['bisect'])}"
-    return [], *halves[:1], f"blame: {result['action']}, halving"
+    half = max(1, len(doubt) // 2)
+    groups = [g for g in (doubt[:half], doubt[half:]) if g]
+    groups += pool(remaining, limit) if remove else list(remaining)
+    listed = lambda group: ", ".join(f"#{n}" for n, _ in group)
+    why = [
+        *([f"blame names {listed(remove)}"] if remove else []),
+        *([f"blame suspects {listed(doubt)}"] if doubt else []),
+        *([f"clears {listed(keep)} for the next batch"] if keep else []),
+    ]
+    return remove, groups, "; ".join(why)
+
+
+def decided(members, pending):
+    """How many of `members` a split decided: those it sent back or cleared, not those still
+    in a group that retries."""
+    waiting = {n for group in pending for n, _ in group}
+    return sum(1 for n, _ in members if n not in waiting)
 
 
 # Before any batch has finished, assume about one ready PR in fifty is red (a first batch of 32).
@@ -240,7 +267,8 @@ def group_size(red):
 def counted(record, returned, tested, keep=0.8):
     """`record` with `returned` red PRs out of `tested` finished ones added to its red counts.
 
-    Each PR counts once, when it lands or goes back to its author. Older counts fade
+    A PR counts when it lands or goes back to its author, and when blame clears it in a
+    red batch (it was tested there and its failure was someone else's). Older counts fade
     by `keep` per finished batch, so the size follows the swarm's current red share.
     A split that sends nobody back finishes no PR and changes nothing."""
     if not tested:
@@ -335,6 +363,7 @@ class Intake:
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
         self.pending = []
         self.boarding_hold = False
+        self.peer = None  # the other lane's record while this lane advances
         self.repository, self.branch, self.context = repository, branch, context
         self.url = "https://github.com/" + repository + ".git"
         self.target = "refs/heads/" + branch
@@ -844,7 +873,7 @@ class Intake:
                     print(f"Batch #{number}: required check {failed} failed on {group} after {age}s; splitting.", flush=True)
                     remove, pending, why, tests = self.blame(number, record, {}, group)
                     print(f"Batch #{number}: {why}", flush=True)
-                    self.plan_close(lock, counted(record, len(remove), len(remove)), remove, pending,
+                    self.plan_close(lock, counted(record, len(remove), decided(record["members"], pending)), remove, pending,
                                     **(dict(reject=remove) if remove else {}))
                     self.return_to_authors(number, record, remove, failed, tests)
                     return True
@@ -923,7 +952,7 @@ class Intake:
                 print(f"Batch #{number}: {why}", flush=True)
                 self.plan_close(
                     lock,
-                    counted(record, len(remove), len(remove)),
+                    counted(record, len(remove), decided(record["members"], pending)),
                     remove,
                     pending,
                     **(dict(reject=remove) if remove else {}),
@@ -953,6 +982,36 @@ class Intake:
             record,
             f"batch checks {status or 'pending'}, GitHub merge state {pr['mergeStateStatus']}",
         )
+
+    def holds_group(self, record):
+        """The number of `record`'s batch PR while it holds a protected merge-queue group. Reads
+        only; a record with no batch PR yet, or one that cannot be read, holds none."""
+        if "tip" not in record or "base" not in record:
+            return None
+        try:
+            rows = prior_pulls(self.repository, self.branch, batch_name(record["base"], record["tip"]))
+            row = next((p for p in rows if p["headRefOid"] == record["tip"] and not p["isCrossRepository"]), None)
+            if not row:
+                return None
+            pr, _ = pull(self.repository, row["number"])
+        except (RuntimeError, ValueError, KeyError, TypeError, github.GitHubError):
+            return None
+        group = ((pr or {}).get("mergeQueueEntry") or {}).get("headCommit") or {}
+        return row["number"] if pr and pr.get("isInMergeQueue") and group.get("oid") else None
+
+    def peer_holds(self):
+        """The other lane's batch PR, when it holds a protected merge-queue group right now: a
+        direct landing would move the branch under that group and restart its run."""
+        return self.holds_group(self.peer) if self.peer else None
+
+    def companion_record(self, companion):
+        """The parallel lane's record, or None when there is none or it cannot be read."""
+        if not companion:
+            return None
+        try:
+            return self.state(companion)
+        except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+            return None
 
     def queue_instead(self, lock, record, why):
         print(f"Batch {record['tip'][:12]} goes through the merge queue: {why}", flush=True)
@@ -1003,6 +1062,9 @@ class Intake:
         why = direct_overlap(self.branch, footprints, names(base, tip))
         if why:
             return self.queue_instead(lock, record, why)
+        peer = self.peer_holds()
+        if peer:
+            return self.queue_instead(lock, record, f"batch #{peer} holds a protected merge-queue group, and landing directly would restart its run")
         return self.land(refs, lock, record)
 
     def direct_batch(self, refs, lock, record, pr):
@@ -1010,10 +1072,16 @@ class Intake:
 
         The tree that was tested is then the tree that lands. Returns the pass's progress, or None."""
         context = self.direct_context
-        if not context or "refused" in record or refs.get(self.target) != record["base"]:
+        if not context:
+            return None
+        if "refused" in record or refs.get(self.target) != record["base"]:
             return None
         status = trusted_status(self.repository, pr, record["tip"], context)
         if not status or status.get("state") != "SUCCESS":
+            return None
+        peer = self.peer_holds()
+        if peer:
+            print(f"Batch {record['tip'][:12]} waits behind batch #{peer} in the merge queue: that batch holds a protected group, and landing directly would restart its run.", flush=True)
             return None
         return self.land(refs, lock, record)
 
@@ -1049,7 +1117,8 @@ class Intake:
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             # Blame only narrows a split; whatever stops it, the batch is halved as before.
             print(f"Blame unavailable: {error!r}", flush=True)
-        return (*split_failed(members, record["remaining"], failed, changes), sorted(failed))
+        limit = batch_limit(self.max_batch, record)
+        return (*split_failed(members, record["remaining"], failed, changes, limit), sorted(failed))
 
     def failed_reads(self, number, trusted, group=None):
         """{failing test file: what it read} from the receipts of batch #number's newest merge
@@ -1325,6 +1394,10 @@ class Intake:
         """One pass of the batcher: pin every ready labelled PR, then move the intake as far as
         it can go without waiting. A scheduler (cron, a CI trigger) calls this again later."""
         numbers = self.labelled(label)
+        try:
+            self.release_unlabelled(numbers, label)
+        except (RuntimeError, Ineligible, subprocess.CalledProcessError) as error:
+            print(f"Could not release unlabelled pins: {error}", flush=True)
         if numbers:
             self.take_over(numbers, label)
             self.scout, self.pending = True, []
@@ -1390,6 +1463,46 @@ class Intake:
             return True
         return False
 
+    def prune(self, refs, groups, record):
+        """The suspect groups without the members whose pin moved or was dropped (a new push, or
+        readiness withdrawn). A member that left may be the cause that split the groups, so the
+        rest then retry together, in rounds of at most the batch limit; a round that goes red
+        is split again."""
+        kept = [[m for m in group if refs.get(pin_ref(m[0])) == m[1]] for group in groups]
+        left = [m for group in groups for m in group if refs.get(pin_ref(m[0])) != m[1]]
+        if not left:
+            return groups
+        pooled = pool([g for g in kept if g], batch_limit(self.max_batch, record))
+        count = sum(len(g) for g in pooled)
+        names = ", ".join(f"#{n}" for n, _ in left)
+        print(
+            f"Suspect {names} left isolation (new push or readiness withdrawn); the other {count} suspects "
+            f"retry together in {len(pooled)} round{'' if len(pooled) == 1 else 's'}.",
+            flush=True,
+        )
+        return pooled
+
+    def release_unlabelled(self, labelled, label):
+        """Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
+        A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business."""
+        if self.original_prs_only:
+            return
+        refs = self.refs()
+        aboard = set()
+        for lane in (self.active, "refs/heads/lit/parallel/" + self.branch):
+            if lane not in refs:
+                continue
+            record = self.state(refs[lane])
+            if "originals" in record:
+                return
+            aboard.update(n for n, _ in record.get("members", ()))
+        gone = [(n, h) for n, h in self.pinned_ready(refs, aboard) if n not in set(labelled)]
+        if not gone:
+            return
+        self.push([(pin_ref(n), h, "") for n, h in gone])
+        for n, h in gone:
+            print(f"Released #{n} at {h[:12]}: it no longer carries the {label!r} label.", flush=True)
+
     def successor_record(self, companion):
         """The record of the flight stacked behind the active one, or None (an isolated sibling is not one)."""
         if not companion or not self.stack_depth:
@@ -1444,11 +1557,12 @@ class Intake:
         if ("successor_of" not in record and len(record["members"]) != 1) or record["remaining"]:
             raise Ineligible("Invalid parallel singleton record")
         primary, limit = self.active, self.max_batch
+        self.peer = primary_record
         self.active, self.max_batch = parallel, 1
         try:
             return self.advance(refs, lock, record)
         finally:
-            self.active, self.max_batch = primary, limit
+            self.active, self.max_batch, self.peer = primary, limit, None
 
     def _drain(self, wait=True):
         # With wait=False this returns where it would sleep; the next call resumes from the refs.
@@ -1494,7 +1608,12 @@ class Intake:
                     time.sleep(2)
                 continue
             if "tip" in record:
-                if not self.advance(refs, lock, record):
+                self.peer = self.companion_record(companion)
+                try:
+                    advanced = self.advance(refs, lock, record)
+                finally:
+                    self.peer = None
+                if not advanced:
                     if not companion and record.get("isolating"):
                         try:
                             if self.start_parallel(refs, lock, record, parallel):
@@ -1507,7 +1626,7 @@ class Intake:
                         return
                     time.sleep(30)
                 continue
-            groups = record.get("remaining", [])
+            groups = self.prune(refs, record.get("remaining", []), record)
             if not companion and groups and not record.get("after_fresh"):
                 # Alternate: a ready PR that never failed goes before the next suspect group.
                 suspects = {n for group in groups for n, _ in group}
