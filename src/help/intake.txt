@@ -1,5 +1,6 @@
 usage: concurrent-merge intake [-h] [--branch BRANCH] --context CONTEXT
                                [--direct-context CONTEXT]
+                               [--direct-drift {files,none}]
                                [--original-prs-only] [--max-batch N|auto]
                                [--boarding-window MINUTES]
                                [--stack-depth 0|1|auto|plan]
@@ -17,6 +18,10 @@ options:
                         Full-suite status that lets a batch land on the branch
                         itself when its PRs change different files; others go
                         through the merge queue
+  --direct-drift {files,none}
+                        What may change on the branch after a PR passed the
+                        direct context: files the PRs do not change (default),
+                        or none, landing only the exact tree that passed
   --original-prs-only   Queue the original PRs one by one instead of a
                         combined batch PR
   --max-batch N|auto    Most ready PRs in one fresh batch; auto sizes it from
@@ -38,5 +43,5 @@ options:
   --flight-notes        Comment on each source when its batch lands, and open
                         a returned PR's note with a go-around line
 
-Then an action: ready N..., drain [--no-wait], tick [--label L], withdraw N
-HEAD, report N
+Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen],
+withdraw N HEAD, report N

@@ -1,5 +1,5 @@
 use super::*;
-use guard::{approved, batch_name, pin};
+use guard::{approved, batch_name, pin, rejected};
 use ledger::Cut;
 /// The most likely a flight in the air may be to go red for `--stack-depth auto` to stack behind it.
 const STACK_RED_LIMIT: f64 = 0.25;
@@ -881,6 +881,9 @@ impl Intake<'_> {
                 )?;
                 println!("Took over #{n}: turned off its auto-merge so lit can batch it.");
             }
+            if self.freshen {
+                self.freshen(&numbers, &sources)?;
+            }
             self.scout = true;
             self.pending.borrow_mut().clear();
             let registered = self.register(&numbers);
@@ -894,6 +897,70 @@ impl Intake<'_> {
         let result = self.drain(false);
         self.pending.borrow_mut().clear();
         result
+    }
+    /// Brings each labelled PR whose required check has not passed or failed at its head yet, and
+    /// whose head lacks the branch's tip, up to date with the branch (GitHub's update-branch, a
+    /// merge as the token's App). The check then starts over on the tree a direct landing would
+    /// put on the branch, so a PR that goes green lands without being tested a second time. A
+    /// pinned or sent-back head, a green or red one, and one GitHub will not update stay as they are.
+    fn freshen(
+        &mut self,
+        numbers: &[u64],
+        sources: &BTreeMap<u64, (Value, Option<String>)>,
+    ) -> Result<()> {
+        let refs = self.refs()?;
+        let Some(target) = refs.get(&self.target).cloned() else {
+            return Ok(());
+        };
+        let branch = self.src.branch;
+        for n in numbers {
+            let Some((pr, _)) = sources.get(n) else {
+                continue;
+            };
+            let Some(head) = string(pr, "headRefOid").filter(|h| h.len() == 40) else {
+                continue;
+            };
+            if string(pr, "state") != Some("OPEN")
+                || pr.get("isDraft") != Some(&Value::Bool(false))
+                || string(pr, "baseRefName") != Some(branch)
+                || pr.get("isCrossRepository") != Some(&Value::Bool(false))
+                || pr
+                    .get("headRepository")
+                    .and_then(|r| string(r, "nameWithOwner"))
+                    != Some(self.src.repository)
+                || [pin(*n), rejected(*n)]
+                    .iter()
+                    .any(|r| refs.get(r).map(String::as_str) == Some(head))
+                || self
+                    .src
+                    .trusted(pr, head)
+                    .and_then(|s| string(s, "state"))
+                    .is_some_and(|s| matches!(s, "SUCCESS" | "FAILURE" | "ERROR"))
+            {
+                continue;
+            }
+            if let Err(e) = self.fetch([target.as_str(), head]) {
+                println!("Could not read #{n} to bring it up to date with {branch}: {e}");
+                continue;
+            }
+            if self.repo.ancestor(&target, head)? {
+                continue;
+            }
+            let path = format!("repos/{}/pulls/{n}/update-branch", self.src.repository);
+            match self
+                .src
+                .client
+                .put(&path, object([("expected_head_sha", head.into())]))
+            {
+                Ok(_) => println!(
+                    "Brought #{n} up to date with {branch} at {}: its {} now runs on the tree that would land.",
+                    &target[..12],
+                    self.src.context
+                ),
+                Err(e) => println!("Left #{n} behind {branch}: GitHub would not update it ({e})."),
+            }
+        }
+        Ok(())
     }
     /// Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
     /// A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business.

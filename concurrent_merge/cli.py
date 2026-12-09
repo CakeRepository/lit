@@ -723,6 +723,13 @@ def intake_options(parser):
         "different files; others go through the merge queue",
     )
     parser.add_argument(
+        "--direct-drift",
+        choices=("files", "none"),
+        default="files",
+        help="What may change on the branch after a PR passed the direct context: files the "
+        "PRs do not change (default), or none, landing only the exact tree that passed",
+    )
+    parser.add_argument(
         "--original-prs-only",
         action="store_true",
         help="Queue the original PRs one by one instead of a combined batch PR",
@@ -762,7 +769,7 @@ def intake_options(parser):
         action="store_true",
         help="Comment on each source when its batch lands, and open a returned PR's note with a go-around line",
     )
-    parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L], withdraw N HEAD, report N"
+    parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen], withdraw N HEAD, report N"
     return parser
 
 
@@ -1156,6 +1163,7 @@ def main():
             flight_board=not known.no_flight_board,
             flight_notes=known.flight_notes,
             stack_depth=known.stack_depth,
+            direct_drift=known.direct_drift,
         )
         return 0
     args = p.parse_args()

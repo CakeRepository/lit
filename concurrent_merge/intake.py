@@ -346,6 +346,7 @@ class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
         direct_context=None, boarding=0, flight_board=True, flight_notes=False, stack_depth=0,
+        exact=False, freshen=False,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -353,6 +354,11 @@ class Intake:
         self.original_prs_only = original_prs_only
         self.max_batch = max_batch
         self.direct_context = direct_context
+        # --direct-drift none: a direct landing puts on the branch only the exact tree its one PR
+        # passed the direct context with, so nothing the branch gained since goes untested.
+        self.exact = exact
+        # --freshen: a tick brings labelled PRs whose required check has not passed yet up to date.
+        self.freshen = freshen
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
         self.flight_board = flight_board  # departures-board log lines
@@ -1054,6 +1060,10 @@ class Intake:
             if state is None:
                 return self.queue_instead(lock, record, f"#{number} has no {context} status")
             return self.queue_instead(lock, record, f"#{number}'s {context} is {state}")
+        if self.exact:
+            why = self.inexact(tip, members, context)
+            if why:
+                return self.queue_instead(lock, record, why)
         names = lambda a, b: sorted(changed_paths(self.repo.path, a, b))
         footprints = []
         for number, head in members:
@@ -1066,6 +1076,15 @@ class Intake:
         if peer:
             return self.queue_instead(lock, record, f"batch #{peer} holds a protected merge-queue group, and landing directly would restart its run")
         return self.land(refs, lock, record)
+
+    def inexact(self, tip, members, context):
+        """Why `tip` is not exactly the tree its one source passed `context` on, if it is not."""
+        if len(members) != 1:
+            return f"{len(members)} PRs aboard: an exact landing takes one PR whose {context} ran on the tree that lands"
+        number, head = members[0]
+        if self.repo.out("rev-parse", tip + "^{tree}") != self.repo.out("rev-parse", head + "^{tree}"):
+            return f"#{number}'s {context} ran on a tree without what {self.branch} gained since, so it is tested again"
+        return None
 
     def direct_batch(self, refs, lock, record, pr):
         """Land a batch whose PR passed the full-suite status at its exact tip on the current target.
@@ -1390,6 +1409,47 @@ class Intake:
             )
             print(f"Took over #{n}: turned off its auto-merge so lit can batch it.", flush=True)
 
+    def bring_up_to_date(self, numbers):
+        """Bring each labelled PR whose required check has not passed or failed at its head yet,
+        and whose head lacks the branch's tip, up to date with the branch (GitHub's update-branch),
+        so the check starts over on the tree a direct landing would put on the branch."""
+        refs = self.refs()
+        target = refs.get(self.target)
+        if not target:
+            return
+        for n, (pr, _) in pull_many(self.repository, numbers).items():
+            head = (pr or {}).get("headRefOid") or ""
+            status = pr and trusted_status(self.repository, pr, head, self.context)
+            if (
+                not pr
+                or len(head) != 40
+                or pr["state"] != "OPEN"
+                or pr["isDraft"] is not False
+                or pr["baseRefName"] != self.branch
+                or pr["isCrossRepository"] is not False
+                or (pr.get("headRepository") or {}).get("nameWithOwner") != self.repository
+                or head in (refs.get(pin_ref(n)), refs.get(reject_ref(n)))
+                or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
+            ):
+                continue
+            try:
+                self.fetch_commits([target, head])
+            except (RuntimeError, Ineligible, subprocess.CalledProcessError) as error:
+                print(f"Could not read #{n} to bring it up to date with {self.branch}: {error}", flush=True)
+                continue
+            if self.repo.run("merge-base", "--is-ancestor", target, head, check=False).returncode == 0:
+                continue
+            try:
+                github.rest("PUT", f"repos/{self.repository}/pulls/{n}/update-branch", body=dict(expected_head_sha=head))
+            except github.GitHubError as error:
+                print(f"Left #{n} behind {self.branch}: GitHub would not update it ({error}).", flush=True)
+                continue
+            print(
+                f"Brought #{n} up to date with {self.branch} at {target[:12]}: "
+                f"its {self.context} now runs on the tree that would land.",
+                flush=True,
+            )
+
     def tick(self, label):
         """One pass of the batcher: pin every ready labelled PR, then move the intake as far as
         it can go without waiting. A scheduler (cron, a CI trigger) calls this again later."""
@@ -1400,6 +1460,8 @@ class Intake:
             print(f"Could not release unlabelled pins: {error}", flush=True)
         if numbers:
             self.take_over(numbers, label)
+            if self.freshen:
+                self.bring_up_to_date(numbers)
             self.scout, self.pending = True, []
             try:
                 self.register(numbers)
@@ -1668,6 +1730,7 @@ class Intake:
 def main(
     argv=None, *, repository, branch="main", context, original_prs_only=False, max_batch=None,
     direct_context=None, boarding_window=0, flight_board=True, flight_notes=False, stack_depth=0,
+    direct_drift="files",
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1691,6 +1754,11 @@ def main(
         help="Batcher pass: pin every ready PR carrying --label, then drain without waiting",
     )
     tick.add_argument("--label", default="lit-ready")
+    tick.add_argument(
+        "--freshen",
+        action="store_true",
+        help="Bring labelled PRs whose required check has not passed yet up to date with the branch first",
+    )
     withdraw = cmd.add_parser("withdraw", help="Withdraw an exact source request")
     withdraw.add_argument("number", type=int)
     withdraw.add_argument("head")
@@ -1711,7 +1779,7 @@ def main(
     api = Intake(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
         direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board, flight_notes=flight_notes,
-        stack_depth=stack_depth,
+        stack_depth=stack_depth, exact=direct_drift == "none", freshen=getattr(args, "freshen", False),
     )
     if args.action == "withdraw":
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):
