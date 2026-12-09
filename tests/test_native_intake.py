@@ -716,6 +716,103 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), self.tip)
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
+    def queued_alone(self, tip):
+        """Fixture replies for a batch the direct path refused: its PR is opened and enqueued."""
+        self.prs[77] = self.pr(77, tip)
+        self.pulls([77])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                 dict(pr="pr77", head=tip))
+
+    def lone_batch(self, base, member):
+        """A batch of one pinned source built on `base`; its tip."""
+        git(self.remote, "update-ref", f"refs/heads/lit/ready/{member[0]}", member[1])
+        repo = Repo(self.remote)
+        snapshot = dict(base=base, changes=[dict(number=member[0], head=member[1], author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "lone").batch(base, verified_changes(repo, snapshot), lambda _: "model")
+        self.lock(dict(base=base, tip=tip, members=[member], remaining=[], started=WHEN), parent=tip)
+        return tip
+
+    def advance_main(self):
+        """Another change lands on main after the PRs branched off; the new tip."""
+        work = self.root / "elsewhere"
+        git(self.root, "clone", "-q", str(self.remote), str(work))
+        (work / "elsewhere").write_text("a file no PR touches")
+        git(work, "add", ".")
+        git(work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "elsewhere")
+        git(work, "push", "-q", str(self.remote), "HEAD:main")
+        return git(work, "rev-parse", "HEAD")
+
+    def test_exact_drift_lands_a_lone_pr_whose_tested_tree_is_the_tree_that_lands(self):
+        tip = self.lone_batch(self.base, self.members[0])
+        self.full_suite(1)
+        self.pulls([1])
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), tip)
+        self.assertEqual(git(remote, "rev-parse", tip + "^{tree}"), git(remote, "rev-parse", self.members[0][1] + "^{tree}"))
+
+    def test_exact_drift_tests_again_a_pr_whose_head_lacks_what_main_gained(self):
+        # Main gained a change in a file the PR never touches: the file rule would land it untested.
+        moved = self.advance_main()
+        tip = self.lone_batch(moved, self.members[0])
+        self.full_suite(1)
+        self.pulls([1])
+        self.queued_alone(tip)
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), moved)
+        record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["direct"], "#1's full ran on a tree without what main gained since, so it is tested again")
+
+    def test_exact_drift_lands_one_pr_at_a_time(self):
+        self.pinned_batch()
+        self.full_suite(1)
+        self.full_suite(2)
+        self.pulls([1, 2])
+        self.queued_alone(self.tip)
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), self.base)
+        record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["direct"], "2 PRs aboard: an exact landing takes one PR whose full ran on the tree that lands")
+
+    def test_a_drift_option_other_than_files_or_none_is_refused(self):
+        run = lit(self.root, {}, "intake", REPO, "--context", CONTEXT, "--direct-drift", "some", "drain")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("--direct-drift", run.stderr)
+
+    def test_freshen_brings_a_labelled_pr_still_checking_up_to_date_and_leaves_a_red_one(self):
+        moved = self.advance_main()
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n, _ in self.members])
+        for n, state in ((1, "PENDING"), (2, "FAILURE")):
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = state
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1, 2])
+        self.rules.append(dict(method="PUT", path=f"/repos/{REPO}/pulls/1/update-branch",
+                               reply=dict(message="Updating pull request branch.")))
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--freshen")
+        puts = [m for m in self.mutations(side) if m.get("method") == "PUT"]
+        self.assertEqual(len(puts), 1, self.mutations(side))
+        self.assertIn("/pulls/1/update-branch", json.dumps(puts[0]))
+        self.assertIn(self.members[0][1], json.dumps(puts[0]))
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), moved)
+
+    def test_freshen_leaves_a_pr_that_already_has_main(self):
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=1, pull_request={})])
+        self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[1]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1])
+        side = self.parity("tick", "--freshen")
+        self.assertFalse([m for m in self.mutations(side) if m.get("method") == "PUT"])
+
     def test_main_refusing_lit_s_push_sends_the_batch_through_the_queue(self):
         self.pinned_batch()
         self.full_suite(1)

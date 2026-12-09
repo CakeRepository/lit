@@ -170,6 +170,12 @@ struct Intake<'a> {
     /// group and restart its run.
     peer: RefCell<Option<Value>>,
     direct: Option<String>,
+    /// `--direct-drift none`: a direct landing puts on the branch only the exact tree its one PR
+    /// passed the direct context with, so nothing that changed on the branch since goes untested.
+    exact: bool,
+    /// `--freshen`: a tick brings labelled PRs whose required check has not passed yet up to date
+    /// with the branch, so that check runs on the tree a direct landing would put there.
+    freshen: bool,
     verified: Option<(String, String, Vec<Member>)>,
     preview: Option<(String, String, bool)>,
     last_wait: Option<(u64, String, i64)>,
@@ -181,6 +187,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         &[
             "--context",
             "--direct-context",
+            "--direct-drift",
             "--branch",
             "--max-batch",
             "--boarding-window",
@@ -194,6 +201,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--no-wait",
             "--no-flight-board",
             "--flight-notes",
+            "--freshen",
         ],
         &[],
     )
@@ -251,11 +259,17 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
                 .into(),
         )),
     };
+    let exact = match a.optional("--direct-drift") {
+        None | Some("files") => false,
+        Some("none") => true,
+        Some(_) => return Err(err("argument --direct-drift: expected files or none".into())),
+    };
     if !matches!(action, "ready" | "drain" | "tick" | "withdraw" | "report") {
         return Err(err(format!("invalid intake action: {action}")));
     }
     if (a.has("--label") && action != "tick")
         || (a.has("--since") && action != "report")
+        || (a.has("--freshen") && action != "tick")
         || (a.has("--no-wait") && action != "drain")
     {
         return Err(err("unrecognized action option".into()));
@@ -337,6 +351,8 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         boarding_hold: Cell::new(false),
         peer: RefCell::new(None),
         direct: a.optional("--direct-context").map(str::to_owned),
+        exact,
+        freshen: a.has("--freshen"),
         verified: None,
         preview: None,
         last_wait: None,

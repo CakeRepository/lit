@@ -146,6 +146,11 @@ impl Intake<'_> {
                 }
             }
         }
+        if self.exact {
+            if let Some(why) = self.inexact(tip, m, &context)? {
+                return self.queue_instead(lock, row, why);
+            }
+        }
         let names = |from: &str, to: &str| -> Result<Vec<String>> {
             Ok(path_changes(&self.repo, from, to)?
                 .iter()
@@ -168,6 +173,27 @@ impl Intake<'_> {
             );
         }
         self.land(refs, lock, row, m, remaining).map(Some)
+    }
+    /// Why `tip` is not exactly the tree its one source passed `context` on, if it is not: with
+    /// `--direct-drift none` a direct landing never trusts that a change the branch made since
+    /// the PR was tested cannot break it, however different the files.
+    fn inexact(&self, tip: &str, m: &[Member], context: &str) -> Result<Option<String>> {
+        let [(n, head)] = m else {
+            return Ok(Some(format!(
+                "{} PRs aboard: an exact landing takes one PR whose {context} ran on the tree that lands",
+                m.len()
+            )));
+        };
+        let tree = |c: &str| {
+            self.repo
+                .text(&["rev-parse", &format!("{c}^{{tree}}")], None)
+        };
+        Ok((tree(tip)? != tree(head)?).then(|| {
+            format!(
+                "#{n}'s {context} ran on a tree without what {} gained since, so it is tested again",
+                self.src.branch
+            )
+        }))
     }
     /// Land a batch whose PR passed the full-suite status at its exact tip, built on the current
     /// target: the tree that was tested is the tree that lands. Some(progress) when it did.

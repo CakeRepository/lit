@@ -33,6 +33,20 @@ inputs:
       refuses, goes through the merge queue. The token's App must be allowed to bypass the
       branch's rules. Empty always uses the merge queue.
     default: ""
+  direct-drift:
+    description: >-
+      What may change on the branch after a PR passed direct-context: "files" (the default)
+      lands when no PR changes a file the branch changed since; "none" lands only a batch of one
+      PR whose tested tree is exactly the tree that lands, and tests anything else again. Needs a
+      lit release that has the option.
+    default: ""
+  freshen:
+    description: >-
+      "true" brings each labelled PR whose required check has not passed or failed yet, and that
+      lacks the branch's tip, up to date with the branch first (GitHub's update-branch, as the
+      token's App), so its check runs on the tree a direct landing puts on the branch. The token
+      needs contents and pull-requests write. Off unless set. Needs a lit release that has it.
+    default: ""
   max-batch:
     description: >-
       Most ready PRs in one batch: a number, or "auto" to size each batch from the recent
@@ -81,6 +95,8 @@ runs:
         LIT_CACHE: ${{ inputs.cache-dir }}
         LIT_MAX_BATCH: ${{ inputs.max-batch }}
         LIT_DIRECT_CONTEXT: ${{ inputs.direct-context }}
+        LIT_DIRECT_DRIFT: ${{ inputs.direct-drift }}
+        LIT_FRESHEN: ${{ inputs.freshen }}
         LIT_BOARDING_WINDOW: ${{ inputs.boarding-window }}
         LIT_FLIGHT_BOARD: ${{ inputs.flight-board }}
         LIT_STACK_DEPTH: ${{ inputs.stack-depth }}
@@ -95,12 +111,14 @@ runs:
         args=(intake "$LIT_REPOSITORY" --branch "$LIT_BRANCH" --context "$LIT_CONTEXT")
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
+        if [[ -n $LIT_DIRECT_DRIFT ]]; then args+=(--direct-drift "$LIT_DIRECT_DRIFT"); fi
         if [[ -n $LIT_BOARDING_WINDOW && $LIT_BOARDING_WINDOW != 0 ]]; then args+=(--boarding-window "$LIT_BOARDING_WINDOW"); fi
         if [[ -n $LIT_STACK_DEPTH ]]; then args+=(--stack-depth "$LIT_STACK_DEPTH"); fi
         case "$(printf '%s' "$LIT_FLIGHT_BOARD" | tr '[:upper:]' '[:lower:]')" in false|off|0) args+=(--no-flight-board) ;; esac
         if [[ $(printf '%s' "$LIT_FLIGHT_NOTES" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--flight-notes); fi
         if [[ -n $LIT_CACHE ]]; then args+=(--repo-dir "$LIT_CACHE"); fi
         args+=(tick --label "$LIT_LABEL")
+        if [[ $(printf '%s' "$LIT_FRESHEN" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--freshen); fi
         # GITHUB_ACTION_PATH, not github.action_path: in a container job only the env var
         # gives the path as the container sees it. The guard keeps lit from leaving anything in
         # the runner's actions folder: a container job runs as root, and one root-owned file there
