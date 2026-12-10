@@ -949,6 +949,11 @@ impl Intake<'_> {
             {
                 continue;
             }
+            // GitHub refuses to update a PR that conflicts with the branch: asking costs a second.
+            if string(pr, "mergeStateStatus") == Some("DIRTY") {
+                println!("Left #{n} behind {branch}: it conflicts with {branch}, so GitHub cannot update it.");
+                continue;
+            }
             if let Err(e) = self.fetch([target.as_str(), head]) {
                 println!("Could not read #{n} to bring it up to date with {branch}: {e}");
                 continue;

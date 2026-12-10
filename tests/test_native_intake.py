@@ -915,6 +915,16 @@ class IntakeCLI(unittest.TestCase):
         self.assertIn(self.members[0][1], json.dumps(puts[0]))
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), moved)
 
+    def test_freshen_does_not_ask_github_to_update_a_pr_that_conflicts_with_main(self):
+        self.advance_main()
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=1, pull_request={})])
+        self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[1]["mergeStateStatus"] = "DIRTY"
+        self.pulls([1])
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--freshen")
+        self.assertFalse([m for m in self.mutations(side) if m.get("method") == "PUT"], self.mutations(side))
+
     def test_freshen_leaves_a_pr_that_already_has_main(self):
         self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
                  [dict(number=1, pull_request={})])

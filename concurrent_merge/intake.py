@@ -1533,6 +1533,9 @@ class Intake:
                 or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
             ):
                 continue
+            if pr.get("mergeStateStatus") == "DIRTY":
+                print(f"Left #{n} behind {self.branch}: it conflicts with {self.branch}, so GitHub cannot update it.", flush=True)
+                continue
             try:
                 self.fetch_commits([target, head])
             except (RuntimeError, Ineligible, subprocess.CalledProcessError) as error:
