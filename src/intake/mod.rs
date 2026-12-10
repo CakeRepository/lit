@@ -172,7 +172,7 @@ struct Intake<'a> {
     /// The last remote ref listing, with the GitHub write count and pause count it was read at.
     /// A pass reads the same refs several times; it is read again after any push, GitHub write or
     /// pause, so a decision never rests on a listing older than lit's own last change.
-    refs_seen: RefCell<Option<(u64, u64, Refs)>>,
+    refs_seen: RefCell<Option<(guard::Generation, Refs)>>,
     direct: Option<String>,
     /// `--direct-drift none`: a direct landing puts on the branch only the exact tree its one PR
     /// passed the direct context with, so nothing that changed on the branch since goes untested.
@@ -338,6 +338,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             branch,
             context,
             client: &client,
+            seen: Default::default(),
         },
         repo,
         url: format!("https://github.com/{repository}.git"),

@@ -1521,6 +1521,13 @@ pub(super) fn landed_note(
 
 /// Counts pauses: refs read before one are read again after it.
 pub(super) static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Counts lit's own pushes: PR reads (which carry the ready pins) made before one are read again.
+pub(super) static PUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// What lit has changed or waited through so far: a read is reused only while this is the same.
+pub(super) fn generation() -> guard::Generation {
+    use std::sync::atomic::Ordering::SeqCst;
+    (crate::github::writes(), PAUSES.load(SeqCst), PUSHES.load(SeqCst))
+}
 
 fn pause(seconds: u64) {
     PAUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -43,17 +43,14 @@ fn compact(v: &Value, order: &[String]) -> String {
 }
 impl Intake<'_> {
     pub(super) fn refs(&self) -> Result<Refs> {
-        let now = (
-            crate::github::writes(),
-            coordinator::PAUSES.load(std::sync::atomic::Ordering::SeqCst),
-        );
-        if let Some((w, p, refs)) = self.refs_seen.borrow().as_ref() {
-            if (*w, *p) == now {
+        let now = coordinator::generation();
+        if let Some((seen, refs)) = self.refs_seen.borrow().as_ref() {
+            if *seen == now {
                 return Ok(refs.clone());
             }
         }
         let refs = self.list_refs()?;
-        *self.refs_seen.borrow_mut() = Some((now.0, now.1, refs.clone()));
+        *self.refs_seen.borrow_mut() = Some((now, refs.clone()));
         Ok(refs)
     }
     fn list_refs(&self) -> Result<Refs> {
@@ -84,6 +81,7 @@ impl Intake<'_> {
     pub(super) fn push(&self, edits: Vec<Edit>) -> Result<()> {
         // Whatever the push's outcome, the remote may have changed: read the refs again next time.
         self.refs_seen.borrow_mut().take();
+        coordinator::PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut args = vec!["push".to_owned(), "--atomic".to_owned()];
         for (r, old, _) in &edits {
             args.push(format!("--force-with-lease={r}:{old}"));

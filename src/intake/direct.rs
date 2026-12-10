@@ -278,7 +278,7 @@ impl Intake<'_> {
             }
             let sources = self
                 .src
-                .pull_many(&ahead.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+                .pull_fresh(&ahead.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
             found = ahead.into_iter().find_map(|(n, h)| {
                 let (pr, pin) = sources.get(&n)?;
                 if pin.as_ref() != Some(&h) || !matches!(self.src.eligibility(pr, &h), Ok(None)) {
