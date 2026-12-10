@@ -104,7 +104,7 @@ esac
         curl.write_text("""#!/usr/bin/env bash
 set -eu
 while [[ "$1" != --output ]]; do shift; done
-[[ "$3" == https://github.com/CakeRepository/lit/releases/download/v0.1.9/lit-* ]]
+[[ "$3" == https://github.com/CakeRepository/lit/releases/download/v0.1.10/lit-* ]]
 cp "$LIT_FIXTURE_ASSET" "$2"
 """)
         curl.chmod(0o755)
@@ -112,7 +112,7 @@ cp "$LIT_FIXTURE_ASSET" "$2"
         # test on developer machines without strace.
         (self.tools / "strace").write_text("#!/bin/sh\nexit 1\n")
         (self.tools / "strace").chmod(0o755)
-        manifest = self.root / "actions/lib/v0.1.9.sha256"
+        manifest = self.root / "actions/lib/v0.1.10.sha256"
         names = [line.split()[1] for line in manifest.read_text().splitlines()]
         self.assertEqual(len(set(names)), 6)
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
@@ -213,6 +213,42 @@ basename "$LIT_BIN"
                     suffix = ".exe" if platform == "windows" else ""
                     self.assertEqual(done.stdout.strip(), f"lit-{platform}-{arch}{suffix}")
                     self.assert_runner_can_clean(done)
+
+    def test_kept_release_is_reused_only_while_it_matches(self):
+        cache = self.tmp / "cache.git"
+        cache.mkdir()
+        if AS_ROOT:
+            os.chown(cache, RUNNER_UID, RUNNER_UID)
+        script = (
+            'source "$GITHUB_ACTION_PATH/../lib/guard.sh"\n'
+            'source "$GITHUB_ACTION_PATH/../lib/install.sh"\n'
+            'lit_install\n'
+            'cmp "$LIT_BIN" "$EXPECTED"\n'
+        )
+
+        def install(asset):
+            env = dict(os.environ, LIT_FIXTURE_ASSET=str(asset), LIT_CACHE=str(cache), EXPECTED=str(self.asset),
+                       PATH=str(self.tools) + os.pathsep + os.environ["PATH"],
+                       GITHUB_ACTION_PATH=str(self.root / "actions/batcher"),
+                       GITHUB_WORKSPACE=str(self.workspace), RUNNER_TEMP=str(self.runner_temp),
+                       HOME=str(self.home))
+            return subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env,
+                                  capture_output=True, text=True)
+
+        done = install(self.asset)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        kept = list((cache / "lit-release").glob("*/lit-*"))
+        self.assertEqual(len(kept), 1)
+        # The next pass needs no download: a transport that would fail is never used.
+        offline = self.tmp / "offline"
+        done = install(offline)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # A changed copy is never run: lit downloads the release again and keeps that instead.
+        kept[0].write_text("#!/bin/sh\necho UNVERIFIED >&2\n")
+        done = install(self.asset)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(kept[0].read_bytes(), self.asset.read_bytes())
+        self.assert_runner_can_clean(done)
 
     def test_damaged_download_never_runs(self):
         self.asset.write_text("#!/bin/sh\necho UNVERIFIED >&2\nexit 0\n")
