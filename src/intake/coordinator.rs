@@ -1362,6 +1362,9 @@ impl Intake<'_> {
                     pause(30);
                 }
             } else {
+                if companion.is_none() && self.overtake(&refs, lock, &row)? {
+                    continue;
+                }
                 let all = self.prune(&refs, span(&row, "remaining")?, row.get("red"))?;
                 let first = all.first().map(members).transpose()?;
                 let rest: Vec<Value> = all.iter().skip(1).cloned().collect();

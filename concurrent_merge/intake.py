@@ -1105,69 +1105,80 @@ class Intake:
         return self.land(refs, lock, record)
 
     def overtake(self, refs, lock, record):
-        """Land a ready PR ahead of the batch in flight when nothing is left to test for it.
+        """Land a ready PR on its own when nothing is left to test for it.
 
         Its head already holds the branch's tip and passed the direct-landing status, so the
-        branch fast-forwards to the exact commit that was tested. The batch in flight was built on
-        the old tip and can no longer land as tested; the same push recollects it on the new one.
-        A batch that holds a protected merge-queue group is not overtaken, nor one isolating a
-        suspect group: ready PRs already fly beside that in the parallel lane. True when it landed."""
+        branch fast-forwards to the exact commit that was tested. With a batch in flight, a PR
+        waiting at the gate is tried first, then one aboard it; the batch was built on the old tip
+        and can no longer land as tested, so the same push recollects it on the new one. Without a
+        flight, it runs before a new batch is cut, so a proven PR is not tested again inside a
+        batch. A batch that holds a protected merge-queue group is not overtaken, nor one isolating
+        a suspect group: ready PRs already fly beside that in the parallel lane. Only with
+        --direct-drift none: there a batch of two never lands directly, while the file rule can land
+        proven PRs together. True when it landed."""
         context = self.direct_context
-        if (not context or "closing" in record or record.get("isolating") or "successor_of" in record
-                or record.get("individual")):
+        if (not context or not self.exact or "closing" in record or record.get("isolating")
+                or "successor_of" in record or record.get("individual") or "originals" in record):
             return False
         target = refs.get(self.target)
         if not target:
             return False
-        aboard = {n for n, _ in record["members"]}
-        waiting = self.pinned_ready(refs, aboard)
-        if not waiting:
-            return False
-        self.fetch_commits([target, *(h for _, h in waiting)])
-        ahead = [(n, h) for n, h in waiting
-                 if self.repo.run("merge-base", "--is-ancestor", target, h, check=False).returncode == 0]
-        if not ahead:
-            return False
-        sources = pull_many(self.repository, [n for n, _ in ahead])
+        flight = record["tip"][:12] if "tip" in record else None
+        aboard = {n for n, _ in record.get("members", [])} if flight else set()
+        pins = self.pinned_ready(refs)
         found = None
-        for n, h in ahead:
-            pr, pin = sources.get(n, (None, None))
-            if pr is None or pin != h:
+        for group in ([p for p in pins if p[0] not in aboard], [p for p in pins if p[0] in aboard]):
+            if not group:
                 continue
-            try:
-                if eligibility(self.repository, self.branch, pr, h, self.context):
+            self.fetch_commits([target, *(h for _, h in group)])
+            ahead = [(n, h) for n, h in group
+                     if self.repo.run("merge-base", "--is-ancestor", target, h, check=False).returncode == 0]
+            if not ahead:
+                continue
+            sources = pull_many(self.repository, [n for n, _ in ahead])
+            for n, h in ahead:
+                pr, pin = sources.get(n, (None, None))
+                if pr is None or pin != h:
                     continue
-            except (KeyError, TypeError, ValueError):
-                continue
-            status = trusted_status(self.repository, pr, h, context)
-            if status and status.get("state") == "SUCCESS":
-                found = (n, h, status.get("createdAt"))
+                try:
+                    if eligibility(self.repository, self.branch, pr, h, self.context):
+                        continue
+                except (KeyError, TypeError, ValueError):
+                    continue
+                status = trusted_status(self.repository, pr, h, context)
+                if status and status.get("state") == "SUCCESS":
+                    found = (n, h, status.get("createdAt"))
+                    break
+            if found:
                 break
         if not found:
             return False
         n, h, green = found
-        tip = record["tip"][:12]
-        batch = self.holds_group(record)
-        if batch:
-            print(f"#{n} passed its {context} on {self.branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)
-            return False
-        closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", [])))
-        edits = [(pin_ref(n), h, ""), (self.target, target, h), (self.active, lock, self.record(closing, lock))]
+        branch = self.branch
+        edits = [(pin_ref(n), h, ""), (self.target, target, h)]
+        if flight:
+            batch = self.holds_group(record)
+            if batch:
+                print(f"#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)
+                return False
+            closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", [])))
+            edits.append((self.active, lock, self.record(closing, lock)))
         try:
             self.push(edits)
         except RuntimeError as error:
-            print(f"#{n} waits for batch {tip}: {self.branch} refused lit's push: {refusal(str(error))}", flush=True)
+            print(f"#{n} did not land on its own: {branch} refused lit's push: {refusal(str(error))}", flush=True)
             return False
         end = now()
-        branch = self.branch
-        print(f"Landed #{n} directly on {branch} ahead of batch {tip}: its {context} passed on {h[:12]}, which already holds {branch}'s tip, so {branch} moved to the exact commit that was tested.", flush=True)
+        ahead = f" ahead of batch {flight}" if flight else ""
+        print(f"Landed #{n} directly on {branch}{ahead}: its {context} passed on {h[:12]}, which already holds {branch}'s tip, so {branch} moved to the exact commit that was tested.", flush=True)
         try:
             t = int((datetime.fromisoformat(end) - datetime.fromisoformat(green)).total_seconds())
             if t >= 0:
                 print(f"Source #{n} checks-to-main: {t}s", flush=True)
         except (TypeError, ValueError):
             pass
-        print(f"Batch {tip} was built on the old {branch}; recollecting it.", flush=True)
+        if flight:
+            print(f"Batch {flight} was built on the old {branch}; recollecting it.", flush=True)
         self.landed_notes(f"#{n}", dict(members=[[n, h]]), end)
         return True
 
@@ -1756,6 +1767,8 @@ class Intake:
                         print(f"Batch {record['tip'][:12]} is still being checked; the next pass resumes.", flush=True)
                         return
                     time.sleep(30)
+                continue
+            if not companion and self.overtake(refs, lock, record):
                 continue
             groups = self.prune(refs, record.get("remaining", []), record)
             if not companion and groups and not record.get("after_fresh"):
