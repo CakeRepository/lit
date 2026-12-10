@@ -5,7 +5,7 @@
 //! through the merge queue as before, and the record says why.
 use super::*;
 use crate::merge::path_changes;
-use guard::approved;
+use guard::{approved, pin};
 
 /// A member's number with the files it changed, the files the target changed since its base,
 /// and the files where its head and the batch tip differ.
@@ -225,6 +225,111 @@ impl Intake<'_> {
             return Ok(None);
         }
         self.land(refs, lock, row, m, remaining).map(Some)
+    }
+    /// Lands a ready PR ahead of the batch in flight when nothing is left to test for it: its
+    /// head already holds the branch's tip and passed the direct-landing status, so the branch
+    /// fast-forwards to the exact commit that was tested. The batch in flight was built on the
+    /// old tip, so it can no longer land as tested; the same push recollects it on the new one.
+    /// A batch that holds a protected merge-queue group is not overtaken, nor one isolating a
+    /// suspect group: ready PRs already fly beside that in the parallel lane. True when it landed.
+    pub(super) fn overtake(&mut self, refs: &Refs, lock: &str, row: &Value) -> Result<bool> {
+        let Some(context) = self.direct.clone() else {
+            return Ok(false);
+        };
+        if row.get("closing").is_some()
+            || row.get("isolating").is_some_and(Value::truthy)
+            || row.get("successor_of").is_some()
+            || row.get("individual").is_some_and(Value::truthy)
+        {
+            return Ok(false);
+        }
+        let Some(target) = refs.get(&self.target).cloned() else {
+            return Ok(false);
+        };
+        let aboard: BTreeSet<u64> = members(row.field("members")?)?
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let waiting: Vec<Member> = Self::pins(refs)
+            .into_iter()
+            .filter(|(n, _)| !aboard.contains(n))
+            .collect();
+        if waiting.is_empty() {
+            return Ok(false);
+        }
+        self.fetch(
+            std::iter::once(target.as_str()).chain(waiting.iter().map(|(_, h)| h.as_str())),
+        )?;
+        let mut ahead = Vec::new();
+        for (n, h) in waiting {
+            if self.repo.ancestor(&target, &h)? {
+                ahead.push((n, h));
+            }
+        }
+        if ahead.is_empty() {
+            return Ok(false);
+        }
+        let sources = self
+            .src
+            .pull_many(&ahead.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+        let Some((n, h, green)) = ahead.into_iter().find_map(|(n, h)| {
+            let (pr, pin) = sources.get(&n)?;
+            if pin.as_ref() != Some(&h) || !matches!(self.src.eligibility(pr, &h), Ok(None)) {
+                return None;
+            }
+            let status = self.src.status(pr, &h, &context)?;
+            (string(status, "state") == Some("SUCCESS"))
+                .then(|| (n, h, string(status, "createdAt").map(str::to_owned)))
+        }) else {
+            return Ok(false);
+        };
+        let tip = short(row)?;
+        if let Some(batch) = self.holds_group(row) {
+            println!("#{n} passed its {context} on {}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", self.src.branch);
+            return Ok(false);
+        }
+        let plan = object([
+            ("remove", rows(&[])),
+            ("pending", Value::Array(span(row, "remaining")?)),
+        ]);
+        let next = self.record(&with(row, "closing", plan)?, lock)?;
+        let edits = vec![
+            (pin(n), h.clone(), String::new()),
+            (self.target.clone(), target.clone(), h.clone()),
+            (self.active.clone(), lock.to_owned(), next),
+        ];
+        if let Err(e) = self.push(edits) {
+            println!(
+                "#{n} waits for batch {tip}: {} refused lit's push: {}",
+                self.src.branch,
+                refusal(&e.to_string())
+            );
+            return Ok(false);
+        }
+        let end = now().ok();
+        println!(
+            "Landed #{n} directly on {branch} ahead of batch {tip}: its {context} passed on {}, which already holds {branch}'s tip, so {branch} moved to the exact commit that was tested.",
+            &h[..12],
+            branch = self.src.branch
+        );
+        if let (Some(green), Some(end)) = (green.as_deref(), end.as_deref()) {
+            if let Ok(t) = seconds(green, end) {
+                if t >= 0 {
+                    println!("Source #{n} checks-to-main: {t}s");
+                }
+            }
+        }
+        println!(
+            "Batch {tip} was built on the old {}; recollecting it.",
+            self.src.branch
+        );
+        self.landed_notes(
+            &format!("#{n}"),
+            &Value::Object(Map::new()),
+            &[(n, h)],
+            end.as_deref(),
+        );
+        Ok(true)
     }
     /// Push the batch tip to the target in the same atomic push that closes the batch.
     fn land(
