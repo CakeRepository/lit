@@ -12,11 +12,14 @@
 #     the step if something still can't be removed, naming the command that fixes the runner;
 #   - hands files the step created under the runner's workspace, temp and home folders, and the cache-dir lit
 #     keeps between jobs, back to the folder's owner, so the runner can clean them too.
+#   - cleans up with the PATH it was sourced with, so a step that changes PATH can't hide the tools the
+#     cleanup needs, and if its own scratch folder still can't be removed, hands that back too and says so.
 # A job that runs as the runner's own user (no container) has nothing to hand back and nothing changes.
 
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPYCACHEPREFIX="${RUNNER_TEMP:-/tmp}/lit-pycache"
 
+lit_guard_path="${PATH:-}"
 lit_guard_root="$(cd "$GITHUB_ACTION_PATH/../.." && pwd -P)"
 lit_guard_owner_of() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1"; }
 lit_guard_group_of() { stat -c %g "$1" 2>/dev/null || stat -f %g "$1"; }
@@ -24,12 +27,14 @@ lit_guard_owner="$(lit_guard_owner_of "$lit_guard_root")"
 lit_guard_group="$(lit_guard_group_of "$lit_guard_root")"
 lit_guard_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/lit-guard.XXXXXX")"
 lit_guard_list() { (cd "$lit_guard_root" && find concurrent_merge actions -print | LC_ALL=C sort); }
-lit_guard_list > "$lit_guard_dir/before"
+# The marker first: the hand-back below covers what is not older than it, and the listing is root's too.
 touch "$lit_guard_dir/marker"
+lit_guard_list > "$lit_guard_dir/before"
 
 lit_guard_finish() {
-  local status=$? new left d
+  local status=$? new left d owner
   set +e +o pipefail
+  export PATH="$lit_guard_path"
   lit_guard_list > "$lit_guard_dir/after"
   # Only the topmost new path of each new tree: removing it removes what is under it.
   new="$(LC_ALL=C comm -13 "$lit_guard_dir/before" "$lit_guard_dir/after" | awk 'p=="" || index($0, p "/") != 1 { print; p=$0 }')"
@@ -71,6 +76,25 @@ lit_guard_finish() {
     fi
   fi
   rm -rf "$lit_guard_dir"
+  # The scratch folder holds root's files in the runner's temp folder. If it is still there (no rm on PATH,
+  # or rm failed), hand all of it back whatever its age, and check that rather than assume it.
+  if [ -e "$lit_guard_dir" ]; then
+    d="${lit_guard_dir%/*}"
+    owner="$(lit_guard_owner_of "$d")"
+    left=""
+    if [ "$owner" != "0" ]; then
+      if [ "$(id -u)" = "0" ]; then
+        chown -R -h "$owner:$(lit_guard_group_of "$d")" "$lit_guard_dir"
+      fi
+      left="$(find "$lit_guard_dir" ! -uid "$owner" -print)" || left="$lit_guard_dir"
+    fi
+    if [ -z "$left" ]; then
+      echo "::warning title=lit could not remove its scratch folder::$lit_guard_dir is left behind. Its owner can remove it."
+    else
+      echo "::error title=lit left files the runner can't remove::$lit_guard_dir could not be removed or handed back to the owner of $d. As root on the runner, run: rm -rf $lit_guard_dir"
+      status=1
+    fi
+  fi
   exit "$status"
 }
 trap lit_guard_finish EXIT
