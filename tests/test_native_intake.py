@@ -770,18 +770,6 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["direct"], "#1's full ran on a tree without what main gained since, so it is tested again")
 
-    def test_exact_drift_lands_one_pr_at_a_time(self):
-        self.pinned_batch()
-        self.full_suite(1)
-        self.full_suite(2)
-        self.pulls([1, 2])
-        self.queued_alone(self.tip)
-        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
-        remote = side / "intake-remote.git"
-        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), self.base)
-        record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
-        self.assertEqual(record["direct"], "2 PRs aboard: an exact landing takes one PR whose full ran on the tree that lands")
-
     def test_a_proven_pr_lands_ahead_of_the_batch_in_flight_and_the_batch_is_recollected(self):
         # #1 flies alone and is still checking. #2 was brought up to date with main and passed its
         # full suite there: its head is the exact tree that would land, so it need not wait.
@@ -825,6 +813,58 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual((record["base"], record["tip"], record["members"]), (two[1], again, [one]))
         self.assertIn("/pulls/77", json.dumps([m for m in self.mutations(side) if m.get("method") == "PATCH"]))
+
+    def test_a_proven_pr_aboard_a_batch_of_two_lands_alone_and_the_other_flies_again(self):
+        # An exact landing never takes two PRs, so #2's proof on main's tip lands #2 now.
+        one, two = self.members
+        repo = Repo(self.remote)
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            again, _ = Engine(repo, self.root / "again").batch(
+                two[1], verified_changes(repo, dict(base=two[1], changes=[dict(number=1, head=one[1], author="dev")])),
+                lambda _: "model")
+        git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN,
+                       direct="2 PRs aboard: an exact landing takes one PR whose full ran on the tree that lands"))
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.full_suite(2)
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        self.prs[79] = self.pr(79, again)
+        for n in (77, 79):
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        for numbers in ([1, 2], [1], [77], [79]):
+            self.pulls(numbers)
+        for n, base, tip in ((77, self.base, self.tip), (79, two[1], again)):
+            pr = dict(number=n, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[pr]))),
+                     dict(owner="owner", name="repo", base="main", head=f"codex/ci/lit-v1/{base}/{tip}"))
+        prior = self.rules[-1]
+        prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+        self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+        self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), two[1])
+        record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual((record["base"], record["tip"], record["members"]), (two[1], again, [one]))
+
+    def test_a_proven_pr_lands_alone_before_a_new_batch_is_cut(self):
+        one, two = self.members
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.full_suite(1)
+        self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[2]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1, 2])
+        self.pulls([2])
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), one[1])
+        self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/2 {two[1]}")
 
     def test_a_pr_without_main_s_tip_waits_for_the_batch_in_flight(self):
         moved = self.advance_main()
