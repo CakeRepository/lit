@@ -24,7 +24,12 @@ pub(super) struct Sources<'a> {
     pub repository: &'a str,
     pub branch: &'a str,
     pub context: &'a str,
+    /// PR reads from this pass, kept while nothing lit does could change them (see `generation`).
+    pub seen: RefCell<Option<(Generation, Pulled)>>,
 }
+/// Each PR read, with its ready pin.
+pub(super) type Pulled = BTreeMap<u64, (Value, Option<String>)>;
+pub(super) type Generation = (u64, u64, u64);
 impl Sources<'_> {
     pub fn query(&self, q: &str, vars: Value) -> Result<Value> {
         let data = self
@@ -118,7 +123,35 @@ impl Sources<'_> {
         let (o, r) = self.repository.split_once('/').unwrap();
         object([("o", o.into()), ("r", r.into()), ("n", n.into())])
     }
-    pub fn pull_many(&self, numbers: &[u64]) -> Result<BTreeMap<u64, (Value, Option<String>)>> {
+    /// Reads each PR and its ready pin. A PR already read in this pass, with nothing pushed, written
+    /// or waited through since, is taken from that read instead of asking GitHub again.
+    pub fn pull_many(&self, numbers: &[u64]) -> Result<Pulled> {
+        let now = super::coordinator::generation();
+        if let Some((seen, prs)) = self.seen.borrow().as_ref() {
+            if *seen == now && numbers.iter().all(|n| prs.contains_key(n)) {
+                return Ok(numbers.iter().map(|n| (*n, prs[n].clone())).collect());
+            }
+        }
+        let sources = self.read_many(numbers)?;
+        let mut seen = self.seen.borrow_mut();
+        match seen.as_mut() {
+            Some((at, prs)) if *at == now => prs.extend(sources.clone()),
+            _ => *seen = Some((now, sources.clone())),
+        }
+        Ok(sources)
+    }
+    /// Reads each PR and its ready pin from GitHub now, for a check that must not rest on an
+    /// earlier read: admitting a batch and landing a PR on its own.
+    pub fn pull_fresh(&self, numbers: &[u64]) -> Result<Pulled> {
+        let sources = self.read_many(numbers)?;
+        if let Some((at, prs)) = self.seen.borrow_mut().as_mut() {
+            if *at == super::coordinator::generation() {
+                prs.extend(sources.clone());
+            }
+        }
+        Ok(sources)
+    }
+    fn read_many(&self, numbers: &[u64]) -> Result<Pulled> {
         let (owner, name) = self.repository.split_once('/').unwrap();
         let mut seen = BTreeSet::new();
         let numbers = numbers
@@ -279,7 +312,7 @@ impl Sources<'_> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
         }
-        let sources = self.pull_many(&members.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+        let sources = self.pull_fresh(&members.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
         let mut times = Map::new();
         for (n, head) in members {
             let (pr, pin) = &sources[n];
@@ -451,6 +484,28 @@ mod tests {
         ))
         .unwrap()
     }
+    /// A PR read earlier in the pass is reused until lit pushes, writes or waits; a fresh read
+    /// never comes from it.
+    #[test]
+    fn pr_reads_are_reused_only_within_one_generation() {
+        let client = Client::unreachable();
+        let src = Sources {
+            repository: "o/r",
+            branch: "main",
+            context: "trusted",
+            client: &client,
+            seen: Default::default(),
+        };
+        let pr = object([("number", Value::Number("7".into()))]);
+        let read: Pulled = [(7, (pr.clone(), Some("a".repeat(40))))].into_iter().collect();
+        *src.seen.borrow_mut() = Some((super::super::coordinator::generation(), read.clone()));
+        assert_eq!(src.pull_many(&[7]).unwrap(), read);
+        // A PR not read yet, and a read that must be fresh, go to GitHub (unreachable here).
+        assert!(src.pull_many(&[7, 8]).is_err());
+        assert!(src.pull_fresh(&[7]).is_err());
+        super::super::coordinator::PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(src.pull_many(&[7]).is_err());
+    }
     /// Only a running required check, with nothing else wrong, counts as close to ready.
     #[test]
     fn only_a_running_required_check_is_close_to_ready() {
@@ -460,6 +515,7 @@ mod tests {
             branch: "main",
             context: "trusted",
             client: &client,
+            seen: Default::default(),
         };
         let head = "a".repeat(40);
         let close_at = |pr: &Value, now: &str| {

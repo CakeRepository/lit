@@ -147,6 +147,15 @@ impl Client {
         }
     }
 
+    /// A client whose every request fails at once, for tests that must not reach GitHub.
+    #[cfg(test)]
+    pub fn unreachable() -> Self {
+        Self {
+            api: "http://127.0.0.1:9".into(),
+            graphql_url: "http://127.0.0.1:9/graphql".into(),
+            ..Self::new()
+        }
+    }
     pub fn get(&self, path: &str) -> Result<Value, String> {
         self.request("GET", &format!("{}/{}", self.api, path), None)
     }
