@@ -180,15 +180,72 @@ cp "$LIT_FIXTURE_ASSET" "$2"
         self.assertIn("fixture intake", done.stderr)
         self.assert_runner_can_clean(done)
 
+    def path_without(self, *hidden):
+        """A folder to use as PATH that holds everything on this machine's PATH except the hidden commands.
+
+        Hiding a command by listing the ones to keep also hid whatever the list forgot, and whatever could not
+        be reached through a link on the machine running the tests, and the guard's cleanup failed with it (#105).
+        """
+        farm = pathlib.Path(tempfile.mkdtemp(prefix="lit-hygiene-path-"))
+        self.addCleanup(shutil.rmtree, farm, ignore_errors=True)
+        for folder in filter(None, os.environ["PATH"].split(os.pathsep)):
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                continue
+            for name in names:
+                if name not in hidden:
+                    try:
+                        os.symlink(os.path.join(os.path.abspath(folder), name), farm / name)
+                    except FileExistsError:
+                        pass  # the first folder on PATH wins, as it does in a shell
+        return str(farm)
+
     def test_without_strace_still_runs_the_job_and_gives_its_files_back(self):
-        with tempfile.TemporaryDirectory() as path:
-            for name in ("bash", "id", "find", "sort", "stat", "comm", "awk", "chown", "head", "tr", "rm", "touch", "mktemp", "mkdir"):
-                (pathlib.Path(path) / name).symlink_to(shutil.which(name))
-            done = self.run_action("cached-run", {"run": "mkdir out; exit 13", "working-directory": str(self.workspace)},
-                                   {"PATH": path})
-        self.assertEqual(done.returncode, 13, done.stdout + done.stderr)
+        path = self.path_without("strace")
+        done = self.run_action("cached-run", {"run": "mkdir out; exit 13", "working-directory": str(self.workspace)},
+                               {"PATH": path, "LC_ALL": "C"})
+        log = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 13, log)
         self.assertIn("strace is not installed", done.stdout)
         self.assertTrue((self.workspace / "out").is_dir())
+        self.assertNotIn("command not found", log)
+        self.assertEqual(list(self.runner_temp.glob("lit-guard.*")), [], log)
+        self.assert_runner_can_clean(done)
+
+    def test_guard_cleans_up_with_the_path_it_started_with(self):
+        # A step that loses PATH before it ends must not take the cleanup's tools with it.
+        script = (
+            'source "$GITHUB_ACTION_PATH/../lib/guard.sh"\n'
+            'mkdir -p "$GITHUB_ACTION_PATH/../../concurrent_merge/__pycache__"\n'
+            'PATH=/nonexistent\n'
+        )
+        env = dict(os.environ, GITHUB_ACTION_PATH=str(self.root / "actions" / "batcher"), LC_ALL="C",
+                   RUNNER_TEMP=str(self.runner_temp), HOME=str(self.home), GITHUB_WORKSPACE=str(self.workspace))
+        done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True)
+        log = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, log)
+        self.assertNotIn("command not found", log)
+        self.assertIn("::warning title=lit wrote into its action folder::", done.stdout)
+        self.assertEqual(snapshot(self.root), self.before)
+        self.assertEqual(list(self.runner_temp.glob("lit-guard.*")), [], log)
+
+    def test_guard_hands_back_its_own_folder_when_it_cannot_remove_it(self):
+        # No rm at all (#105). A file of the guard's own that is older than its marker is handed back by nothing
+        # else. A clock too coarse to tell the listing from the marker hid this most of the time, so age it.
+        script = (
+            'source "$GITHUB_ACTION_PATH/../lib/guard.sh"\n'
+            'touch -d 2001-01-01 "$lit_guard_dir/before"\n'
+        )
+        env = dict(os.environ, GITHUB_ACTION_PATH=str(self.root / "actions" / "batcher"),
+                   RUNNER_TEMP=str(self.runner_temp), HOME=str(self.home), GITHUB_WORKSPACE=str(self.workspace),
+                   PATH=self.path_without("rm"), LC_ALL="C")
+        done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True)
+        log = done.stdout + done.stderr
+        self.assertEqual(done.returncode, 0, log)
+        self.assertIn("rm: command not found", done.stderr)
+        self.assertIn("::warning title=lit could not remove its scratch folder::", done.stdout)
+        self.assertEqual(len(list(self.runner_temp.glob("lit-guard.*/before"))), 1, log)
         self.assert_runner_can_clean(done)
 
     def test_selects_the_pinned_asset_for_each_runner(self):
