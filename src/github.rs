@@ -2,7 +2,17 @@
 use crate::json::{self, Value};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Counts the requests this process sent that may change something on GitHub (anything but a GET
+/// or a GraphQL query). A caller that keeps a read can tell from it whether lit wrote since.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// How many possibly-changing requests this process has sent so far.
+pub fn writes() -> u64 {
+    WRITES.load(Ordering::SeqCst)
+}
 use ureq::http::{Request, Uri};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::Agent;
@@ -78,6 +88,9 @@ impl Client {
     }
 
     fn request(&self, method: &str, url: &str, data: Option<String>) -> Result<Value, String> {
+        if method != "GET" {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+        }
         let began = crate::trace::start();
         let result = self.send(method, url, data);
         crate::trace::end(began, || {
@@ -215,6 +228,9 @@ impl Client {
 
     pub fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
         let body = json::object([("query", query.into()), ("variables", variables)]);
+        if !query.trim_start().starts_with("query") && !query.trim_start().starts_with('{') {
+            WRITES.fetch_add(1, Ordering::SeqCst);
+        }
         let began = crate::trace::start();
         let result = self.send("POST", &self.graphql_url, Some(json::pretty(&body)));
         crate::trace::end(began, || format!("graphql {}", graphql_field(query)));

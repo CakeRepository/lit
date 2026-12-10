@@ -169,6 +169,10 @@ struct Intake<'a> {
     /// its batch PR holds a protected merge-queue group: landing would move the branch under that
     /// group and restart its run.
     peer: RefCell<Option<Value>>,
+    /// The last remote ref listing, with the GitHub write count and pause count it was read at.
+    /// A pass reads the same refs several times; it is read again after any push, GitHub write or
+    /// pause, so a decision never rests on a listing older than lit's own last change.
+    refs_seen: RefCell<Option<(u64, u64, Refs)>>,
     direct: Option<String>,
     /// `--direct-drift none`: a direct landing puts on the branch only the exact tree its one PR
     /// passed the direct context with, so nothing that changed on the branch since goes untested.
@@ -350,6 +354,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         pending: RefCell::new(Vec::new()),
         boarding_hold: Cell::new(false),
         peer: RefCell::new(None),
+        refs_seen: RefCell::new(None),
         direct: a.optional("--direct-context").map(str::to_owned),
         exact,
         freshen: a.has("--freshen"),

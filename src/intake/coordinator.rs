@@ -913,6 +913,16 @@ impl Intake<'_> {
             return Ok(());
         };
         let branch = self.src.branch;
+        // Fetch every head that may need bringing up to date in one round trip; the per-PR fetch
+        // below then finds them here. If this fails, each PR still fetches (and reports) its own.
+        let heads: Vec<&str> = numbers
+            .iter()
+            .filter_map(|n| sources.get(n))
+            .filter_map(|(pr, _)| string(pr, "headRefOid").filter(|h| h.len() == 40))
+            .collect();
+        if heads.len() > 1 {
+            let _ = self.fetch(std::iter::once(target.as_str()).chain(heads));
+        }
         for n in numbers {
             let Some((pr, _)) = sources.get(n) else {
                 continue;
@@ -1509,7 +1519,11 @@ pub(super) fn landed_note(
     note + "\n"
 }
 
+/// Counts pauses: refs read before one are read again after it.
+pub(super) static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn pause(seconds: u64) {
+    PAUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if crate::parity::epoch().is_none() {
         std::thread::sleep(Duration::from_secs(seconds));
     }
