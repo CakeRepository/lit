@@ -23,7 +23,11 @@ inputs:
     description: owner/name of the repository
     default: ${{ github.repository }}
   cache-dir:
-    description: Bare Git copy lit reuses between passes (keep it on a persistent runner)
+    description: >-
+      Bare Git copy lit reuses between passes, so a pass downloads only what is new instead of the whole
+      history. Keep it on a persistent self-hosted runner, outside the workspace that checkout cleans (for
+      example a folder beside it in the runner's work folder), and let one batcher job use it at a time. The
+      guard hands it back to the runner's user after each pass.
     default: ""
   direct-context:
     description: >-

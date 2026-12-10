@@ -426,6 +426,20 @@ class Intake:
                 self.url,
                 data=("\n".join(missing) + "\n").encode("ascii"),
             )
+        try:
+            # Only a speed-up: a stale lock left by a killed job must not stop the pass.
+            self.keep_haves(heads)
+        except (OSError, RuntimeError):
+            pass
+
+    def keep_haves(self, heads):
+        """Point refs/lit/have/ at the commits just checked, so later fetches send the server
+        what is already here instead of downloading the whole history again."""
+        keep = {"refs/lit/have/" + head for head in heads}
+        old = self.repo.out("for-each-ref", "--format=%(refname)", "refs/lit/have/").splitlines()
+        script = "".join(f"delete {name}\n" for name in old if name not in keep)
+        script += "".join(f"update refs/lit/have/{head} {head}\n" for head in heads)
+        self.repo.run("update-ref", "--stdin", data=script.encode("ascii"))
 
     def retain_rejection(self, refs, edits, old):
         history = "refs/heads/lit/prior-rejections/" + old
