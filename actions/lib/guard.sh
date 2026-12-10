@@ -10,8 +10,8 @@
 #   - lists lit's own code folders (concurrent_merge/ and actions/) before the step, and on exit removes
 #     anything new in them, gives anything not owned by the runner's user back to that user, warns, and fails
 #     the step if something still can't be removed, naming the command that fixes the runner;
-#   - hands files the step created under the runner's workspace, temp and home folders back to the folder's owner, so the
-#     runner can clean them too.
+#   - hands files the step created under the runner's workspace, temp and home folders, and the cache-dir lit
+#     keeps between jobs, back to the folder's owner, so the runner can clean them too.
 # A job that runs as the runner's own user (no container) has nothing to hand back and nothing changes.
 
 export PYTHONDONTWRITEBYTECODE=1
@@ -61,6 +61,14 @@ lit_guard_finish() {
         if (( ${#changed[@]} )); then chown -h "$owner" "${changed[@]}"; fi
       ' bash "$lit_guard_dir/marker" "$(lit_guard_owner_of "$d"):$(lit_guard_group_of "$d")" {} + 2>/dev/null
     done
+    # A cache-dir lit keeps between jobs may sit elsewhere in the runner's folders. lit made it as root, so
+    # hand all of it to the owner of the folder that holds it.
+    if [ -n "${LIT_CACHE:-}" ] && [ -d "$LIT_CACHE" ]; then
+      d="$(dirname "$(cd "$LIT_CACHE" && pwd -P)")"
+      if [ "$(lit_guard_owner_of "$d")" != "0" ]; then
+        find "$LIT_CACHE" ! -uid "$(lit_guard_owner_of "$d")" -exec chown -h "$(lit_guard_owner_of "$d"):$(lit_guard_group_of "$d")" {} + 2>/dev/null
+      fi
+    fi
   fi
   rm -rf "$lit_guard_dir"
   exit "$status"

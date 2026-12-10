@@ -167,16 +167,19 @@ class IntakeTests(unittest.TestCase):
             intake.url = str(source.path)
             with patch.object(destination, "run", wraps=destination.run) as git:
                 intake.fetch_commits([*heads, heads[0]])
-                self.assertEqual(
-                    [call.args[0] for call in git.call_args_list], ["cat-file", "fetch"]
-                )
+                self.assertIn("fetch", [call.args[0] for call in git.call_args_list])
                 git.reset_mock()
                 intake.fetch_commits(list(reversed(heads)))
-                self.assertEqual(
-                    [call.args[0] for call in git.call_args_list], ["cat-file"]
-                )
+                self.assertNotIn("fetch", [call.args[0] for call in git.call_args_list])
                 with self.assertRaises(Ineligible):
                     intake.fetch_commits([tree])
+            # Local refs name what is already here, so the next fetch downloads only what is new.
+            have = lambda: destination.out(
+                "for-each-ref", "--format=%(objectname)", "refs/lit/have/"
+            ).split()
+            self.assertEqual(sorted(have()), sorted(heads))
+            intake.fetch_commits(heads[:1])
+            self.assertEqual(have(), heads[:1])
 
     def test_cached_git_verification_rejects_changed_lock_members(self):
         api = Intake("owner/repo", "main", "trusted", Mock())

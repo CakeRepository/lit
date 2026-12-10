@@ -96,7 +96,7 @@ impl Intake<'_> {
             return Err(hold("Incomplete Git object check"));
         }
         let mut missing = Vec::new();
-        for (id, row) in heads.into_iter().zip(body) {
+        for (id, row) in heads.iter().copied().zip(body) {
             if row == format!("{id} missing") {
                 missing.push(id);
             } else if row != format!("{id} commit") {
@@ -116,6 +116,8 @@ impl Intake<'_> {
                 Some(format!("{}\n", missing.join("\n")).as_bytes()),
             )?;
         }
+        // Only a speed-up: a stale lock left by a killed job must not stop the pass.
+        let _ = self.repo.keep_haves(&heads);
         Ok(())
     }
     pub(super) fn record(&self, value: &Value, parent: &str) -> Result<String> {

@@ -77,6 +77,28 @@ impl Repo {
         }
     }
 
+    /// Point refs/lit/have/ at the commits just checked. A fetch by commit ID sends the server
+    /// only the commits local refs point at, so with none it downloads the whole history again:
+    /// every later fetch in a run, and every run that reuses the repository. These refs let it send
+    /// only what is new. The set is replaced each time, so it stays as small as one fetch.
+    pub fn keep_haves(&self, heads: &[&str]) -> Result<(), String> {
+        let old = self.text(
+            &["for-each-ref", "--format=%(refname)", "refs/lit/have/"],
+            None,
+        )?;
+        let keep: std::collections::BTreeSet<String> =
+            heads.iter().map(|h| format!("refs/lit/have/{h}")).collect();
+        let mut script = String::new();
+        for name in old.lines().filter(|r| !keep.contains(*r)) {
+            script.push_str(&format!("delete {name}\n"));
+        }
+        for h in heads {
+            script.push_str(&format!("update refs/lit/have/{h} {h}\n"));
+        }
+        self.bytes(&["update-ref", "--stdin"], Some(script.as_bytes()))
+            .map(|_| ())
+    }
+
     pub fn text(&self, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
         Self::checked(args, self.output(args, input)?)
     }

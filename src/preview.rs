@@ -103,6 +103,9 @@ fn get_inputs(
             Some(missing.as_bytes()),
         )?;
     }
+    // Only a speed-up: a stale lock left by a killed job must not stop the run.
+    let heads: Vec<&str> = ids.iter().map(|s| s.as_ref()).collect();
+    let _ = repo.keep_haves(&heads);
     Ok(())
 }
 

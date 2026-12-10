@@ -250,13 +250,17 @@ basename "$LIT_BIN"
             'touch "$GITHUB_ACTION_PATH/../../concurrent_merge/__init__.py"\n'  # existing file, now root-touched
             'chown 0:0 "$GITHUB_ACTION_PATH/../../concurrent_merge/__init__.py"\n'
             'mkdir -p "$HOME/.cache/lit" "$RUNNER_TEMP/lit-work" "$GITHUB_WORKSPACE/out"\n'
+            # A cache-dir kept between jobs beside the workspace, made by lit as root.
+            'mkdir -p "$LIT_CACHE/objects/pack" && touch "$LIT_CACHE/objects/pack/new.pack"\n'
         )
         env = dict(os.environ, GITHUB_ACTION_PATH=str(self.root / "actions" / "batcher"),
-                   RUNNER_TEMP=str(self.runner_temp), HOME=str(self.home), GITHUB_WORKSPACE=str(self.workspace))
+                   RUNNER_TEMP=str(self.runner_temp), HOME=str(self.home), GITHUB_WORKSPACE=str(self.workspace),
+                   LIT_CACHE=str(self.tmp / "lit-cache"))
         done = subprocess.run(["bash", "-eo", "pipefail", "-c", script], env=env, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         foreign = [str(p) for p in self.tmp.rglob("*") if p.lstat().st_uid != RUNNER_UID]
         self.assertEqual(foreign, [])
+        self.assertTrue((self.tmp / "lit-cache/objects/pack/new.pack").exists())
 
 
 if __name__ == "__main__":
