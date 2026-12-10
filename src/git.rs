@@ -38,6 +38,26 @@ impl Repo {
         input: Option<&[u8]>,
         env: &[(&str, &str)],
     ) -> Result<Output, String> {
+        let began = crate::trace::start();
+        let result = self.run_git(args, input, env);
+        crate::trace::end(began, || {
+            let words: Vec<_> = args
+                .iter()
+                .map(|a| a.as_ref().to_string_lossy())
+                .filter(|a| !a.contains("://") && !a.starts_with('-'))
+                .take(2)
+                .collect();
+            format!("git {}", words.join(" "))
+        });
+        result
+    }
+
+    fn run_git<S: AsRef<OsStr>>(
+        &self,
+        args: &[S],
+        input: Option<&[u8]>,
+        env: &[(&str, &str)],
+    ) -> Result<Output, String> {
         let mut command = Command::new("git");
         command.envs(env.iter().copied());
         for dir in [&self.path, &self.path.join(".git")] {

@@ -78,6 +78,19 @@ impl Client {
     }
 
     fn request(&self, method: &str, url: &str, data: Option<String>) -> Result<Value, String> {
+        let began = crate::trace::start();
+        let result = self.send(method, url, data);
+        crate::trace::end(began, || {
+            format!(
+                "{method} {}{}",
+                crate::trace::url_path(url),
+                if result.is_ok() { "" } else { " (failed)" }
+            )
+        });
+        result
+    }
+
+    fn send(&self, method: &str, url: &str, data: Option<String>) -> Result<Value, String> {
         let mut req = Request::builder()
             .uri(url)
             .method(method)
@@ -202,7 +215,10 @@ impl Client {
 
     pub fn graphql(&self, query: &str, variables: Value) -> Result<Value, String> {
         let body = json::object([("query", query.into()), ("variables", variables)]);
-        let result = self.request("POST", &self.graphql_url, Some(json::pretty(&body)))?;
+        let began = crate::trace::start();
+        let result = self.send("POST", &self.graphql_url, Some(json::pretty(&body)));
+        crate::trace::end(began, || format!("graphql {}", graphql_field(query)));
+        let result = result?;
         if let Some(Value::Array(errors)) = result.get("errors") {
             if !errors.is_empty() {
                 return Err(errors
@@ -217,5 +233,32 @@ impl Client {
             }
         }
         Ok(result)
+    }
+}
+
+/// The first field a GraphQL document selects, to name it in a trace.
+fn graphql_field(query: &str) -> &str {
+    let after = query.split_once('{').map_or("", |(_, r)| r).trim_start();
+    let end = after
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(after.len());
+    &after[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graphql_field;
+
+    #[test]
+    fn graphql_field_names_the_first_selection() {
+        assert_eq!(
+            graphql_field("mutation($pr:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$pr}){clientMutationId}}"),
+            "disablePullRequestAutoMerge"
+        );
+        assert_eq!(
+            graphql_field("query { repository(owner:\"o\") { id } }"),
+            "repository"
+        );
+        assert_eq!(graphql_field("nothing"), "");
     }
 }

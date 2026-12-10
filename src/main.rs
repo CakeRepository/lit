@@ -35,6 +35,7 @@ mod snapshot;
 mod stage;
 mod store;
 mod sys;
+mod trace;
 
 use std::process::ExitCode;
 
@@ -70,7 +71,10 @@ fn native(name: &str) -> Option<Native> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    ExitCode::from(run(&args).clamp(0, 255) as u8)
+    let began = trace::start();
+    let code = run(&args);
+    trace::end(began, || format!("total (exit {code})"));
+    ExitCode::from(code.clamp(0, 255) as u8)
 }
 
 fn run(args: &[String]) -> i32 {
