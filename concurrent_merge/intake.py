@@ -1509,7 +1509,16 @@ class Intake:
         target = refs.get(self.target)
         if not target:
             return
-        for n, (pr, _) in pull_many(self.repository, numbers).items():
+        sources = pull_many(self.repository, numbers)
+        # Fetch every head that may need bringing up to date in one round trip; the per-PR fetch
+        # below then finds them here. If this fails, each PR still fetches (and reports) its own.
+        heads = [h for n in numbers if (pr := (sources.get(n) or (None,))[0]) and len(h := pr.get("headRefOid") or "") == 40]
+        if len(heads) > 1:
+            try:
+                self.fetch_commits([target, *heads])
+            except (RuntimeError, Ineligible, subprocess.CalledProcessError):
+                pass
+        for n, (pr, _) in sources.items():
             head = (pr or {}).get("headRefOid") or ""
             status = pr and trusted_status(self.repository, pr, head, self.context)
             if (
