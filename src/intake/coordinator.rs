@@ -1526,7 +1526,11 @@ pub(super) static PUSHES: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// What lit has changed or waited through so far: a read is reused only while this is the same.
 pub(super) fn generation() -> guard::Generation {
     use std::sync::atomic::Ordering::SeqCst;
-    (crate::github::writes(), PAUSES.load(SeqCst), PUSHES.load(SeqCst))
+    (
+        crate::github::writes(),
+        PAUSES.load(SeqCst),
+        PUSHES.load(SeqCst),
+    )
 }
 
 fn pause(seconds: u64) {
