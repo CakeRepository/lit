@@ -497,7 +497,9 @@ mod tests {
             seen: Default::default(),
         };
         let pr = object([("number", Value::Number("7".into()))]);
-        let read: Pulled = [(7, (pr.clone(), Some("a".repeat(40))))].into_iter().collect();
+        let read: Pulled = [(7, (pr.clone(), Some("a".repeat(40))))]
+            .into_iter()
+            .collect();
         *src.seen.borrow_mut() = Some((super::super::coordinator::generation(), read.clone()));
         assert_eq!(src.pull_many(&[7]).unwrap(), read);
         // A PR not read yet, and a read that must be fresh, go to GitHub (unreachable here).
