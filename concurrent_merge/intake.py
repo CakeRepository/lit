@@ -1104,6 +1104,73 @@ class Intake:
             return None
         return self.land(refs, lock, record)
 
+    def overtake(self, refs, lock, record):
+        """Land a ready PR ahead of the batch in flight when nothing is left to test for it.
+
+        Its head already holds the branch's tip and passed the direct-landing status, so the
+        branch fast-forwards to the exact commit that was tested. The batch in flight was built on
+        the old tip and can no longer land as tested; the same push recollects it on the new one.
+        A batch that holds a protected merge-queue group is not overtaken, nor one isolating a
+        suspect group: ready PRs already fly beside that in the parallel lane. True when it landed."""
+        context = self.direct_context
+        if (not context or "closing" in record or record.get("isolating") or "successor_of" in record
+                or record.get("individual")):
+            return False
+        target = refs.get(self.target)
+        if not target:
+            return False
+        aboard = {n for n, _ in record["members"]}
+        waiting = self.pinned_ready(refs, aboard)
+        if not waiting:
+            return False
+        self.fetch_commits([target, *(h for _, h in waiting)])
+        ahead = [(n, h) for n, h in waiting
+                 if self.repo.run("merge-base", "--is-ancestor", target, h, check=False).returncode == 0]
+        if not ahead:
+            return False
+        sources = pull_many(self.repository, [n for n, _ in ahead])
+        found = None
+        for n, h in ahead:
+            pr, pin = sources.get(n, (None, None))
+            if pr is None or pin != h:
+                continue
+            try:
+                if eligibility(self.repository, self.branch, pr, h, self.context):
+                    continue
+            except (KeyError, TypeError, ValueError):
+                continue
+            status = trusted_status(self.repository, pr, h, context)
+            if status and status.get("state") == "SUCCESS":
+                found = (n, h, status.get("createdAt"))
+                break
+        if not found:
+            return False
+        n, h, green = found
+        tip = record["tip"][:12]
+        batch = self.holds_group(record)
+        if batch:
+            print(f"#{n} passed its {context} on {self.branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)
+            return False
+        closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", [])))
+        edits = [(pin_ref(n), h, ""), (self.target, target, h), (self.active, lock, self.record(closing, lock))]
+        try:
+            self.push(edits)
+        except RuntimeError as error:
+            print(f"#{n} waits for batch {tip}: {self.branch} refused lit's push: {refusal(str(error))}", flush=True)
+            return False
+        end = now()
+        branch = self.branch
+        print(f"Landed #{n} directly on {branch} ahead of batch {tip}: its {context} passed on {h[:12]}, which already holds {branch}'s tip, so {branch} moved to the exact commit that was tested.", flush=True)
+        try:
+            t = int((datetime.fromisoformat(end) - datetime.fromisoformat(green)).total_seconds())
+            if t >= 0:
+                print(f"Source #{n} checks-to-main: {t}s", flush=True)
+        except (TypeError, ValueError):
+            pass
+        print(f"Batch {tip} was built on the old {branch}; recollecting it.", flush=True)
+        self.landed_notes(f"#{n}", dict(members=[[n, h]]), end)
+        return True
+
     def land(self, refs, lock, record):
         """Push the batch tip to the target in the same atomic push that closes the batch."""
         members, short = record["members"], record["tip"][:12]
@@ -1676,6 +1743,8 @@ class Intake:
                 finally:
                     self.peer = None
                 if not advanced:
+                    if not companion and self.overtake(refs, lock, record):
+                        continue
                     if not companion and record.get("isolating"):
                         try:
                             if self.start_parallel(refs, lock, record, parallel):

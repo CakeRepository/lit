@@ -1334,6 +1334,9 @@ impl Intake<'_> {
                 let advanced = self.advance(&refs, lock, &row);
                 *self.peer.borrow_mut() = None;
                 if !advanced? {
+                    if companion.is_none() && self.overtake(&refs, lock, &row)? {
+                        continue;
+                    }
                     if companion.is_none()
                         && row.get("isolating").is_some_and(Value::truthy)
                         && match self.start_parallel(&refs, lock, &row, &parallel) {
