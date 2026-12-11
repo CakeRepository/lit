@@ -1,10 +1,24 @@
 import pathlib
+import re
 import unittest
 
 ACTIONS = pathlib.Path(__file__).resolve().parent.parent / "actions"
 
 
 class ActionTests(unittest.TestCase):
+    def test_batcher_example_keeps_the_key_in_a_dedicated_job_with_pinned_actions(self):
+        readme = (ACTIONS.parent / "README.md").read_text(encoding="utf-8")
+        examples = re.findall(r"^```yaml\n(.*?)^```", readme, re.MULTILINE | re.DOTALL)
+        workflow, = [text for text in examples if "LIT_APP_PRIVATE_KEY" in text]
+        self.assertIn("\npermissions: {}\n", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("\n    environment:\n      name: lit-batcher\n", workflow)
+        self.assertNotIn("run:", workflow.split("\njobs:\n", 1)[1])
+        actions = re.findall(r"\buses:\s*(\S+)", workflow)
+        self.assertEqual(len(actions), 2)
+        self.assertRegex(actions[0], r"^actions/create-github-app-token@[0-9a-f]{40}$")
+        self.assertRegex(actions[1], r"^CakeRepository/lit/actions/batcher@[0-9a-f]{40}$")
+
     def test_actions_find_lit_inside_container_jobs(self):
         # In a job that runs in a container, github.action_path is the runner host's path,
         # which the container can't see. GITHUB_ACTION_PATH is mapped into the container.

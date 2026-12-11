@@ -161,28 +161,39 @@ A PR is ready when it carries the label (default `lit-ready`), comes from a bran
 lit intake OWNER/REPO --context "CI / tests" tick --label lit-ready
 ```
 
-`tick` never sleeps: it returns while GitHub checks a batch, and the next call carries on. Run it on a schedule and when the required check finishes. The `actions/batcher` action does this in a GitHub workflow:
+`tick` returns while GitHub checks a batch, and the next call carries on. Run it on a schedule and when the required check finishes.
+
+Before enabling the batcher, create a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) named `lit-batcher`. Allow only the protected `main` branch and no tags. Store `LIT_APP_PRIVATE_KEY` only in that environment. Remove any repository copy and exclude this repository from access to any organization copy. A workflow on another branch can request a repository secret even if it never calls lit. Set `LIT_APP_CLIENT_ID` in the same environment. If your plan lacks these controls, keep the key in a trusted external coordinator.
+
+Protect changes to the coordinator on `main`. Keep the job on a clean runner, pin both actions to reviewed commits and never run PR code or restore PR-controlled caches or artifacts here. The [workflow_run event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run) only wakes the coordinator. The token action defaults to the current repository. `permissions: {}` limits the built-in token separately from the App token.
 
 ```yaml
 on:
   schedule: [{cron: "*/5 * * * *"}]
   workflow_run: {workflows: ["CI"], types: [completed]}
   workflow_dispatch:
+permissions: {}
 concurrency: {group: lit-batcher, cancel-in-progress: false}
 jobs:
   batch:
+    if: github.ref == 'refs/heads/main'
+    environment:
+      name: lit-batcher
+      deployment: false
     runs-on: ubuntu-latest
     steps:
       - id: app
-        uses: actions/create-github-app-token@v3  # pin a commit SHA
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
         with:
           client-id: ${{ secrets.LIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.LIT_APP_PRIVATE_KEY }}
-      - uses: CakeRepository/lit/actions/batcher@main  # pin a commit SHA
+      - uses: CakeRepository/lit/actions/batcher@89e091699f325750d6af19b8c1d40adee7d8fbeb  # installs lit v0.1.14
         with:
           token: ${{ steps.app.outputs.token }}
           context: CI / tests
 ```
+
+On GitHub.com, [`deployment: false`](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments) keeps scheduled passes out of the deployment history. Omit it on hosts that lack this option or when using custom deployment protection rules. The branch restriction must be enforced in the environment settings. The job condition alone cannot protect the key from a different workflow.
 
 When the pinned sources still need combined validation, the batcher opens their PR ready for checks. A pending optional full-suite result on a source sends the batch down this path immediately. Repositories that validate on PR events should handle `opened` as well as `ready_for_review`. Converting a batch to draft pauses admission.
 
