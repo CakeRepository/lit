@@ -24,9 +24,16 @@ pub struct Receipt {
 }
 
 impl Receipt {
-    pub fn read(path: &Path) -> Result<Self, String> {
+    fn read_row(path: &Path) -> Result<Value, String> {
         let raw = files::read(path)?;
-        let row = json::parse(std::str::from_utf8(&raw).map_err(|e| e.to_string())?)?;
+        json::parse(std::str::from_utf8(&raw).map_err(|e| e.to_string())?)
+    }
+
+    pub fn read(path: &Path) -> Result<Self, String> {
+        Self::from_row(&Self::read_row(path)?)
+    }
+
+    fn from_row(row: &Value) -> Result<Self, String> {
         let snapshot = row.field("snapshot")?.clone();
         let final_oid = row.field("final")?.string()?.to_owned();
         let tested: BTreeSet<_> = row
@@ -110,28 +117,14 @@ pub fn command(args: &[String]) -> i32 {
 fn land(arguments: &[String]) -> Result<String, String> {
     let split = arguments.iter().position(|arg| arg == "--recheck");
     let (path, git_dir) = inputs(&arguments[..split.unwrap_or(arguments.len())])?;
-    let mut recheck = split.map(|i| &arguments[i + 1..]);
-    let mut receipt = Receipt::read(path)?;
+    // Derive the mode, trusted command comparison and tested commit from one read.
+    let row = Receipt::read_row(path)?;
+    let mut receipt = Receipt::from_row(&row)?;
     let repo = Repo::new(git_dir)?;
     receipt.verify(&repo, path)?;
-    if let Some(command) = recheck {
-        let raw = files::read(path)?;
-        let row = json::parse(std::str::from_utf8(&raw).map_err(|e| e.to_string())?)?;
-        let expected = row
-            .field("command")?
-            .array()?
-            .iter()
-            .map(Value::string)
-            .collect::<Result<Vec<_>, _>>()?;
-        if command.is_empty()
-            || !expected
-                .iter()
-                .copied()
-                .eq(command.iter().map(String::as_str))
-        {
-            return Err("Supply the same trusted validation command used by run".into());
-        }
-    }
+    let mut recheck = split
+        .map(|i| crate::run::Validation::for_recheck(&row, &arguments[i + 1..]))
+        .transpose()?;
     let client = Client::new();
     let mut push_raced = false;
     loop {

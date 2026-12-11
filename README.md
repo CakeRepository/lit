@@ -105,6 +105,22 @@ lit hands a failure or a conflict back to the change's author, which is its GitH
 
 Each test runs in a fresh detached checkout. The test command owns its suite and runs with the runner's permissions. Exit 0 accepts that exact candidate. Exit 1 triggers bisection. Other exit codes stop the operation as an infrastructure error. When a half passes, the engine tests the next half on top of it. This catches changes that pass alone and fail together. A failed singleton goes back to its author with the base on which it failed. The batch receipt lists the passing subset, and its sibling `attempts.json` records every candidate, assembly method, held PR, and failure.
 
+### Test every first-parent commit
+
+Use `--check-prefixes` when you may need to deploy, bisect or restore an intermediate commit. A passing batch tip can hide a broken intermediate step. For example, one PR might call an API that a later PR adds.
+
+```sh
+lit run queue.json --repo batch.git --state batch-state --check-prefixes --test ./run-full-suite
+```
+
+lit tries one PR at a time in dependency order. Each new first-parent commit must pass the command before lit builds on it. After the first pass, lit tries each held PR once more if the passing tip has moved since that PR's attempt. In the example, the API addition can pass first and the caller can then pass on top. This can reorder independent PRs. A stacked child still waits for its parent.
+
+For N changes, the command runs at most 2N times. The search is bounded. It can leave a change out even when another order would work. If two changes pass only as a pair, neither gets a passing first step. As usual, exit 1 from lit means the receipt covers a subset, and a test infrastructure error stops the batch without a receipt.
+
+The passing candidates in `attempts.json` give the exact first-parent sequence after the base. A failed attempt that lit retries records `deferred` in place of `returned`. A prefix receipt stores the test command as `prefix_command` so older binaries refuse `land --recheck` on it. With this version, supply the same trusted command to `land --recheck` and lit checks each step again if the base advances. With `--components`, the guarantee applies to each receipt separately. Without `--check-prefixes`, lit keeps the usual batch and bisection behavior.
+
+The guarantee covers the commits lit adds along the first-parent chain and the checks your command performs. Side parents, the starting base, arbitrary reversions and later history rewrites are outside it. Test commands still run with the runner's permissions. Use a trusted validator outside the checkout for sensitive invariants and keep credentials out of jobs that run untrusted code.
+
 ## Parallel assembly on one runner
 
 During bisection, lit reuses a failure if it reconstructs the exact same commit in the same run. The receipt records each such decision as `known-failure`. Every accepted subset still has a passing check on its own commit.

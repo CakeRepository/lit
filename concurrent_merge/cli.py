@@ -370,15 +370,14 @@ def test_snapshot(args):
         return run_test(repo, oid, args.test, directory)
 
     try:
-        final, passed = engine.batch(snapshot["base"], changes, test)
+        final, passed = engine.batch(snapshot["base"], changes, test, check_prefixes=args.check_prefixes)
     finally:
         write_json(directory / "attempts.json", engine.history)
     if passed:
         repo.run("update-ref", "refs/concurrent-merge/tested/" + directory.name, final)
-    write_json(
-        receipt,
-        dict(snapshot=snapshot, final=final, tested=sorted(passed), command=args.test),
-    )
+    result = dict(snapshot=snapshot, final=final, tested=sorted(passed))
+    result["prefix_command" if args.check_prefixes else "command"] = args.test
+    write_json(receipt, result)
     if args.shadow_store:
         write_shadow(repo, snapshot, args.shadow_store, args.shadow_job, directory, args.shadow_proofs,
                      args.shadow_discover, args.shadow_strip)
@@ -845,6 +844,10 @@ def main():
     preview.add_argument("--out", type=Path, required=True)
     run = cmds.add_parser("run", help="Build and test a queue snapshot locally")
     run.add_argument("snapshot", type=Path)
+    run.add_argument(
+        "--check-prefixes", action="store_true",
+        help="Test each new first-parent commit before extending it. Retry held PRs once if the passing tip changes.",
+    )
     run.add_argument(
         "--jobs",
         type=int,

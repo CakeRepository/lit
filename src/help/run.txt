@@ -1,4 +1,4 @@
-usage: concurrent-merge run [-h] [--jobs JOBS] [--shadow-store SHADOW_STORE]
+usage: concurrent-merge run [-h] [--jobs JOBS] [--check-prefixes] [--shadow-store SHADOW_STORE]
                             [--shadow-job SHADOW_JOB]
                             [--shadow-proofs SHADOW_PROOFS]
                             [--shadow-discover GLOB]
@@ -13,6 +13,8 @@ options:
   -h, --help            show this help message and exit
   --jobs JOBS           Concurrent Git and structural comparison workers on
                         this runner (default: up to 8)
+  --check-prefixes      Test each new first-parent commit before extending it.
+                        Retry held PRs once if the passing tip changes.
   --components          Test independent Frontier components against the same base and
                         print one normal receipt per component. Requires a shadow
                         store and job. The test command validates each candidate.

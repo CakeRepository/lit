@@ -157,6 +157,160 @@ def pending(attempts):
     return {p["number"] for a in attempts for p in a.get("pending", ())}
 
 
+class PrefixValidation(unittest.TestCase):
+    """Exercise the same CLI and first-parent history in Python and Rust."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.s = Scenario(self.tmp.name)
+        self.addCleanup(self.s.close)
+        self.flags = ["run", "queue.json", "--repo", "batch.git", "--state", "state"]
+
+    def submit(self, *names):
+        for number, name in enumerate(names, 1):
+            self.s.pr(number, "writer", lambda: self.s.write(name, name))
+        self.s.collect(*range(1, len(names) + 1))
+
+    def check(self, expression, code=0):
+        command = ["python3", "-B", "-c",
+                   "from pathlib import Path; present = lambda p: Path(p).exists(); "
+                   f"raise SystemExit({expression})"]
+        args = [*self.flags, "--check-prefixes", "--test", *command]
+        done = self.s.lit(*args, ok=(code,))
+        path = Path(done.stdout.strip())
+        result = json.loads(path.read_text())
+        self.assertNotIn("command", result)
+        self.assertEqual(result["prefix_command"], command)
+        attempts = json.loads(path.with_name("attempts.json").read_text())
+        passed = [a for a in attempts if a["result"] == "pass"]
+        commits = git(self.s.root / "batch.git", "rev-list", "--reverse", "--first-parent",
+                      self.s.base + ".." + result["final"]).splitlines()
+        self.assertEqual(commits, [a["candidate"] for a in passed])
+        self.assertEqual(sorted(a["members"][0] for a in passed), result["tested"])
+        for attempt in passed:
+            self.assertEqual(len(attempt["members"]), 1)
+            self.assertTrue(path.with_name(attempt["candidate"] + ".log").is_file())
+        return path, result, attempts
+
+    def test_later_repair_preserves_the_tree_and_avoids_a_bad_prefix(self):
+        s = self.s
+        self.submit("source", "route", "display", "filter")
+        hazard = "all(map(present, ['source', 'route', 'display'])) and not present('filter')"
+        path, result, attempts = self.check(hazard)
+        self.assertEqual([a["members"] for a in attempts], [[1], [2], [3], [4], [3]])
+        self.assertEqual(attempts[2]["result"], "fail")
+        self.assertEqual(attempts[2]["deferred"]["number"], 3)
+        self.assertEqual(returned(attempts), {})
+        self.assertEqual(result["tested"], [1, 2, 3, 4])
+        command = result["prefix_command"]
+        plain = s.lit(*self.flags, "--test", *command)
+        other = json.loads(Path(plain.stdout.strip()).read_text())
+        self.assertNotIn("prefix_command", other)
+        self.assertEqual(other["command"], command)
+        repo = s.root / "batch.git"
+        self.assertEqual(git(repo, "rev-parse", result["final"] + "^{tree}"),
+                         git(repo, "rev-parse", other["final"] + "^{tree}"))
+        self.assertIn("display", git(repo, "ls-tree", "--name-only", other["final"] + "^").splitlines())
+        self.assertNotIn("filter", git(repo, "ls-tree", "--name-only", other["final"] + "^").splitlines())
+        if os.environ.get("LIT_BIN"):
+            parity = s.lit("parity", *self.flags, "--check-prefixes", "--test", *command)
+            self.assertIn("matches between Python and Rust (exit 0)", parity.stdout)
+        s.lit("land", str(path), "--repo", "batch.git")
+        self.assertEqual(s.remote_main(), result["final"])
+
+    def test_no_safe_first_step_never_tests_the_pair(self):
+        self.submit("left", "right")
+        path, result, attempts = self.check("present('left') != present('right')", code=1)
+        self.assertEqual(result["tested"], [])
+        self.assertEqual(result["final"], self.s.base)
+        self.assertEqual([a["members"] for a in attempts], [[1], [2]])
+        self.assertEqual(returned(attempts), {1: self.s.base, 2: self.s.base})
+        self.s.lit("land", str(path), "--repo", "batch.git", ok=(2,))
+        self.assertEqual(self.s.remote_main(), self.s.base)
+
+    def test_stacked_child_waits_for_retried_parent(self):
+        s = self.s
+        s.pr(1, "writer", lambda: s.write("parent", "parent"))
+        s.write("child", "child")
+        git(s.work, "add", "child")
+        git(s.work, "commit", "-qm", "stacked")
+        s.gh.open_pull(2, "writer", s.work, "HEAD")
+        s.pr(3, "writer", lambda: s.write("repair", "repair"))
+        s.pr(4, "writer", lambda: s.write("always-bad", "bad"))
+        s.collect(1, 2, 3, 4)
+        _, result, attempts = self.check(
+            "present('always-bad') or (present('parent') and not present('repair'))", code=1)
+        self.assertEqual(result["tested"], [1, 2, 3])
+        self.assertEqual(pending(attempts), {2})
+        self.assertEqual([a["members"] for a in attempts if a["result"] == "pass"], [[3], [1], [2]])
+        self.assertEqual(returned(attempts).keys(), {4})
+        self.assertEqual(sum(a["members"] == [4] for a in attempts), 2)
+
+    def test_interrupted_retry_produces_no_receipt(self):
+        self.submit("first", "other")
+        command = ("from pathlib import Path; "
+                   "raise SystemExit(1 + int(Path('other').exists()) if Path('first').exists() else 0)")
+        self.s.lit(*self.flags, "--check-prefixes", "--test", "python3", "-c", command, ok=(2,))
+        history, = (self.s.root / "state/runs").glob("*/attempts.json")
+        self.assertEqual([a["result"] for a in json.loads(history.read_text())],
+                         ["fail", "pass", "interrupted"])
+        self.assertFalse(history.with_name("result.json").exists())
+        self.assertFalse(git(self.s.root / "batch.git", "for-each-ref", "refs/concurrent-merge/tested"))
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native component runner")
+    def test_component_receipts_each_keep_the_validation_mode(self):
+        self.submit("left", "right")
+        done = self.s.lit(*self.flags, "--components", "--shadow-store", "empty", "--shadow-job",
+                          "suite", "--check-prefixes", *TEST)
+        rows = [json.loads(Path(path).read_text()) for path in done.stdout.splitlines()]
+        self.assertEqual([r["tested"] for r in rows], [[1], [2]])
+        for row in rows:
+            self.assertEqual(row["prefix_command"], TEST[1:])
+            self.assertNotIn("command", row)
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native race recovery")
+    def test_recheck_reorders_on_a_new_base_and_preserves_mode(self):
+        s = self.s
+        self.submit("uses-api", "adds-api")
+        path, result, _ = self.check(
+            "present('new-base') and present('uses-api') and not present('adds-api')")
+        git(s.work, "checkout", "-q", "main")
+        s.write("new-base", "moved")
+        git(s.work, "add", "new-base")
+        git(s.work, "commit", "-qm", "move")
+        git(s.work, "push", "-q", str(s.gh.remote), "main")
+        before = s.remote_main()
+        args = ["land", str(path), "--repo", "batch.git", "--recheck", *result["prefix_command"]]
+        path.write_text(json.dumps(dict(result, command=result["prefix_command"])))
+        self.assertIn("exactly one", s.lit(*args, ok=(2,)).stderr)
+        self.assertEqual(s.remote_main(), before)
+        path.write_text(json.dumps(result))
+        s.lit(*args)
+        landed = s.remote_main()
+        self.assertEqual(git(s.gh.remote, "rev-parse", landed + "~2"), before)
+        self.assertEqual(git(s.gh.remote, "rev-parse", landed + "^1^2"), s.heads[2])
+        self.assertEqual(git(s.gh.remote, "rev-parse", landed + "^2"), s.heads[1])
+        retry, = [p for p in (s.root / "state/runs").glob("*/result.json") if p != path]
+        self.assertEqual(json.loads(retry.read_text())["prefix_command"], result["prefix_command"])
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native race recovery")
+    def test_recheck_refuses_a_green_tip_that_needs_an_untested_prefix(self):
+        s = self.s
+        self.submit("left", "right")
+        path, result, _ = self.check("present('new-base') and present('left') != present('right')")
+        git(s.work, "checkout", "-q", "main")
+        s.write("new-base", "moved")
+        git(s.work, "add", "new-base")
+        git(s.work, "commit", "-qm", "move")
+        git(s.work, "push", "-q", str(s.gh.remote), "main")
+        before = s.remote_main()
+        args = ["land", str(path), "--repo", "batch.git", "--recheck"]
+        self.assertIn("same trusted", s.lit(*args, "true", ok=(2,)).stderr)
+        self.assertIn("did not pass", s.lit(*args, *result["prefix_command"], ok=(2,)).stderr)
+        self.assertEqual(s.remote_main(), before)
+
+
 class EndToEnd(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

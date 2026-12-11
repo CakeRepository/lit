@@ -200,6 +200,35 @@ pub(crate) fn assemble(
 }
 
 impl Batch<'_> {
+    /// Build the first-parent chain one tested edge at a time. A later PR can
+    /// make an earlier one pass, so give held changes one more turn on a new
+    /// base. Keeping the original order in each pass also respects stacked PRs.
+    fn check_prefixes(&mut self, changes: &[Change]) -> Result<()> {
+        let mut held = Vec::new();
+        for change in changes {
+            let index = self.history.len();
+            self.attempt(std::slice::from_ref(change))?;
+            if !self.accepted.contains(&change.number) {
+                held.push((index, change));
+            }
+        }
+        for (index, change) in held {
+            let record = &mut self.history[index];
+            if record.field("base")?.string()? == self.tip {
+                continue;
+            }
+            // A failed attempt stays in the audit trail. Only the last
+            // failure for a change may tell its author to take it back.
+            if let Value::Object(row) = record {
+                if let Some(reason) = row.remove("returned") {
+                    row.insert("deferred".into(), reason);
+                }
+            }
+            self.attempt(std::slice::from_ref(change))?;
+        }
+        Ok(())
+    }
+
     fn attempt(&mut self, group: &[Change]) -> Result<()> {
         let Assembly {
             tip: ours,
@@ -315,7 +344,7 @@ fn execute(argv: &[String]) -> Result<i32> {
             "--shadow-proofs",
             "--shadow-strip",
         ],
-        &["--components"],
+        &["--components", "--check-prefixes"],
         &["--shadow-discover"],
     )
     .map_err(argument_error)?;
@@ -373,6 +402,10 @@ fn execute(argv: &[String]) -> Result<i32> {
     let base = snapshot.field("base")?.string()?;
     let changes = changes::ordered(&repo, base, snapshot.field("changes")?.array()?)?;
     let stamp = timestamp()?;
+    let validation = Validation {
+        command: &test,
+        check_prefixes: args.has("--check-prefixes"),
+    };
     if args.has("--components") {
         let options = crate::footprint::shadow::Options {
             store: Path::new(args.required("--shadow-store")?),
@@ -387,13 +420,13 @@ fn execute(argv: &[String]) -> Result<i32> {
         for group in groups {
             let members = group.iter().map(|c| c.number).collect();
             let part = components::subset(&snapshot, &members)?;
-            let (receipt, all) = test_batch(&repo, state, &part, &group, jobs, stamp, &test)?;
+            let (receipt, all) = test_batch(&repo, state, &part, &group, jobs, stamp, validation)?;
             println!("{}", receipt.display());
             complete &= all;
         }
         return Ok(i32::from(!complete));
     }
-    let (receipt, all) = test_batch(&repo, state, &snapshot, &changes, jobs, stamp, &test)?;
+    let (receipt, all) = test_batch(&repo, state, &snapshot, &changes, jobs, stamp, validation)?;
     shadow(&repo, snapshot_path, &args, receipt.parent().unwrap())?;
     println!("{}", receipt.display());
     Ok(i32::from(!all))
@@ -414,12 +447,56 @@ fn timestamp() -> Result<i64> {
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Validation<'a> {
+    command: &'a [String],
+    check_prefixes: bool,
+}
+
+impl<'a> Validation<'a> {
+    // Older land --recheck requires "command". Keep a distinct key so an
+    // older binary cannot silently revalidate only the tip on a new base.
+    fn receipt_field(self) -> (&'static str, Value) {
+        let key = if self.check_prefixes {
+            "prefix_command"
+        } else {
+            "command"
+        };
+        (
+            key,
+            Value::Array(self.command.iter().cloned().map(Value::String).collect()),
+        )
+    }
+
+    pub(crate) fn for_recheck(row: &Value, command: &'a [String]) -> Result<Self> {
+        let (expected, check_prefixes) = match (row.get("command"), row.get("prefix_command")) {
+            (Some(cmd), None) => (cmd, false),
+            (None, Some(cmd)) => (cmd, true),
+            _ => return Err("Expected exactly one validation command in the receipt".into()),
+        };
+        let expected = expected.array()?;
+        if command.is_empty()
+            || expected.len() != command.len()
+            || expected
+                .iter()
+                .zip(command)
+                .any(|(v, arg)| v.string().ok() != Some(arg))
+        {
+            return Err("Supply the same trusted validation command used by run".into());
+        }
+        Ok(Self {
+            command,
+            check_prefixes,
+        })
+    }
+}
+
 pub(crate) fn recheck(
     repo: &Repo,
     receipt: &Path,
     live: &Value,
     members: &BTreeSet<u64>,
-    command: &[String],
+    validation: Validation<'_>,
 ) -> Result<PathBuf> {
     let receipt = receipt.canonicalize().map_err(|e| e.to_string())?;
     let runs = receipt
@@ -434,7 +511,15 @@ pub(crate) fn recheck(
         snapshot.field("base")?.string()?,
         snapshot.field("changes")?.array()?,
     )?;
-    let (path, all) = test_batch(repo, state, &snapshot, &changes, 1, timestamp()?, command)?;
+    let (path, all) = test_batch(
+        repo,
+        state,
+        &snapshot,
+        &changes,
+        1,
+        timestamp()?,
+        validation,
+    )?;
     if !all || changes.len() != members.len() {
         return Err(format!(
             "Component did not pass on the new base; see {}",
@@ -451,7 +536,7 @@ fn test_batch(
     changes: &[Change],
     jobs: usize,
     stamp: i64,
-    test: &[String],
+    validation: Validation<'_>,
 ) -> Result<(PathBuf, bool)> {
     let base = snapshot.field("base")?.string()?;
     let runs = state.join("runs");
@@ -468,7 +553,7 @@ fn test_batch(
             hinted: BTreeSet::new(),
         },
         directory: &directory,
-        test,
+        test: validation.command,
         stamp,
         tip: base.into(),
         accepted: BTreeSet::new(),
@@ -476,7 +561,11 @@ fn test_batch(
         owners: BTreeMap::new(),
         history: Vec::new(),
     };
-    let tested = batch.attempt(changes);
+    let tested = if validation.check_prefixes {
+        batch.check_prefixes(changes)
+    } else {
+        batch.attempt(changes)
+    };
     merge::write_json(
         &directory.join("attempts.json"),
         &Value::Array(batch.history),
@@ -500,10 +589,7 @@ fn test_batch(
         ("snapshot", snapshot.clone()),
         ("final", Value::String(batch.tip)),
         ("tested", numbers(&batch.accepted)),
-        (
-            "command",
-            Value::Array(test.iter().cloned().map(Value::String).collect()),
-        ),
+        validation.receipt_field(),
     ]);
     merge::write_json(&directory.join("result.json"), &result)?;
     Ok((
