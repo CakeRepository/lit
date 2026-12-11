@@ -521,7 +521,12 @@ impl Normalizer<'_> {
         };
         if info.is_dir() {
             if is_git_dir(path) {
-                files.insert(format!("{rel}/(refs)"), self.text(&git_refs(path)?));
+                // Git orders by the random ref names. Compare the full
+                // name/OID pairs in order *after* normalizing batch IDs.
+                let refs = self.text(&git_refs(path)?);
+                let mut lines: Vec<_> = refs.lines().collect();
+                lines.sort_unstable();
+                files.insert(format!("{rel}/(refs)"), lines.join("\n"));
                 if path.join("lit-state").is_dir() {
                     self.visit(&path.join("lit-state"), &child("lit-state"), files)?;
                 }
@@ -758,6 +763,27 @@ mod tests {
             d.len() == 1 && d[0].contains("repo.git/(refs) differs"),
             "{d:?}"
         );
+    }
+
+    #[test]
+    fn normalizes_tested_refs_before_sorting_them() {
+        let script = r#"set -e
+            git init -q --bare repo.git
+            export GIT_DIR=repo.git
+            first=batch-aaaaaaaa
+            second=batch-mmmmmmmm
+            if [ "$(basename "$PWD")" = rust ]; then first=batch-zzzzzzzz; fi
+            mkdir -p "runs/$first" "runs/$second"
+            touch -t 202601010000 "runs/$first"
+            touch -t 202601020000 "runs/$second"
+            git update-ref "refs/concurrent-merge/tested/$first" "$(echo one | git hash-object -w --stdin)"
+            git update-ref "refs/concurrent-merge/tested/$second" "$(echo two | git hash-object -w --stdin)""#;
+        let same = done(run_sh(script, |_| {}));
+        assert!(same.is_empty(), "{same:?}");
+        let swapped = format!("{script}\nif [ \"$(basename \"$PWD\")\" = rust ]; then touch -t 202601030000 \"runs/$first\"; fi");
+        let different = done(run_sh(&swapped, |_| {}));
+        assert_eq!(different.len(), 1);
+        assert!(different[0].contains("repo.git/(refs) differs"));
     }
 
     #[test]
