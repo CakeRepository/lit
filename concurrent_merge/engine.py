@@ -433,8 +433,8 @@ class Engine:
         )
         write_json(self.vote_path(key, author), dict(author=author, blob=blob))
 
-    def batch(self, base, changes, test, accepted=()):
-        """Split on test failure. The right half always starts from the last passing commit."""
+    def batch(self, base, changes, test, accepted=(), *, check_prefixes=False):
+        """Bisect failures by default, or validate every first-parent step."""
         final = base
         accepted = set(accepted)
         # Rebuilding a prefix during this split must reproduce its commit IDs
@@ -540,7 +540,20 @@ class Engine:
                     "tested_on": entry["base"],
                 }
 
-        attempt(changes)
+        if check_prefixes:
+            held = []
+            for change in changes:
+                attempt([change])
+                if change["number"] not in accepted:
+                    held.append((self.history[-1], change))
+            for entry, change in held:
+                if entry["base"] == final:
+                    continue
+                if "returned" in entry:
+                    entry["deferred"] = entry.pop("returned")
+                attempt([change])
+        else:
+            attempt(changes)
         return final, accepted
 
 
