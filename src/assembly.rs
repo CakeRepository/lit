@@ -15,7 +15,7 @@ struct Topic<'a> {
     message: &'a str,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Edit {
     path: Vec<u8>,
     mode: String,
@@ -252,6 +252,48 @@ fn disjoint(repo: &Repo, base: &str, topics: &[Topic<'_>], jobs: usize) -> Resul
     Ok(Some(deltas))
 }
 
+/// Prove the file rule for an existing batch, including one resumed from the ledger.
+/// Disjoint checks the fork, target drift and path collisions. Comparing the union
+/// to the tip checks every mode and blob and rules out any extra edits. If either
+/// delta isn't supported the caller still has the general three-way comparison.
+pub fn matches_disjoint<'a>(
+    repo: &Repo,
+    base: &str,
+    tip: &str,
+    heads: impl Iterator<Item = &'a str>,
+) -> Result<bool> {
+    let topics: Vec<_> = heads
+        .map(|head| Topic {
+            head,
+            patch_base: None,
+            message: "",
+        })
+        .collect();
+    let Some(deltas) = disjoint(repo, base, &topics, 1)? else {
+        return Ok(false);
+    };
+    let batch = Topic {
+        head: tip,
+        patch_base: Some(base),
+        message: "",
+    };
+    let Some(combined) = delta_chunk(
+        repo,
+        &[batch],
+        &BTreeMap::from([(tip, base.to_owned())]),
+        &BTreeMap::new(),
+    )?
+    else {
+        return Ok(false);
+    };
+    let sorted = |paths: Deltas| {
+        let mut edits: Vec<_> = paths.into_values().flatten().collect();
+        edits.sort_unstable();
+        edits
+    };
+    Ok(sorted(deltas) == sorted(combined))
+}
+
 fn chain(
     repo: &Repo,
     base: &str,
@@ -381,5 +423,66 @@ pub fn command(repo: &str) -> i32 {
             eprintln!("lit: {error}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn direct_batch_must_match_the_exact_union_of_disjoint_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::new(dir.path()).unwrap();
+        repo.text(&["init", "--bare", "-q"], None).unwrap();
+        let tree = |entries: &str| repo.text(&["mktree"], Some(entries.as_bytes())).unwrap();
+        let base = repo
+            .text(
+                &[
+                    "-c",
+                    "user.name=lit",
+                    "-c",
+                    "user.email=test@localhost",
+                    "commit-tree",
+                    &tree(""),
+                    "-m",
+                    "base",
+                ],
+                None,
+            )
+            .unwrap();
+        let commit = |entries: &str| {
+            repo.commit(&tree(entries), &base, &base, "test", 1700000000)
+                .unwrap()
+        };
+        let blob = repo
+            .text(&["hash-object", "-w", "--stdin"], Some(b"content"))
+            .unwrap();
+        let a = format!("100644 blob {blob}\ta\n");
+        let b = format!("100755 blob {blob}\tb\n");
+        let other = format!("100644 blob {blob}\tc\n");
+        let first = commit(&a);
+        let second = commit(&b);
+        let matches = |entries: &str| {
+            matches_disjoint(
+                &repo,
+                &base,
+                &commit(entries),
+                [second.as_str(), first.as_str()].into_iter(),
+            )
+            .unwrap()
+        };
+        assert!(matches(&format!("{a}{b}")));
+        assert!(!matches(&a));
+        assert!(!matches(&format!("{a}{b}{other}")));
+        assert!(!matches(&format!("{a}{b}").replace("100755", "100644")));
+        let both = commit(&format!("{a}{b}"));
+        assert!(!matches_disjoint(
+            &repo,
+            &base,
+            &both,
+            [first.as_str(), both.as_str()].into_iter()
+        )
+        .unwrap());
     }
 }

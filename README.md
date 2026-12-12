@@ -167,6 +167,10 @@ lit land batch-state/runs/BATCH/result.json --repo batch.git
 
 `land` checks the retained tested ref, verifies ancestry, rereads queue membership and exact PR heads, and uses a lease on the original target SHA for one push. GitHub applies the repository's branch rules. The lease atomically guards the target ref. Use `propose` when a repository requires GitHub's own merge-queue transaction.
 
+For a selection by label or review count, the binary rechecks the tested PRs. With `--prs`, every explicitly named PR in the receipt still has to meet the selection rules. GraphQL reads up to 25 of these PRs per request. REST reads a single PR by number and filters larger lists before requesting reviews. Merge-queue receipts still read the full queue.
+
+To measure the time from a tested receipt to the push, run `python -m benchmarks.landing target/release/lit --open-prs 1000 --latency-ms 10`. The [benchmark](benchmarks/landing.py) uses a temporary Git remote and a local REST server with simulated latency. It excludes CI and time waiting in GitHub's merge queue.
+
 ## Batch ahead of GitHub's merge queue
 
 GitHub's merge queue tests a few groups at a time, so a repository that agents commit to all day lands far fewer PRs per hour than it receives. The batcher puts every ready PR into one batch PR, so one pass of the queue lands all of them.

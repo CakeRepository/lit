@@ -151,6 +151,30 @@ impl Intake<'_> {
                 return self.queue_instead(lock, row, why);
             }
         }
+        if let Some(why) = self.file_overlap(base, tip, m)? {
+            return self.queue_instead(lock, row, why);
+        }
+        if let Some(n) = self.peer_holds() {
+            return self.queue_instead(
+                lock,
+                row,
+                format!("batch #{n} holds a protected merge-queue group, and landing directly would restart its run"),
+            );
+        }
+        self.land(refs, lock, row, m, remaining).map(Some)
+    }
+
+    fn file_overlap(&self, base: &str, tip: &str, m: &[Member]) -> Result<Option<String>> {
+        if m.len() > 1
+            && crate::assembly::matches_disjoint(
+                &self.repo,
+                base,
+                tip,
+                m.iter().map(|(_, h)| h.as_str()),
+            )?
+        {
+            return Ok(None);
+        }
         let names = |from: &str, to: &str| -> Result<Vec<String>> {
             Ok(path_changes(&self.repo, from, to)?
                 .iter()
@@ -162,17 +186,7 @@ impl Intake<'_> {
             let from = self.repo.text(&["merge-base", h, base], None)?;
             changes.push((*n, names(&from, h)?, names(&from, base)?, names(h, tip)?));
         }
-        if let Some(why) = overlap(self.src.branch, &changes, &names(base, tip)?) {
-            return self.queue_instead(lock, row, why);
-        }
-        if let Some(n) = self.peer_holds() {
-            return self.queue_instead(
-                lock,
-                row,
-                format!("batch #{n} holds a protected merge-queue group, and landing directly would restart its run"),
-            );
-        }
-        self.land(refs, lock, row, m, remaining).map(Some)
+        Ok(overlap(self.src.branch, &changes, &names(base, tip)?))
     }
     /// Why `tip` is not exactly the tree its one source passed `context` on, if it is not: with
     /// `--direct-drift none` a direct landing never trusts that a change the branch made since
@@ -226,6 +240,7 @@ impl Intake<'_> {
         }
         self.land(refs, lock, row, m, remaining).map(Some)
     }
+
     /// Lands a ready PR on its own when nothing is left to test for it: its head already holds
     /// the branch's tip and passed the direct-landing status, so the branch fast-forwards to the
     /// exact commit that was tested. With a batch in flight, a PR waiting at the gate is tried
@@ -260,36 +275,39 @@ impl Intake<'_> {
             .into_iter()
             .partition(|(n, _)| !aboard.contains(n));
         let mut found = None;
-        for group in [waiting, riding] {
+        'search: for group in [waiting, riding] {
             if group.is_empty() {
                 continue;
             }
-            self.fetch(
-                std::iter::once(target.as_str()).chain(group.iter().map(|(_, h)| h.as_str())),
-            )?;
-            let mut ahead = Vec::new();
-            for (n, h) in group {
-                if self.repo.ancestor(&target, &h)? {
-                    ahead.push((n, h));
+            let heads: Vec<_> = group.iter().map(|(_, h)| h.as_str()).collect();
+            let current = self.up_to_date(&target, &heads)?;
+            let ahead: Vec<_> = group
+                .iter()
+                .filter(|(_, h)| current.contains(h.as_str()))
+                .collect();
+            // Only one source can fast-forward the branch. Stop issuing GitHub
+            // queries once the first eligible head in admission order is known.
+            for part in ahead.chunks(guard::SOURCE_BATCH) {
+                let sources = self
+                    .src
+                    .pull_fresh(&part.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+                found = part.iter().find_map(|(n, h)| {
+                    let (pr, pin) = sources.get(n)?;
+                    if pin.as_ref() != Some(h) || !matches!(self.src.eligibility(pr, h), Ok(None)) {
+                        return None;
+                    }
+                    let status = self.src.status(pr, h, &context)?;
+                    (string(status, "state") == Some("SUCCESS")).then(|| {
+                        (
+                            *n,
+                            h.clone(),
+                            string(status, "createdAt").map(str::to_owned),
+                        )
+                    })
+                });
+                if found.is_some() {
+                    break 'search;
                 }
-            }
-            if ahead.is_empty() {
-                continue;
-            }
-            let sources = self
-                .src
-                .pull_fresh(&ahead.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
-            found = ahead.into_iter().find_map(|(n, h)| {
-                let (pr, pin) = sources.get(&n)?;
-                if pin.as_ref() != Some(&h) || !matches!(self.src.eligibility(pr, &h), Ok(None)) {
-                    return None;
-                }
-                let status = self.src.status(pr, &h, &context)?;
-                (string(status, "state") == Some("SUCCESS"))
-                    .then(|| (n, h, string(status, "createdAt").map(str::to_owned)))
-            });
-            if found.is_some() {
-                break;
             }
         }
         let Some((n, h, green)) = found else {

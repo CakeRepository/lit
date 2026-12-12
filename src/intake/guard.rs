@@ -2,6 +2,7 @@
 use super::*;
 /// A pending status older than this (seconds) is stuck, not close.
 const PENDING_FRESH: i64 = 3600;
+pub(super) const SOURCE_BATCH: usize = 25;
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
 pub(super) fn pin(n: u64) -> String {
     format!("refs/heads/lit/ready/{n}")
@@ -132,22 +133,19 @@ impl Sources<'_> {
                 return Ok(numbers.iter().map(|n| (*n, prs[n].clone())).collect());
             }
         }
-        let sources = self.read_many(numbers)?;
-        let mut seen = self.seen.borrow_mut();
-        match seen.as_mut() {
-            Some((at, prs)) if *at == now => prs.extend(sources.clone()),
-            _ => *seen = Some((now, sources.clone())),
-        }
-        Ok(sources)
+        self.pull_fresh(numbers)
     }
     /// Reads each PR and its ready pin from GitHub now, for a check that must not rest on an
     /// earlier read: admitting a batch and landing a PR on its own.
     pub fn pull_fresh(&self, numbers: &[u64]) -> Result<Pulled> {
+        let now = super::coordinator::generation();
         let sources = self.read_many(numbers)?;
-        if let Some((at, prs)) = self.seen.borrow_mut().as_mut() {
-            if *at == super::coordinator::generation() {
-                prs.extend(sources.clone());
-            }
+        // A fresh verification may be the first read after a push. The direct
+        // status and the required status should use the same fresh observation.
+        let mut seen = self.seen.borrow_mut();
+        match seen.as_mut() {
+            Some((at, prs)) if *at == now => prs.extend(sources.clone()),
+            _ => *seen = Some((now, sources.clone())),
         }
         Ok(sources)
     }
@@ -163,7 +161,7 @@ impl Sources<'_> {
             return Err(hold("Invalid source PR number"));
         }
         let mut sources = BTreeMap::new();
-        for group in numbers.chunks(25) {
+        for group in numbers.chunks(SOURCE_BATCH) {
             let fields=group.iter().map(|n|format!("p{n}:pullRequest(number:{n}){{...LitSource}} r{n}:ref(qualifiedName:\"{}\"){{target{{oid}}}}",pin(*n))).collect::<Vec<_>>().join(" ");
             let q=format!("query($owner:String!,$repo:String!){{repository(owner:$owner,name:$repo){{{fields}}}}} {}",include_str!("source.graphql").trim_end());
             let data = self.query(&q, object([("owner", owner.into()), ("repo", name.into())]))?;

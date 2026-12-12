@@ -1510,14 +1510,7 @@ class Intake:
         if not target:
             return
         sources = pull_many(self.repository, numbers)
-        # Fetch every head that may need bringing up to date in one round trip; the per-PR fetch
-        # below then finds them here. If this fails, each PR still fetches (and reports) its own.
-        heads = [h for n in numbers if (pr := (sources.get(n) or (None,))[0]) and len(h := pr.get("headRefOid") or "") == 40]
-        if len(heads) > 1:
-            try:
-                self.fetch_commits([target, *heads])
-            except (RuntimeError, Ineligible, subprocess.CalledProcessError):
-                pass
+        pending = []
         for n, (pr, _) in sources.items():
             head = (pr or {}).get("headRefOid") or ""
             status = pr and trusted_status(self.repository, pr, head, self.context)
@@ -1533,11 +1526,23 @@ class Intake:
                 or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
             ):
                 continue
-            if pr.get("mergeStateStatus") == "DIRTY":
+            pending.append((n, head, pr.get("mergeStateStatus") == "DIRTY"))
+        # Keep the same fetch hints as the binary, checking ancestry individually here.
+        heads = [head for _, head, dirty in pending if not dirty]
+        fetched = False
+        if len(heads) > 1:
+            try:
+                self.fetch_commits([target, *heads])
+                fetched = True
+            except (RuntimeError, Ineligible, subprocess.CalledProcessError):
+                pass
+        for n, head, dirty in pending:
+            if dirty:
                 print(f"Left #{n} behind {self.branch}: it conflicts with {self.branch}, so GitHub cannot update it.", flush=True)
                 continue
             try:
-                self.fetch_commits([target, head])
+                if not fetched:
+                    self.fetch_commits([target, head])
             except (RuntimeError, Ineligible, subprocess.CalledProcessError) as error:
                 print(f"Could not read #{n} to bring it up to date with {self.branch}: {error}", flush=True)
                 continue

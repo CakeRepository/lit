@@ -225,7 +225,7 @@ fn preview(argv: &[String]) -> Result<Value, String> {
     }
     let branch = args.optional("--branch").unwrap_or("main");
     let client = Client::new();
-    let queue = collect::live(&client, repository, branch, None, None)?;
+    let queue = collect::queue(&client, repository, branch)?;
     let pulls = pull_many(&client, repository, &numbers)?;
     let mut rows = Vec::new();
     for n in &numbers {
@@ -265,7 +265,7 @@ fn preview(argv: &[String]) -> Result<Value, String> {
     get_inputs(&repo, repository, &queue, &rows)?;
     let prediction = project(&repo, &queue, &rows)?;
     let stamp = format!("{:.6}", jiff::Timestamp::now()).replace('Z', "+00:00");
-    if collect::live(&client, repository, branch, None, None)? != queue {
+    if collect::queue(&client, repository, branch)? != queue {
         return Err("Queue changed while computing the prediction. Collect again.".into());
     }
     let current = pull_many(&client, repository, &numbers)?;

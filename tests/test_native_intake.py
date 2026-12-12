@@ -969,6 +969,25 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("tick", "--freshen")
         self.assertFalse([m for m in self.mutations(side) if m.get("method") == "PUT"])
 
+    def test_freshen_distinguishes_a_stale_head_from_a_merge_containing_main(self):
+        main = self.advance_main()
+        # #2 picked up main through its second parent, #1 is still behind.
+        old = self.members[1][1]
+        tree = git(self.remote, "merge-tree", "--write-tree", old, main)
+        merged = git(self.remote, "commit-tree", tree, "-p", old, "-p", main, "-m", "update #2")
+        git(self.remote, "update-ref", "refs/pull/2/head", merged)
+        self.prs[2] = self.pr(2, merged)
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in (1, 2)])
+        for n in (1, 2):
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1, 2])
+        self.rules.append(dict(method="PUT", path=f"/repos/{REPO}/pulls/1/update-branch", reply={}))
+        side = self.parity("tick", "--freshen")
+        updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
+        self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch"])
+
     def test_main_refusing_lit_s_push_sends_the_batch_through_the_queue(self):
         self.pinned_batch()
         self.full_suite(1)
