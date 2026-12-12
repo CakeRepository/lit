@@ -770,7 +770,7 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["direct"], "#1's full ran on a tree without what main gained since, so it is tested again")
 
-    def test_protected_group_skips_the_overtake_probe(self):
+    def queued_batch_with_proven_waiter(self):
         # #2 is ready on current main, but moving main would restart #1's protected group.
         one, two = self.members
         first = self.lone_batch(self.base, one)
@@ -782,10 +782,13 @@ class IntakeCLI(unittest.TestCase):
         self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
                  [dict(number=n, pull_request={}) for n in (1, 2)])
         self.pulls([1, 2])
+        return dict(number=77, state="OPEN", headRefOid=first, isCrossRepository=False, url="fixture")
+
+    def test_protected_group_skips_the_overtake_probe(self):
         # Deliberately no standalone read of #2. A speculative probe would exhaust the replay.
-        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
-            dict(number=77, state="OPEN", headRefOid=first, isCrossRepository=False, url="fixture")
-        ]))))
+        wrapper = self.queued_batch_with_proven_waiter()
+        first = wrapper["headRefOid"]
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[wrapper]))))
         entry = dict(state="AWAITING_CHECKS", headCommit=dict(oid=first))
         self.prs[77] = dict(self.pr(77, first), isInMergeQueue=True, mergeQueueEntry=entry)
         self.pulls([77])
@@ -793,6 +796,34 @@ class IntakeCLI(unittest.TestCase):
         for position in (1, 2):
             with self.subTest(position=position):
                 entry["position"] = position
+                side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--freshen")
+                self.assertEqual(git(side / "intake-remote.git", "show-ref"), before)
+                self.assertEqual(self.mutations(side), [])
+
+    def test_group_assigned_while_checking_the_waiter_blocks_overtaking(self):
+        wrapper = self.queued_batch_with_proven_waiter()
+        tip = wrapper["headRefOid"]
+        self.pulls([2])
+        waiting = dict(position=1, state="AWAITING_CHECKS", headCommit=None)
+        assigned = dict(waiting, headCommit=dict(oid=tip))
+        # GitHub assigns the group after advance sees the queued PR without a group.
+        # It is visible on the final wrapper lookup or a fresh read by number.
+        guarded = dict(wrapper, isInMergeQueue=True, mergeQueueEntry=assigned)
+        nodes = []
+        self.gql("isInMergeQueue mergeQueueEntry{headCommit{oid}}",
+                 dict(repository=dict(pullRequests=dict(nodes=nodes))))
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[wrapper]))))
+        self.prs[77] = dict(self.pr(77, tip), isInMergeQueue=True, mergeQueueEntry=waiting)
+        self.pulls([77])
+        rule = self.rules[-1]
+        refreshed = dict(self.prs[77], mergeQueueEntry=assigned)
+        rule["replies"] = [rule.pop("reply"),
+                           dict(data=dict(repository=dict(p77=refreshed, r77=dict(target=dict(oid=tip)))))]
+        before = git(self.remote, "show-ref")
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                # A REST wrapper list carries no queue fields.
+                nodes[:] = [wrapper if fallback else guarded]
                 side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--freshen")
                 self.assertEqual(git(side / "intake-remote.git", "show-ref"), before)
                 self.assertEqual(self.mutations(side), [])

@@ -7,6 +7,13 @@ use super::*;
 use crate::merge::path_changes;
 use guard::{approved, pin};
 
+// Ask for queue state on the final wrapper lookup itself. The group can be
+// assigned while we check a waiting source, without any local write or pause.
+const GROUP_QUERY: &str = r#"query GroupGuard($owner:String!,$name:String!,$base:String!,$head:String!){
+  repository(owner:$owner,name:$name){pullRequests(baseRefName:$base,headRefName:$head,
+    states:[OPEN,CLOSED,MERGED],first:100){nodes{number headRefOid isCrossRepository
+      isInMergeQueue mergeQueueEntry{headCommit{oid}}}}}}"#;
+
 /// A member's number with the files it changed, the files the target changed since its base,
 /// and the files where its head and the batch tip differ.
 pub(super) type Footprint = (u64, Vec<String>, Vec<String>, Vec<String>);
@@ -45,15 +52,25 @@ impl Intake<'_> {
     pub(super) fn holds_group(&self, record: &Value) -> Option<u64> {
         let tip = string(record, "tip")?;
         let name = guard::batch_name(string(record, "base")?, tip);
-        let rows =
-            crate::propose::prior(self.src.client, self.src.repository, self.src.branch, &name)
-                .ok()?;
+        let rows = crate::propose::prior_with_query(
+            self.src.client,
+            self.src.repository,
+            self.src.branch,
+            &name,
+            GROUP_QUERY,
+        )
+        .ok()?;
         let row = rows.into_iter().find(|r| {
             string(r, "headRefOid") == Some(tip)
                 && r.get("isCrossRepository") == Some(&Value::Bool(false))
         })?;
         let n = row.field("number").ok()?.number().ok()?;
-        let (pr, _) = self.src.pull(n).ok()?;
+        let pr = if row.get("isInMergeQueue").is_some() && row.get("mergeQueueEntry").is_some() {
+            row
+        } else {
+            // A REST fallback needs a fresh read too. The earlier PR may be cached.
+            self.src.pull_fresh(&[n]).ok()?.remove(&n)?.0
+        };
         let group = pr
             .get("mergeQueueEntry")
             .and_then(|e| e.get("headCommit"))
