@@ -269,11 +269,23 @@ pub(crate) fn prior(
     branch: &str,
     head: &str,
 ) -> Result<Vec<Value>, String> {
+    prior_with_query(client, repository, branch, head, PRIOR_QUERY)
+}
+
+/// A branch lookup with caller-selected GraphQL fields. REST returns the usual
+/// identity fields only, so callers must handle missing GraphQL-only fields.
+pub(crate) fn prior_with_query(
+    client: &Client,
+    repository: &str,
+    branch: &str,
+    head: &str,
+    query: &str,
+) -> Result<Vec<Value>, String> {
     let (owner, name) = collect::repository_parts(repository)?;
     let api = std::env::var("LIT_GITHUB_API").unwrap_or_else(|_| "auto".into());
     if api != "rest" {
         match client.graphql(
-            PRIOR_QUERY,
+            query,
             object([
                 ("owner", owner.into()),
                 ("name", name.into()),
