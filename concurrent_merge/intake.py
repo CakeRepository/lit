@@ -1780,7 +1780,8 @@ class Intake:
                 finally:
                     self.peer = None
                 if not advanced:
-                    if not companion and self.overtake(refs, lock, record):
+                    # A group seen by this advance rules out a direct landing for this pass.
+                    if not companion and not self.group_seen and self.overtake(refs, lock, record):
                         continue
                     if not companion and record.get("isolating"):
                         try:

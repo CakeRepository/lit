@@ -770,7 +770,40 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["direct"], "#1's full ran on a tree without what main gained since, so it is tested again")
 
+    def test_protected_group_skips_the_overtake_probe(self):
+        # #2 is ready on current main, but moving main would restart #1's protected group.
+        one, two = self.members
+        first = self.lone_batch(self.base, one)
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{first}", first)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/2", two[1])
+        self.lock(dict(base=self.base, tip=first, members=[one], remaining=[], started=WHEN,
+                       direct="full pending"), parent=first)
+        self.full_suite(2)
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in (1, 2)])
+        self.pulls([1, 2])
+        # Deliberately no standalone read of #2. A speculative probe would exhaust the replay.
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="OPEN", headRefOid=first, isCrossRepository=False, url="fixture")
+        ]))))
+        entry = dict(state="AWAITING_CHECKS", headCommit=dict(oid=first))
+        self.prs[77] = dict(self.pr(77, first), isInMergeQueue=True, mergeQueueEntry=entry)
+        self.pulls([77])
+        before = git(self.remote, "show-ref")
+        for position in (1, 2):
+            with self.subTest(position=position):
+                entry["position"] = position
+                side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--freshen")
+                self.assertEqual(git(side / "intake-remote.git", "show-ref"), before)
+                self.assertEqual(self.mutations(side), [])
+
     def test_a_proven_pr_lands_ahead_of_the_batch_in_flight_and_the_batch_is_recollected(self):
+        self.check_proven_pr_overtakes(queued=False)
+
+    def test_a_queued_batch_without_a_group_can_still_be_overtaken(self):
+        self.check_proven_pr_overtakes(queued=True)
+
+    def check_proven_pr_overtakes(self, queued):
         # #1 flies alone and is still checking. #2 was brought up to date with main and passed its
         # full suite there: its head is the exact tree that would land, so it need not wait.
         one, two = self.members
@@ -794,6 +827,8 @@ class IntakeCLI(unittest.TestCase):
             self.prs[n] = self.pr(n, tip)
             self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
             self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        if queued:
+            self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1, headCommit=None))
         for numbers in ([1], [2], [77], [79]):
             self.pulls(numbers)
         for n, base, tip in ((77, self.base, first), (79, two[1], again)):
