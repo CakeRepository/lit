@@ -207,7 +207,7 @@ jobs:
         with:
           client-id: ${{ secrets.LIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.LIT_APP_PRIVATE_KEY }}
-      - uses: CakeRepository/lit/actions/batcher@ed95333422a148da6f112ca9ece240c8a6030f34  # installs lit v0.1.16
+      - uses: CakeRepository/lit/actions/batcher@09a91d116f186d8a32cd0634d10f6bf0b2e6b921  # installs lit v0.1.17
         with:
           token: ${{ steps.app.outputs.token }}
           context: CI / tests
