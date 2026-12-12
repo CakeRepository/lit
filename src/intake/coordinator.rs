@@ -444,12 +444,12 @@ impl Intake<'_> {
         }
         if pr.field("isInMergeQueue")?.boolean()? {
             let entry = pr.get("mergeQueueEntry").unwrap_or(&Value::Null);
+            let group = entry.get("headCommit").and_then(|c| string(c, "oid"));
+            self.group_seen.set(group.is_some());
             if self.staged_after(row).is_none()
                 && m.len() > 1
                 && entry.get("position").and_then(|p| p.number().ok()) == Some(1)
             {
-                let group = entry.get("headCommit").and_then(|c| string(c, "oid"));
-                self.group_seen.set(group.is_some());
                 let ours = group.filter(|g| {
                     let stacked = row.get("stacked").is_some_and(Value::truthy);
                     let own = !stacked || self.group_on_branch(refs, g);
@@ -481,10 +481,7 @@ impl Intake<'_> {
                     }
                 }
             }
-            if entry
-                .get("headCommit")
-                .and_then(|c| string(c, "oid"))
-                .is_some()
+            if group.is_some()
                 && !row.get("isolating").is_some_and(Value::truthy)
                 && remaining.is_empty()
             {
@@ -499,18 +496,15 @@ impl Intake<'_> {
                     }
                 }
             }
-            let detail = entry
-                .get("headCommit")
-                .and_then(|c| string(c, "oid"))
-                .map_or_else(
-                    || "waiting for a protected group commit".into(),
-                    |h| {
-                        format!(
-                            "protected group {} assigned",
-                            h.chars().take(12).collect::<String>()
-                        )
-                    },
-                );
+            let detail = group.map_or_else(
+                || "waiting for a protected group commit".into(),
+                |h| {
+                    format!(
+                        "protected group {} assigned",
+                        h.chars().take(12).collect::<String>()
+                    )
+                },
+            );
             return self.wait_reason(
                 n,
                 row,
@@ -1349,7 +1343,12 @@ impl Intake<'_> {
                 let advanced = self.advance(&refs, lock, &row);
                 *self.peer.borrow_mut() = None;
                 if !advanced? {
-                    if companion.is_none() && self.overtake(&refs, lock, &row)? {
+                    // A protected group already rules out moving the branch this pass.
+                    // Without a group here, overtake still checks again before pushing.
+                    if companion.is_none()
+                        && !self.group_seen.get()
+                        && self.overtake(&refs, lock, &row)?
+                    {
                         continue;
                     }
                     if companion.is_none()
