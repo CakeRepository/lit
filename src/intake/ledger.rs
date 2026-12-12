@@ -134,6 +134,41 @@ impl Intake<'_> {
         let _ = self.repo.keep_haves(&heads);
         Ok(())
     }
+    /// Fetch once and find the heads containing the target in one history walk.
+    /// Excluding the target removes its ancestors, and --ancestry-path filters
+    /// out the side branches that don't contain it. Include equality explicitly.
+    pub(super) fn up_to_date<'a>(
+        &self,
+        target: &str,
+        heads: &[&'a str],
+    ) -> Result<BTreeSet<&'a str>> {
+        self.fetch(std::iter::once(target).chain(heads.iter().copied()))?;
+        if let [head] = heads {
+            return Ok(self
+                .repo
+                .ancestor(target, head)?
+                .then_some(*head)
+                .into_iter()
+                .collect());
+        }
+        let input = format!("{}\n", heads.join("\n"));
+        let history = self.repo.text(
+            &[
+                "rev-list",
+                "--ancestry-path",
+                &format!("^{target}"),
+                "--stdin",
+            ],
+            Some(input.as_bytes()),
+        )?;
+        let descendants: BTreeSet<_> = history.lines().collect();
+        Ok(heads
+            .iter()
+            .copied()
+            .filter(|h| *h == target || descendants.contains(h))
+            .collect())
+    }
+
     pub(super) fn record(&self, value: &Value, parent: &str) -> Result<String> {
         let tree = self
             .repo

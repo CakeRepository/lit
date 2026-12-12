@@ -61,7 +61,7 @@ fn propose(arguments: &[String]) -> Result<String, String> {
     }
     let client = Client::new();
     let selection = snap.get("selection");
-    let live = collect::live(&client, repository, branch, selection, None)?;
+    let live = collect::revalidate(&client, snap, &receipt.tested)?;
     let target = live.field("base")?.string()?;
     let destination = crate::land::destination(repository)?;
     if target != base {

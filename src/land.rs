@@ -132,7 +132,7 @@ fn land(arguments: &[String]) -> Result<String, String> {
         let repository = snap.field("repository")?.string()?;
         let branch = snap.field("branch")?.string()?;
         let base = snap.field("base")?.string()?;
-        let live = collect::live(&client, repository, branch, snap.get("selection"), None)?;
+        let live = collect::revalidate(&client, snap, &receipt.tested)?;
         let ready = heads(&live)?;
         if receipt
             .tested

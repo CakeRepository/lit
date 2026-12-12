@@ -104,7 +104,8 @@ class FakeGitHub:
             if not sha:
                 return 404, dict(message="Not Found")
             return 200, dict(object=dict(type="commit", sha=sha))
-        if rest == "pulls":
+        single = rest.startswith("pulls/") and rest[6:].isdigit()
+        if rest == "pulls" or single:
             if "head" in query:
                 head = query["head"][0].split(":", 1)[1]
                 draft = self.drafts.get(head)
@@ -118,19 +119,27 @@ class FakeGitHub:
             base = query.get("base", ["main"])[0]
             rows = []
             for n, pr in sorted(self.pulls.items()):
+                if single and rest != f"pulls/{n}":
+                    continue
                 head = self.ref(f"refs/pull/{n}/head")
-                if pr.get("closed") or not head:
+                if not head or (pr.get("closed") and not single):
+                    continue
+                target = pr.get("base", "main")
+                if not single and target != base:
                     continue
                 rows.append(dict(
                     number=n, draft=pr.get("draft", False), body=pr.get("body", ""),
-                    head=dict(sha=head), base=dict(ref=base),
+                    state="closed" if pr.get("closed") else "open",
+                    head=dict(sha=head), base=dict(ref=target),
                     user=dict(login=pr["author"]),
                     author_association=pr.get("association", "MEMBER"),
                     labels=[dict(name=l) for l in pr.get("labels", ())],
                 ))
+            if single:
+                return (200, rows[0]) if rows else (404, dict(message="Not Found"))
             return 200, rows
         if rest.startswith("pulls/") and rest.endswith("/reviews"):
-            return 200, []
+            return 200, self.pulls[int(rest.split("/")[1])].get("reviews", [])
         return 404, dict(message="Not Found")
 
     def env(self):

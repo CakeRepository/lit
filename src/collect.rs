@@ -10,9 +10,11 @@ const PULLS_QUERY: &str = r#"query($owner:String!,$name:String!,$branch:String!,
     repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}
       pullRequests(states:OPEN,baseRefName:$branch,first:50,after:$after,orderBy:{field:CREATED_AT,direction:ASC}){
         pageInfo{hasNextPage endCursor}
-        nodes{number headRefOid baseRefName isDraft author{login} authorAssociation body
-          labels(first:100){nodes{name}}
-          latestOpinionatedReviews(first:100){nodes{state author{login} commit{oid}}}}}}}"#;
+        nodes{...Candidate}}}}"#;
+const CANDIDATE: &str = r#"fragment Candidate on PullRequest {
+    number headRefOid baseRefName isDraft author{login} authorAssociation body
+    labels(first:100){nodes{name}}
+    latestOpinionatedReviews(first:100){nodes{state author{login} commit{oid}}}}"#;
 const QUEUE_QUERY: &str = r#"query($owner:String!,$name:String!,$branch:String!,$ref:String!,$after:String){
     repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}
       mergeQueue(branch:$branch){entries(first:100,after:$after){pageInfo{hasNextPage endCursor}
@@ -105,6 +107,7 @@ fn execute(arguments: &[String]) -> Result<(), String> {
         branch,
         selected.as_ref(),
         pattern.as_ref(),
+        None,
     )?;
     snapshot::fetch(&Repo::new(repo)?, &live, out)
 }
@@ -128,14 +131,35 @@ pub fn repository_parts(repository: &str) -> Result<(&str, &str), String> {
     Ok((owner, name))
 }
 
-pub fn live(
+pub fn queue(client: &Client, repository: &str, branch: &str) -> Result<Value, String> {
+    live(client, repository, branch, None, None, None)
+}
+
+pub fn revalidate(
+    client: &Client,
+    snapshot: &Value,
+    tested: &BTreeSet<u64>,
+) -> Result<Value, String> {
+    live(
+        client,
+        snapshot.field("repository")?.string()?,
+        snapshot.field("branch")?.string()?,
+        snapshot.get("selection"),
+        None,
+        Some(tested),
+    )
+}
+
+fn live(
     client: &Client,
     repository: &str,
     branch: &str,
     selection: Option<&Value>,
     pattern: Option<&Regex>,
+    tested: Option<&BTreeSet<u64>>,
 ) -> Result<Value, String> {
     let (owner, name) = repository_parts(repository)?;
+    let mut requested = BTreeSet::new();
     if let Some(selection) = selection {
         if ["prs", "label", "min_reviews"]
             .iter()
@@ -143,23 +167,33 @@ pub fn live(
         {
             return Err("Pick changes with --prs, --label or --min-reviews".into());
         }
+        // Explicit numbers all have to meet the original selection rules. For a
+        // label/review receipt only the tested members can affect publication.
+        // Keep the rules in the snapshot unchanged, including on --recheck.
+        requested = number_set(selection, "prs")?;
+        if requested.is_empty() {
+            if let Some(tested) = tested {
+                requested.clone_from(tested);
+            }
+        }
     }
     let api = std::env::var("LIT_GITHUB_API").unwrap_or_else(|_| "auto".into());
     let queue = selection.is_none();
     if !queue && !matches!(api.as_str(), "auto" | "rest" | "graphql") {
         return Err("LIT_GITHUB_API must be auto, graphql or rest".into());
     }
+    let rest = || rest_prs(client, repository, branch, selection, &requested);
     let (base, nodes) = if !queue && api == "rest" {
-        rest_prs(client, repository, branch, selection)?
+        rest()?
     } else {
-        match graphql_pages(client,owner,name,branch,queue) {
+        match graphql_pages(client, owner, name, branch, queue, &requested) {
             Ok(rows) => rows,
-            Err((true,_)) if queue => return Err("Could not read the merge queue: GitHub GraphQL refused the request. Pick the changes with --prs, --label or --min-reviews, which also work over REST".into()),
-            Err((true,_)) if api == "auto" => {
+            Err((true, _)) if queue => return Err("Could not read the merge queue: GitHub GraphQL refused the request. Pick the changes with --prs, --label or --min-reviews, which also work over REST".into()),
+            Err((true, _)) if api == "auto" => {
                 eprintln!("lit: GitHub GraphQL refused; reading PRs over REST");
-                rest_prs(client,repository,branch,selection)?
+                rest()?
             }
-            Err((_,e)) => return Err(e),
+            Err((_, e)) => return Err(e),
         }
     };
     let (rows, groups) = if let Some(rules) = selection {
@@ -180,6 +214,43 @@ pub fn live(
     Ok(Value::Object(snapshot))
 }
 
+fn named_query(group: &[u64]) -> String {
+    let fields = group
+        .iter()
+        .map(|n| format!("p{n}:pullRequest(number:{n}){{state ...Candidate}}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        r#"query($owner:String!,$name:String!,$ref:String!){{
+        repository(owner:$owner,name:$name){{
+            ref(qualifiedName:$ref){{target{{oid}}}}
+            {fields}
+        }}
+    }} {CANDIDATE}"#
+    )
+}
+
+fn named_rows(
+    data: &Value,
+    group: &[u64],
+    branch: &str,
+    rows: &mut Vec<Value>,
+) -> Result<(), String> {
+    for n in group {
+        let pr = data.field(&format!("p{n}"))?;
+        if *pr == Value::Null {
+            continue;
+        }
+        if pr.field("number")?.number()? != *n {
+            return Err("Unexpected PR in GitHub response".into());
+        }
+        if pr.field("state")?.string()? == "OPEN" && pr.field("baseRefName")?.string()? == branch {
+            rows.push(pr.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Transport errors may fall back to REST. A missing branch or a changing base must stop collection.
 fn graphql_pages(
     client: &Client,
@@ -187,22 +258,44 @@ fn graphql_pages(
     name: &str,
     branch: &str,
     queue: bool,
+    requested: &BTreeSet<u64>,
 ) -> Result<(String, Vec<Value>), (bool, String)> {
+    let numbers: Vec<_> = requested.iter().copied().collect();
+    let mut groups = numbers.chunks(25);
     let mut cursor = Value::Null;
+    let reference = format!("refs/heads/{branch}");
+    let list_query = if queue {
+        QUEUE_QUERY.to_owned()
+    } else {
+        format!("{PULLS_QUERY} {CANDIDATE}")
+    };
     let mut seen = BTreeSet::new();
     let mut base = None;
     let mut rows = Vec::new();
     loop {
-        let vars = object([
-            ("owner", owner.into()),
-            ("name", name.into()),
-            ("branch", branch.into()),
-            ("ref", Value::String(format!("refs/heads/{branch}"))),
-            ("after", cursor),
-        ]);
-        let result = client
-            .graphql(if queue { QUEUE_QUERY } else { PULLS_QUERY }, vars)
-            .map_err(|e| (true, e))?;
+        let group = groups.next();
+        let result = if let Some(group) = group {
+            client.graphql(
+                &named_query(group),
+                object([
+                    ("owner", owner.into()),
+                    ("name", name.into()),
+                    ("ref", reference.as_str().into()),
+                ]),
+            )
+        } else {
+            client.graphql(
+                &list_query,
+                object([
+                    ("owner", owner.into()),
+                    ("name", name.into()),
+                    ("branch", branch.into()),
+                    ("ref", reference.as_str().into()),
+                    ("after", cursor.clone()),
+                ]),
+            )
+        }
+        .map_err(|e| (true, e))?;
         let page = || -> Result<(&str, &Value), String> {
             let data = result
                 .get("data")
@@ -214,18 +307,9 @@ fn graphql_pages(
                 return Err(format!("Branch {branch} not found in {owner}/{name}"));
             }
             let target = reference.field("target")?.field("oid")?.string()?;
-            let list = if queue {
-                let q = data.field("mergeQueue")?;
-                if *q == Value::Null {
-                    return Err("This branch has no GitHub merge queue. Pick the changes with --prs, --label or --min-reviews instead".into());
-                }
-                q.field("entries")?
-            } else {
-                data.field("pullRequests")?
-            };
-            Ok((target, list))
+            Ok((target, data))
         };
-        let (target, list) = page().map_err(|e| (false, e))?;
+        let (target, data) = page().map_err(|e| (false, e))?;
         if base.as_deref().is_some_and(|b| b != target) {
             return Err((
                 false,
@@ -234,6 +318,22 @@ fn graphql_pages(
         }
         base = Some(target.to_owned());
         let field = |e| (false, e);
+        if let Some(group) = group {
+            named_rows(data, group, branch, &mut rows).map_err(field)?;
+            if groups.len() == 0 {
+                return Ok((target.to_owned(), rows));
+            }
+            continue;
+        }
+        let list = if queue {
+            let q = data.field("mergeQueue").map_err(field)?;
+            if *q == Value::Null {
+                return Err(field("This branch has no GitHub merge queue. Pick the changes with --prs, --label or --min-reviews instead".into()));
+            }
+            q.field("entries").map_err(field)?
+        } else {
+            data.field("pullRequests").map_err(field)?
+        };
         rows.extend_from_slice(list.field("nodes").and_then(Value::array).map_err(field)?);
         let info = list.field("pageInfo").map_err(field)?;
         if !info
@@ -273,15 +373,54 @@ fn rest_prs(
     repository: &str,
     branch: &str,
     selection: Option<&Value>,
+    requested: &BTreeSet<u64>,
 ) -> Result<(String, Vec<Value>), String> {
     let base = rest_target(client, repository, branch)?;
     let reviews = selection.and_then(|s| s.get("min_reviews")).is_some();
+    let label = selection
+        .and_then(|s| s.get("label"))
+        .map(Value::string)
+        .transpose()?;
     let pulls = format!("repos/{repository}/pulls");
     let mut rows = Vec::new();
-    for pr in client.pages(&format!("{pulls}?state=open&base={branch}"))? {
+    let candidates = if requested.len() == 1 {
+        let n = *requested.first().unwrap();
+        match client.get(&format!("{pulls}/{n}")) {
+            Ok(pr) => {
+                if pr.field("number")?.number()? != n {
+                    return Err("Unexpected PR in GitHub response".into());
+                }
+                if pr.field("state")?.string()? == "open"
+                    && pr.field("base")?.field("ref")?.string()? == branch
+                {
+                    vec![pr]
+                } else {
+                    vec![]
+                }
+            }
+            Err(e) if e.starts_with("GitHub 404:") => vec![],
+            Err(e) => return Err(e),
+        }
+    } else {
+        client.pages(&format!("{pulls}?state=open&base={branch}"))?
+    };
+    for pr in candidates {
         let number = pr.field("number")?.number()?;
+        if !requested.is_empty() && !requested.contains(&number) {
+            continue;
+        }
         let mut latest = BTreeMap::new();
-        if reviews {
+        // Keep a named draft or label miss in the response for select's
+        // diagnostics, but its reviews cannot change the outcome.
+        let labels = pr
+            .get("labels")
+            .map(Value::array)
+            .transpose()?
+            .unwrap_or_default();
+        if reviews
+            && pr.get("draft") != Some(&Value::Bool(true))
+            && label.is_none_or(|name| has_label(labels, name))
+        {
             for review in client.pages(&format!("{pulls}/{number}/reviews"))? {
                 let Some(login) = review
                     .get("user")
@@ -392,6 +531,12 @@ fn numbers(items: impl Iterator<Item = u64>) -> String {
         .join(", ")
 }
 
+fn has_label(labels: &[Value], name: &str) -> bool {
+    labels
+        .iter()
+        .any(|l| l.get("name").and_then(|v| v.string().ok()) == Some(name))
+}
+
 fn select(
     nodes: &[Value],
     branch: &str,
@@ -421,10 +566,7 @@ fn select(
         }
         if let Some(label) = label {
             let labels = pr.field("labels")?.field("nodes")?.array()?;
-            if !labels
-                .iter()
-                .any(|l| l.get("name").and_then(|v| v.string().ok()) == Some(label))
-            {
+            if !has_label(labels, label) {
                 continue;
             }
         }

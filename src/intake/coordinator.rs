@@ -907,16 +907,7 @@ impl Intake<'_> {
             return Ok(());
         };
         let branch = self.src.branch;
-        // Fetch every head that may need bringing up to date in one round trip; the per-PR fetch
-        // below then finds them here. If this fails, each PR still fetches (and reports) its own.
-        let heads: Vec<&str> = numbers
-            .iter()
-            .filter_map(|n| sources.get(n))
-            .filter_map(|(pr, _)| string(pr, "headRefOid").filter(|h| h.len() == 40))
-            .collect();
-        if heads.len() > 1 {
-            let _ = self.fetch(std::iter::once(target.as_str()).chain(heads));
-        }
+        let mut pending = Vec::new();
         for n in numbers {
             let Some((pr, _)) = sources.get(n) else {
                 continue;
@@ -943,16 +934,35 @@ impl Intake<'_> {
             {
                 continue;
             }
-            // GitHub refuses to update a PR that conflicts with the branch: asking costs a second.
-            if string(pr, "mergeStateStatus") == Some("DIRTY") {
+            pending.push((n, head, string(pr, "mergeStateStatus") == Some("DIRTY")));
+        }
+        // Check only pending, non-conflicting heads. If the bulk read fails, keep
+        // updating the others and report failures separately as before.
+        let heads: Vec<_> = pending
+            .iter()
+            .filter(|(_, _, dirty)| !dirty)
+            .map(|(_, h, _)| *h)
+            .collect();
+        let current = if heads.len() > 1 {
+            self.up_to_date(&target, &heads).ok()
+        } else {
+            None
+        };
+        for (n, head, dirty) in pending {
+            if dirty {
                 println!("Left #{n} behind {branch}: it conflicts with {branch}, so GitHub cannot update it.");
                 continue;
             }
-            if let Err(e) = self.fetch([target.as_str(), head]) {
-                println!("Could not read #{n} to bring it up to date with {branch}: {e}");
-                continue;
-            }
-            if self.repo.ancestor(&target, head)? {
+            let up_to_date = if let Some(current) = &current {
+                current.contains(head)
+            } else {
+                if let Err(e) = self.fetch([target.as_str(), head]) {
+                    println!("Could not read #{n} to bring it up to date with {branch}: {e}");
+                    continue;
+                }
+                self.repo.ancestor(&target, head)?
+            };
+            if up_to_date {
                 continue;
             }
             let path = format!("repos/{}/pulls/{n}/update-branch", self.src.repository);

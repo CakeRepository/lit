@@ -513,10 +513,9 @@ class EndToEnd(unittest.TestCase):
                 return dict(data=dict(repository=dict(pullRequests=dict(nodes=[]))))
             if "repository(owner:$o,name:$n){id}" in query:
                 return dict(data=dict(repository=dict(id="R1")))
-            prs = [dict(number=n, headRefOid=s.heads[n], author=dict(login="agent"),
-                        isDraft=False, baseRefName="main") for n in (1, 2)]
-            return dict(data=dict(repository=dict(ref=dict(target=dict(oid=s.base)),
-                        pullRequests=dict(nodes=prs, pageInfo=dict(hasNextPage=False)))))
+            prs = {f"p{n}": dict(number=n, headRefOid=s.heads[n], author=dict(login="agent"),
+                                  isDraft=False, state="OPEN", baseRefName="main") for n in (1, 2)}
+            return dict(data=dict(repository=dict(ref=dict(target=dict(oid=s.base)), **prs)))
 
         s.gh.graphql = graphql
         s.env["LIT_GITHUB_API"] = "graphql"
@@ -531,6 +530,83 @@ class EndToEnd(unittest.TestCase):
         proc = s.lit("land", str(receipt), "--repo", "batch.git", ok=(2,))
         self.assertIn("collect and test again", proc.stderr)
         self.assertEqual(s.remote_main(), s.base)
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native REST request counts")
+    def test_land_by_label_reads_only_the_tested_pr_and_rechecks_its_reviews(self):
+        s = self.s
+        approval = dict(user=dict(login="reviewer"), state="APPROVED", commit_id=s.heads[1])
+        pr = s.gh.pulls[1]
+        pr.update(labels=["ready"], reviews=[approval])
+        git(s.root, "init", "-q", "--bare", "batch.git")
+        s.lit("collect", s.gh.repository, "--repo", "batch.git", "--out", "queue.json",
+              "--label", "ready", "--min-reviews", "1")
+        self.assertEqual([path for _, path in s.gh.calls if "/reviews" in path],
+                         [f"/repos/{s.gh.repository}/pulls/1/reviews?per_page=100&page=1"])
+        receipt, result, _ = s.run()
+        self.assertEqual(result["tested"], [1])
+        args = ["land", str(receipt), "--repo", "batch.git"]
+        for changed in (dict(closed=True), dict(base="release"), dict(draft=True), dict(labels=[]),
+                        dict(reviews=[dict(approval, commit_id=s.base)]),
+                        dict(reviews=[approval, dict(approval, state="DISMISSED")])):
+            with patch.dict(pr, changed):
+                s.lit(*args, ok=(2,))
+                self.assertEqual(s.remote_main(), s.base)
+        s.gh.calls.clear()
+        s.lit(*args)
+        self.assertEqual(s.remote_main(), result["final"])
+        self.assertEqual(s.gh.calls, [("GET", f"/repos/{s.gh.repository}/{path}") for path in (
+            "git/ref/heads/main", "pulls/1", "pulls/1/reviews?per_page=100&page=1", "git/ref/heads/main")])
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native GraphQL request batches")
+    def test_named_graphql_lookup_checks_identity_and_base_across_groups(self):
+        s = self.s
+        s.env["LIT_GITHUB_API"] = "graphql"
+        git(s.root, "init", "-q", "--bare", "batch.git")
+        args = ["collect", s.gh.repository, "--repo", "batch.git", "--out", "queue.json", "--prs"]
+        queries = []
+        pr = dict(number=1, headRefOid=s.heads[1], author=dict(login="dev"), isDraft=False,
+                  baseRefName="main", state="OPEN")
+
+        def graphql(query, variables):
+            queries.append(query)
+            target = s.heads[1] if "p26:" in query else s.base
+            data = dict(ref=dict(target=dict(oid=target)))
+            for n in range(1, 27):
+                if f"p{n}:pullRequest(number:{n})" in query:
+                    data[f"p{n}"] = pr if n == 1 else dict(pr, number=n)
+            return dict(data=dict(repository=data))
+
+        s.gh.graphql = graphql
+        s.lit(*args, "1", "2")
+        self.assertEqual(len(queries), 1)
+        self.assertNotIn("pullRequests(", queries[0])
+        for changed in (dict(number=2), dict(baseRefName="release"), dict(state="MERGED")):
+            with patch.dict(pr, changed):
+                s.lit(*args, "1", ok=(2,))
+        queries.clear()
+        failed = s.lit(*args, *map(str, range(1, 27)), ok=(2,))
+        self.assertIn("Target advanced", failed.stderr)
+        self.assertEqual(len(queries), 2)
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "native REST request counts")
+    def test_partial_receipt_keeps_all_explicit_pr_rules(self):
+        s = self.s
+        for n in (1, 4):
+            s.gh.pulls[n]["reviews"] = [
+                dict(user=dict(login="reviewer"), state="APPROVED", commit_id=s.heads[n])
+            ]
+        git(s.root, "init", "-q", "--bare", "batch.git")
+        s.lit("collect", s.gh.repository, "--repo", "batch.git", "--out", "queue.json",
+              "--prs", "1", "4", "--min-reviews", "1")
+        receipt, result, _ = s.run()
+        self.assertEqual(result["tested"], [1])
+        s.gh.pulls[4]["reviews"].clear()
+        s.gh.calls.clear()
+        failed = s.lit("land", str(receipt), "--repo", "batch.git", ok=(2,))
+        self.assertIn("#4", failed.stderr)
+        self.assertEqual(s.remote_main(), s.base)
+        self.assertEqual([path for _, path in s.gh.calls if "/reviews" in path],
+                         [f"/repos/{s.gh.repository}/pulls/{n}/reviews?per_page=100&page=1" for n in (1, 4)])
 
     def test_authors_agree_on_the_overlap_and_it_lands(self):
         s = self.s
