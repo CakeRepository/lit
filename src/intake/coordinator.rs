@@ -421,7 +421,7 @@ impl Intake<'_> {
             }
             Err(e) => return Err(e),
         }
-        let (pr, _) = self.src.pull(n)?;
+        let pr = self.src.pull_batch(n)?;
         if string(&pr, "headRefOid") != Some(tip)
             || string(&pr, "baseRefName") != Some(self.src.branch)
         {
@@ -528,11 +528,14 @@ impl Intake<'_> {
             self.close_later(lock, row, &[], remaining)?;
             return Ok(true);
         }
-        let removed =
-            self.src
-                .timeline(n, REMOVED, "... on RemovedFromMergeQueueEvent{id reason}")?;
         let trusted = self.src.trusted(&pr, tip);
         let status = trusted.and_then(|t| string(t, "state"));
+        let removed = if waiting_without_removal(&pr, status) {
+            Vec::new()
+        } else {
+            self.src
+                .timeline(n, REMOVED, "... on RemovedFromMergeQueueEvent{id reason}")?
+        };
         let removal = removed.last();
         let reason = removal.and_then(|r| string(r, "reason"));
         let red = matches!(status, Some("FAILURE" | "ERROR"));
@@ -1554,9 +1557,38 @@ fn pause(seconds: u64) {
     }
 }
 
+/// An empty page can save a round trip only while waiting. Always read the
+/// actual event before acting on a completed check or a possible removal.
+fn waiting_without_removal(pr: &Value, status: Option<&str>) -> bool {
+    let nodes = pr.get("lastRemoval").and_then(|page| page.get("nodes"));
+    matches!(status, None | Some("PENDING"))
+        && matches!(nodes, Some(Value::Array(items)) if items.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_an_empty_removal_page_can_shortcut_a_pending_check() {
+        let empty = crate::json::parse(r#"{"lastRemoval":{"nodes":[]}}"#).unwrap();
+        assert!(waiting_without_removal(&empty, None));
+        assert!(waiting_without_removal(&empty, Some("PENDING")));
+        for status in ["SUCCESS", "ERROR", "FAILURE", "UNKNOWN"] {
+            assert!(!waiting_without_removal(&empty, Some(status)));
+        }
+        for body in [
+            "{}",
+            r#"{"lastRemoval":null}"#,
+            r#"{"lastRemoval":{}}"#,
+            r#"{"lastRemoval":{"nodes":null}}"#,
+            r#"{"lastRemoval":{"nodes":[null]}}"#,
+            r#"{"lastRemoval":{"nodes":[{"__typename":"RemovedFromMergeQueueEvent"}]}}"#,
+        ] {
+            let pr = crate::json::parse(body).unwrap();
+            assert!(!waiting_without_removal(&pr, Some("PENDING")), "{body}");
+        }
+    }
+
     fn flight(sources: usize, red: Option<[f64; 2]>) -> Value {
         let h = "a".repeat(40);
         let rows: Vec<String> = (1..=sources).map(|n| format!("[{n},\"{h}\"]")).collect();

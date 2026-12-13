@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from concurrent_merge.engine import Engine, Repo
 from concurrent_merge.inputs import verified_changes
-from e2e_github import git, lit
+from e2e_github import FakeGitHub, git, lit
 
 REPO = "owner/repo"
 CONTEXT = "trusted"
@@ -475,6 +475,63 @@ class IntakeCLI(unittest.TestCase):
         self.rules.append(dict(method="GET", path="/" + zip_path, file="solo.zip"))
         self.returned(n)
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
+
+    def test_pending_batch_reads_an_empty_removal_page_with_its_status(self):
+        self.pinned_batch()
+        fake = FakeGitHub(self.root, REPO)
+        self.addCleanup(fake.close)
+        git(fake.remote, "fetch", str(self.remote), "refs/heads/*:refs/heads/*")
+        before = git(fake.remote, "show-ref")
+        self.prs[77]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        calls = []
+
+        def graphql(query, variables):
+            if "pullRequests(baseRefName:" in query:
+                calls.append("wrapper")
+                result = dict(pullRequests=dict(nodes=[self.prs[77]]))
+            elif "p77:pullRequest" in query:
+                calls.append("status")
+                pr = dict(self.prs[77])
+                if "lastRemoval:timelineItems" in query and "REMOVED_FROM_MERGE_QUEUE_EVENT" in query:
+                    pr["lastRemoval"] = dict(nodes=[])
+                result = dict(p77=pr, r77=None)
+            elif "p1:pullRequest" in query:
+                calls.append("sources" if "timelineItems" not in query else "extra history")
+                result = dict(p1=self.prs[1], p2=self.prs[2])
+                for n, head in self.members:
+                    result[f"r{n}"] = dict(target=dict(oid=head))
+            else:
+                calls.append("extra lookup")
+                result = dict(pullRequest=dict(timelineItems=dict(nodes=[])))
+            return dict(data=dict(repository=result))
+
+        fake.graphql = graphql
+        env = dict(fake.env(), LIT_GITHUB_API="graphql", GIT_ALLOW_PROTOCOL="file")
+        run = lit(self.root, env, "intake", REPO, "--context", CONTEXT, "--repo-dir", "cache.git",
+                  "drain", "--no-wait")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("batch checks PENDING", run.stdout)
+        self.assertEqual(calls, ["wrapper", "sources", "status"])
+        self.assertEqual(git(fake.remote, "show-ref"), before)
+
+    def test_green_wrapper_rechecks_removal_even_after_an_empty_page(self):
+        # The queue removed the batch after the wrapper lookup, before re-admission.
+        self.solo_flight([dict(id="r1", reason="failed_checks")])
+        self.prs[78]["lastRemoval"] = dict(nodes=[])
+        side = self.parity("drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), self.base)
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/1 {self.members[0][1]}")
+        self.assertNotIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+
+    def test_pending_wrapper_still_handles_a_reported_removal(self):
+        self.solo_flight([dict(id="r1", reason="failed_checks")])
+        self.prs[78]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        for history in (None, dict(nodes=[dict(__typename="RemovedFromMergeQueueEvent")])):
+            with self.subTest(history=history):
+                self.prs[78]["lastRemoval"] = history
+                side = self.parity("drain", "--no-wait")
+                self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/1 {self.members[0][1]}")
 
     def test_a_flight_that_flew_stacked_confirms_its_first_removal_once(self):
         self.solo_flight([dict(id="r1", reason="failed_checks")], stacked=True, successor_of=dict(headRefOid=self.base, number=76))
