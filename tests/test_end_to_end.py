@@ -929,6 +929,47 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_one_missed_audit_resets_the_signer_regardless_of_filename_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            names = [f"{i:02}.test" for i in range(21)]
+            for name in names:
+                (repo / name).write_text("fixture")
+            (repo / "worker").write_text('cat "$1" >/dev/null\ntest "$1" != "$FAIL_ONE"\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "independent test units")
+
+            def run(store, mode, *opts, fail=""):
+                proc = lit(root, {"FAIL_ONE": fail}, "cached-units", "--workdir", "repo",
+                           "--store", store, "--job", "tests", "--each", "sh worker {}",
+                           "--discover", "*.test", "--mode", mode, "--ignore-env", "FAIL_ONE",
+                           "--receipt", "result.json", *opts)
+                self.assertEqual(proc.returncode, 1 if fail else 0, proc.stdout + proc.stderr)
+                return json.loads((root / "result.json").read_text())
+
+            self.assertEqual(run("proof", "shadow")["ran"], 21)
+            index = {name: ["shared"] for name in names}
+            index[names[1]].append("independent")
+            (root / "proof/tests/proof-signers.json").write_text(json.dumps(index))
+            path = root / "book.json"
+            for i in (0, 10, 20):
+                with self.subTest(failed_position=i):
+                    path.write_text(json.dumps(dict(kind="lit-audit-book", version=1, parent=None,
+                                                    signers={"shared": dict(clean=19, failed=2, reset=None)})))
+                    result = run(f"audit-{i}", "enforce", "--proof-store", "proof",
+                                 "--audit-book", "book.json", fail=names[i])
+                    self.assertEqual(result["unsound"], [names[i]])
+                    self.assertEqual(result["signer_audits"], {
+                        "shared": {"ok": 20, "wrong": 1}, "independent": {"ok": 1, "wrong": 0}})
+                    signers = json.loads(path.read_text())["signers"]
+                    self.assertEqual(signers["shared"]["clean"], 0)
+                    self.assertEqual(signers["shared"]["failed"], 3)
+                    self.assertIsNotNone(signers["shared"]["reset"])
+                    self.assertEqual(signers["independent"], dict(clean=1, failed=0, reset=None))
+
     def test_unit_cache_function_coverage_shards_batch_and_signed_audits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

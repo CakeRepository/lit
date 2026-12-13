@@ -25,6 +25,23 @@ def record(commit=COMMIT, name="tests/test_a.py", exit_code=0, read=None, second
                                   tracked=sorted(tracked))})
 
 
+class AuditBatchTests(unittest.TestCase):
+    def test_only_later_clean_batches_rebuild_the_streak(self):
+        book = proof.Book()
+        now = datetime.now(timezone.utc)
+        book.record_batch("bench", ok=40, wrong=0)
+        self.assertEqual(book.share("bench"), 0.25)
+        book.record_batch("bench", ok=40, wrong=2, now=now)
+        self.assertEqual(book.share("bench"), 1)
+        self.assertEqual(book.data["bench"]["failed"], 2)
+        self.assertEqual(book.dropped_before("bench"), now)
+        book.record_batch("bench", ok=19, wrong=0)
+        self.assertEqual(book.share("bench"), 1)
+        book.record("bench", True)
+        self.assertEqual(book.share("bench"), 0.5)
+        self.assertEqual(book.dropped_before("bench"), now)
+
+
 @unittest.skipUnless(shutil.which("ssh-keygen"), "needs ssh-keygen")
 class ProofTests(unittest.TestCase):
     """Keys here are throwaway test keys made in a temporary folder."""

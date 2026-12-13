@@ -319,12 +319,16 @@ class Book:
         return _utc(reset) if reset else None
 
     def record(self, principal, ok, now=None):
+        self.record_batch(principal, ok=int(bool(ok)), wrong=int(not ok), now=now)
+
+    def record_batch(self, principal, *, ok, wrong, now=None):
+        """Only an entirely clean batch extends this signer's streak."""
         row = self.data.setdefault(principal, dict(clean=0, failed=0, reset=None))
-        if ok:
-            row["clean"] += 1
-        else:
-            row.update(clean=0, failed=row.get("failed", 0) + 1,
+        if wrong:
+            row.update(clean=0, failed=row.get("failed", 0) + wrong,
                        reset=(now or datetime.now(timezone.utc)).isoformat())
+        else:
+            row["clean"] += ok
 
 
 SIGNERS_INDEX = "proof-signers.json"
