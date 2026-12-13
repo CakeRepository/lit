@@ -148,6 +148,10 @@ pub fn bytes(s: &str) -> Result<Vec<u8>> {
     }
     Ok(result)
 }
+/// The recorder and signed-proof verifier hash the same ordered child names.
+pub fn listing_digest<T: std::borrow::Borrow<str>>(names: &[T]) -> Result<String> {
+    Ok(crate::sha256::hex(&bytes(&names.join("\0"))?))
+}
 /// Byte-for-byte Python json.dumps(sort_keys=True), used for agreement digests
 /// and committed audit books. A pretty book has two spaces per level.
 pub fn sorted(value: &Value, pretty: bool) -> String {

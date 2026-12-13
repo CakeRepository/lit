@@ -121,6 +121,24 @@ class ProofTests(unittest.TestCase):
         with self.assertRaisesRegex(proof.Rejected, "not a passing record"):
             self.check(path, sig)
 
+    def test_signed_directory_digests_require_matching_child_names(self):
+        from concurrent_merge.footprint import listing_digest
+        path, _ = self.packed()
+        payload = json.loads(gzip.decompress(path.read_bytes()))
+        name = "tests/test_a.py"
+        bundle = payload["jobs"]["unit"]["units"][name]
+        names = ["café", "helper.py"]
+        bundle["units"][name]["listings"] = {"src": listing_digest(names)}
+        for children in [None, {}, {"src": []}, {"src": "text"}, {"src": [None]}, {"src": names[::-1]}]:
+            with self.subTest(children=children):
+                bundle["listing_children"] = children
+                path.write_bytes(gzip.compress(json.dumps(payload).encode()))
+                with self.assertRaisesRegex(proof.Rejected, "Invalid directory listing"):
+                    self.check(path, proof.sign(path, self.keys["bench"]))
+        bundle["listing_children"] = {"src": names}
+        path.write_bytes(gzip.compress(json.dumps(payload).encode()))
+        self.check(path, proof.sign(path, self.keys["bench"]))
+
     def test_signers_come_from_the_target_branch_not_the_change(self):
         repo = self.root / "repo"
         run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@l", *a],

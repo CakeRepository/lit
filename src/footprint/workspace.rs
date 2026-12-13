@@ -1,5 +1,5 @@
 use super::Result;
-use crate::{files, git::Repo, json::Value, json_paths as paths, merge_tree::os, sha256};
+use crate::{files, git::Repo, json::Value, json_paths as paths, merge_tree::os};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -125,7 +125,7 @@ impl Workspace {
                 .map(Vec::as_slice)
                 .unwrap_or_default();
             self.digests
-                .insert(dir.into(), sha256::hex(&paths::bytes(&names.join("\0"))?));
+                .insert(dir.into(), paths::listing_digest(names)?);
         }
         Ok(&self.digests[dir])
     }

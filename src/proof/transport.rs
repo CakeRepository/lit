@@ -197,18 +197,28 @@ fn agreement(bundle: &Value, name: &str) -> Result<String> {
     let unit = bundle.field("units")?.field(name)?;
     let inputs = |names: &str, table: &str| -> Result<Value> {
         let mut map = Map::new();
-        if let Some(paths) = unit.get(names) {
-            for path in paths.array()? {
-                let p = path.string()?;
-                map.insert(
-                    p.to_owned(),
-                    bundle
-                        .get(table)
-                        .and_then(|m| m.get(p))
-                        .cloned()
-                        .unwrap_or(Value::Null),
-                );
+        let mut add = |p: &str| {
+            map.insert(
+                p.to_owned(),
+                bundle
+                    .get(table)
+                    .and_then(|m| m.get(p))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            );
+        };
+        match unit.get(names) {
+            Some(Value::Object(dirs)) if names == "listings" => {
+                for dir in dirs.keys() {
+                    add(dir);
+                }
             }
+            Some(paths) => {
+                for path in paths.array()? {
+                    add(path.string()?);
+                }
+            }
+            None => {}
         }
         Ok(Value::Object(map))
     };
