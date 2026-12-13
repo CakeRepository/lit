@@ -1441,6 +1441,66 @@ class DeliveryCLI(unittest.TestCase):
         self.jobs.update(total_count=3, jobs=[self.gate, self.job, self.prepare])
         return ("--prepare-job", self.prepare["name"], "--gate-job", self.gate["name"])
 
+    def test_timeline_partitions_the_attempt_without_extra_reads_or_changing_evidence(self):
+        args = self.parallel_jobs()
+        # A third job overlaps both and continues into the rollout. A skipped
+        # job has inverted timestamps, as observed on real Actions runs.
+        extra = dict(self.job, name="Other", id=33, started_at="2026-01-01T00:02:00Z")
+        skipped = dict(self.job, name="Unused", id=34, conclusion="skipped",
+                       completed_at="2026-01-01T00:02:59Z")
+        self.jobs["jobs"].extend([extra, skipped])
+        self.jobs["total_count"] = 5
+        baseline = self.observe(0, *args)
+        calls = self.api.calls.copy()
+        self.api.calls.clear()
+        report = self.observe(0, *args, "--timeline")
+        self.assertEqual(self.api.calls, calls)
+        self.assertEqual(report["first_observed"].pop("timeline"), dict(
+            before_first_job_seconds=20, gap_seconds=0, single_job_seconds=50,
+            parallel_seconds=50, longest_gap_seconds=0, longest_gap_started_at=None))
+        self.assertEqual(report, baseline)
+        self.artifact.update(expired=True)
+        self.observe(1, "--timeline")
+
+    def test_timeline_separates_prior_attempts_and_finds_the_first_longest_gap(self):
+        def timeline():
+            return self.observe(0, "--timeline")["first_observed"]["timeline"]
+        self.assertEqual(timeline(), dict(
+            before_first_job_seconds=120, gap_seconds=0, single_job_seconds=0,
+            parallel_seconds=0, longest_gap_seconds=0, longest_gap_started_at=None))
+        self.parallel_jobs()
+        self.prepare.update(completed_at="2026-01-01T00:01:30Z", conclusion="failure")
+        self.gate.update(started_at="2026-01-01T00:02:00Z")
+        self.assertEqual(timeline(), dict(
+            before_first_job_seconds=20, gap_seconds=60, single_job_seconds=40,
+            parallel_seconds=0, longest_gap_seconds=30, longest_gap_started_at="2026-01-01T00:01:30Z"))
+
+    def test_timeline_rejects_mixed_or_incomplete_jobs_only_when_requested(self):
+        self.parallel_jobs()
+        for changes in [dict(run_attempt=1), dict(run_id=8), dict(head_sha="e" * 40),
+                        dict(conclusion="skipped", run_id=8), dict(conclusion=None),
+                        dict(status="waiting"), dict(started_at=None),
+                        dict(started_at="2026-01-01T00:00:59Z"),
+                        dict(completed_at="2026-01-01T00:01:10Z")]:
+            with self.subTest(changes=changes), patch.dict(self.prepare, changes):
+                self.observe(0)
+                self.observe(2, "--timeline")
+
+    def test_timeline_combines_pages_and_rounds_only_after_aggregation(self):
+        self.parallel_jobs()
+        self.prepare.update(started_at="2026-01-01T00:01:00Z", completed_at="2026-01-01T00:01:00.6Z")
+        self.gate.update(started_at="2026-01-01T00:01:01Z", completed_at="2026-01-01T00:01:01.6Z")
+        later = [dict(self.job, name="Later", id=i) for i in range(100, 198)]
+        self.jobs.update(total_count=101, jobs=[self.job, self.prepare, *later])
+        page = "actions/runs/7/attempts/2/jobs?per_page=100&page=2"
+        self.paths[page] = dict(total_count=101, jobs=[self.gate])
+        timeline = self.observe(0, "--timeline")["first_observed"]["timeline"]
+        self.assertEqual(timeline["single_job_seconds"], 1)
+        self.assertEqual(timeline["gap_seconds"], 118)
+        self.assertEqual(timeline["longest_gap_started_at"], "2026-01-01T00:01:01.6Z")
+        self.paths[page]["jobs"] = [self.prepare]
+        self.observe(2, "--timeline")
+
     def test_delivery_waits_for_both_intervals_and_measures_only_their_intersection(self):
         args = self.parallel_jobs()
         for begin, end, duration, overlap, tail, gap in [

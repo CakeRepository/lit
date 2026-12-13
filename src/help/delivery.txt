@@ -1,6 +1,7 @@
 usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
                     [--artifact NAME] [--environment NAME] [--run ID]
                     [--context NAME] [--prepare-job NAME --gate-job NAME]
+                    [--timeline]
 
 Read GitHub Actions metadata for a merged PR. Report elapsed seconds to
 the first observed successful job in a successful release run. This is a
@@ -19,6 +20,9 @@ historical observation of the workflow, never a deployment authorization.
   --prepare-job NAME
   --gate-job NAME  Measure overlap between two jobs in the delivery attempt.
                    Both must succeed before the named delivery job starts.
+  --timeline       Split time before delivery into time before the first job,
+                   gaps, and time with one or multiple jobs running in this
+                   attempt. The first interval can include earlier attempts.
 
 Exit 0 for observed, 1 for unconfirmed, 2 for invalid or incomplete data.
 No logs, artifact contents, repository checkouts or write access required.
