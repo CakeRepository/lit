@@ -1,4 +1,6 @@
 //! Read-only observations of delivery after a PR merges. No data here can admit a landing.
+mod timeline;
+
 use crate::{
     args::Args,
     collect::repository_parts,
@@ -22,6 +24,7 @@ struct Target<'a> {
     environment: Option<&'a str>,
     context: Option<&'a str>,
     parallel: Option<(&'a str, &'a str)>,
+    timeline: bool,
     run: Option<u64>,
 }
 
@@ -34,7 +37,7 @@ fn positive(s: &str) -> Result<u64> {
 
 impl<'a> Target<'a> {
     fn parse(arguments: &'a [String]) -> Result<Self> {
-        let a = Args::parse(
+        let a = Args::with_options(
             arguments,
             &[
                 "--pr",
@@ -47,6 +50,8 @@ impl<'a> Target<'a> {
                 "--gate-job",
                 "--run",
             ],
+            &["--timeline"],
+            &[],
         )?;
         let [repo] = a.positional[..] else {
             return Err("Expected OWNER/REPO".into());
@@ -97,6 +102,7 @@ impl<'a> Target<'a> {
             environment,
             context,
             parallel,
+            timeline: a.has("--timeline"),
             run: a.optional("--run").map(positive).transpose()?,
         })
     }
@@ -153,13 +159,18 @@ fn success(v: &Value) -> bool {
     text(v, "status") == Ok("completed") && text(v, "conclusion") == Ok("success")
 }
 
-fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
+fn check_job_identity(run: &Value, job: &Value) -> Result<()> {
     if job.field("run_id")?.number()? != id(run)?
         || job.field("run_attempt")?.number()? != run.field("run_attempt")?.number()?
         || text(job, "head_sha")? != text(run, "head_sha")?
     {
         return Err("Mismatched job identity".into());
     }
+    Ok(())
+}
+
+fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
+    check_job_identity(run, job)?;
     let start = stamp(job, "started_at")?;
     let end = stamp(job, "completed_at")?;
     if start < stamp(run, "created_at")? || end < start {
@@ -503,8 +514,13 @@ impl Target<'_> {
                 elapsed(landing.merged, end)?,
             ),
         ]);
-        if let (Value::Object(fields), Some(times)) = (&mut observation, parallel) {
-            fields.insert("preparation".into(), times);
+        if let Value::Object(fields) = &mut observation {
+            if let Some(times) = parallel {
+                fields.insert("preparation".into(), times);
+            }
+            if self.timeline {
+                fields.insert("timeline".into(), timeline::measure(run, &jobs, start)?);
+            }
         }
         Ok(Observed(observation))
     }
