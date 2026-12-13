@@ -21,6 +21,7 @@ struct Target<'a> {
     artifact: Option<&'a str>,
     environment: Option<&'a str>,
     context: Option<&'a str>,
+    parallel: Option<(&'a str, &'a str)>,
     run: Option<u64>,
 }
 
@@ -42,6 +43,8 @@ impl<'a> Target<'a> {
                 "--artifact",
                 "--environment",
                 "--context",
+                "--prepare-job",
+                "--gate-job",
                 "--run",
             ],
         )?;
@@ -61,6 +64,23 @@ impl<'a> Target<'a> {
         let artifact = a.optional("--artifact");
         let environment = a.optional("--environment");
         let context = a.optional("--context");
+        let parallel = match (a.optional("--prepare-job"), a.optional("--gate-job")) {
+            (None, None) => None,
+            (Some(p), Some(g))
+                if !p.trim().is_empty()
+                    && !g.trim().is_empty()
+                    && p != g
+                    && p != job
+                    && g != job =>
+            {
+                Some((p, g))
+            }
+            _ => {
+                return Err(
+                    "Specify both --prepare-job and --gate-job with distinct job names".into(),
+                )
+            }
+        };
         if [Some(job), artifact, environment, context]
             .into_iter()
             .flatten()
@@ -76,6 +96,7 @@ impl<'a> Target<'a> {
             artifact,
             environment,
             context,
+            parallel,
             run: a.optional("--run").map(positive).transpose()?,
         })
     }
@@ -130,6 +151,57 @@ fn list(client: &Client, path: &str, key: &str) -> Result<Vec<Value>> {
 
 fn success(v: &Value) -> bool {
     text(v, "status") == Ok("completed") && text(v, "conclusion") == Ok("success")
+}
+
+fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
+    if job.field("run_id")?.number()? != id(run)?
+        || job.field("run_attempt")?.number()? != run.field("run_attempt")?.number()?
+        || text(job, "head_sha")? != text(run, "head_sha")?
+    {
+        return Err("Mismatched job identity".into());
+    }
+    let start = stamp(job, "started_at")?;
+    let end = stamp(job, "completed_at")?;
+    if start < stamp(run, "created_at")? || end < start {
+        return Err("Inconsistent delivery timestamps".into());
+    }
+    Ok((start, end))
+}
+
+// Both intervals must belong to the same successful attempt. Only their
+// intersection is observed overlap. The time after both finish includes waits.
+fn preparation(
+    run: &Value,
+    jobs: &[Value],
+    names: (&str, &str),
+    delivery: Timestamp,
+) -> Result<Option<Value>> {
+    let unique = |name: &str| {
+        let mut matches = jobs.iter().filter(|v| text(v, "name") == Ok(name));
+        let row = matches.next()?;
+        (matches.next().is_none() && success(row)).then_some(row)
+    };
+    let (Some(prep), Some(gate)) = (unique(names.0), unique(names.1)) else {
+        return Ok(None);
+    };
+    let (p0, p1) = job_span(run, prep)?;
+    let (g0, g1) = job_span(run, gate)?;
+    let ready = p1.max(g1);
+    if ready > delivery {
+        return Ok(None);
+    }
+    let start = p0.max(g0);
+    Ok(Some(object([
+        ("prepare_job", names.0.into()),
+        ("prepare_job_id", id(prep)?.into()),
+        ("gate_job", names.1.into()),
+        ("gate_job_id", id(gate)?.into()),
+        ("prepare_seconds", elapsed(p0, p1)?),
+        ("gate_seconds", elapsed(g0, g1)?),
+        ("overlap_seconds", elapsed(start, start.max(p1.min(g1)))?),
+        ("gate_to_ready_seconds", elapsed(g1, ready)?),
+        ("ready_to_job_start_seconds", elapsed(ready, delivery)?),
+    ])))
 }
 
 struct Landing<'a> {
@@ -367,14 +439,17 @@ impl Target<'_> {
         if !success(job) {
             return Ok(Unconfirmed("job has not succeeded"));
         }
-        if job.field("run_id")?.number()? != n
-            || job.field("run_attempt")?.number()? != attempt
-            || text(job, "head_sha")? != sha
-        {
-            return Err("Mismatched job identity".into());
-        }
-        let start = stamp(job, "started_at")?;
-        let end = stamp(job, "completed_at")?;
+        let (start, end) = job_span(run, job)?;
+        let parallel = if let Some(names) = self.parallel {
+            let Some(times) = preparation(run, &jobs, names, start)? else {
+                return Ok(Unconfirmed(
+                    "preparation or gate did not uniquely succeed before delivery",
+                ));
+            };
+            Some(times)
+        } else {
+            None
+        };
         let artifact = if let Some(name) = self.artifact {
             let artifacts = list(client, &format!("{path}/artifacts"), "artifacts")?;
             let mut matches = artifacts.iter().filter(|v| text(v, "name") == Ok(name));
@@ -406,7 +481,7 @@ impl Target<'_> {
         } else {
             Value::Null
         };
-        Ok(Observed(object([
+        let mut observation = object([
             ("deployment", deploy),
             ("run_id", n.into()),
             ("attempt", attempt.into()),
@@ -427,7 +502,11 @@ impl Target<'_> {
                 "merge_to_job_completion_seconds",
                 elapsed(landing.merged, end)?,
             ),
-        ])))
+        ]);
+        if let (Value::Object(fields), Some(times)) = (&mut observation, parallel) {
+            fields.insert("preparation".into(), times);
+        }
+        Ok(Observed(observation))
     }
 }
 

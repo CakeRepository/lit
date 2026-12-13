@@ -1433,6 +1433,54 @@ class DeliveryCLI(unittest.TestCase):
         self.assertEqual(row["deployment"]["created_to_start_seconds"], 30)
         self.assertEqual((row["attempt"], row["artifact_id"], row["deployment"]["id"]), (2, 11, 55))
 
+    def parallel_jobs(self):
+        self.prepare = dict(self.job, id=31, name="Prepare / Archive",
+                            started_at="2026-01-01T00:01:20Z", completed_at="2026-01-01T00:02:10Z")
+        self.gate = dict(self.job, id=32, name="Validate",
+                         started_at="2026-01-01T00:01:40Z", completed_at="2026-01-01T00:02:30Z")
+        self.jobs.update(total_count=3, jobs=[self.gate, self.job, self.prepare])
+        return ("--prepare-job", self.prepare["name"], "--gate-job", self.gate["name"])
+
+    def test_delivery_waits_for_both_intervals_and_measures_only_their_intersection(self):
+        args = self.parallel_jobs()
+        for begin, end, duration, overlap, tail, gap in [
+            ("01:20", "02:10", 50, 30, 0, 30),
+            ("01:00", "01:30", 30, 0, 0, 30),
+            ("02:30", "02:50", 20, 0, 20, 10),
+            ("01:10", "03:00", 110, 50, 30, 0),
+            ("01:50", "02:00", 10, 10, 0, 30),
+            ("02:20", "02:40", 20, 10, 10, 20),
+        ]:
+            with self.subTest(begin=begin, end=end):
+                self.prepare.update(started_at=f"2026-01-01T00:{begin}Z", completed_at=f"2026-01-01T00:{end}Z")
+                row = self.observe(0, *args)["first_observed"]
+                self.assertEqual(row["preparation"], dict(
+                    prepare_job="Prepare / Archive", prepare_job_id=31, gate_job="Validate", gate_job_id=32,
+                    prepare_seconds=duration, gate_seconds=50, overlap_seconds=overlap,
+                    gate_to_ready_seconds=tail, ready_to_job_start_seconds=gap))
+                self.assertEqual(row["deployment"]["id"], 55)
+        self.assertNotIn("preparation", self.observe(0)["first_observed"])
+        self.artifact.update(expired=True)
+        self.observe(1, *args)
+
+    def test_parallel_evidence_rejects_late_missing_duplicate_or_mismatched_jobs(self):
+        args = self.parallel_jobs()
+        for job in (self.prepare, self.gate):
+            for code, changes in [
+                (1, dict(name="unrelated")), (1, dict(conclusion="skipped")), (1, dict(conclusion="failure")),
+                (1, dict(completed_at="2026-01-01T00:03:01Z")), (2, dict(head_sha="e" * 40)),
+                (2, dict(started_at="2026-01-01T00:00:59Z")), (2, dict(completed_at="2026-01-01T00:01:00Z")),
+                (2, dict(run_attempt=1)), (2, dict(run_id=3)),
+            ]:
+                with self.subTest(job=job["id"], changes=changes), patch.dict(job, changes):
+                    self.observe(code, *args)
+            with patch.dict(self.jobs, total_count=4, jobs=self.jobs["jobs"] + [dict(job, id=50)]):
+                self.observe(1, *args)
+        self.api.calls.clear()
+        for wrong in (args[:2], args[2:], (*args[:3], "Roll out"), (*args[:3], args[1]), (*args[:3], " ")):
+            self.observe(2, *wrong)
+        self.assertEqual(self.api.calls, [])
+
     def source_statuses(self):
         head = "d" * 40
         self.pr["head"] = dict(sha=head)
