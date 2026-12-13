@@ -1,16 +1,17 @@
 usage: concurrent-merge [-h]
-                        {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+                        {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
                         ...
 
 Batch reviewed GitHub PRs and test their combined Git tree.
 
 positional arguments:
-  {collect,intake,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+  {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
     collect             Snapshot the ready changes (the GitHub merge queue, or
                         PRs picked by number, label or approvals) and fetch
                         their pinned inputs into a bare copy
     intake              Batch ready PRs ahead of GitHub's merge queue (ready,
                         drain, tick, withdraw, report)
+    delivery            Trace a merged PR to an observed release job
     proof               Pack, sign, push, verify and take signed test results
                         (concurrent-merge proof -h)
     preview             Predict the combined tree before original PRs enter

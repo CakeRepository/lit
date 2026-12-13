@@ -241,6 +241,25 @@ With `--stack-depth 1` (the action's `stack-depth` input; `auto` stacks only whi
 
 Use a GitHub App token: branches and PRs created with the workflow's own `GITHUB_TOKEN` start no checks. The App needs read and write access to contents, pull requests and workflows, and read access to actions, checks, commit statuses and issues. The other intake actions are `ready N...` to pin named PRs, `drain [--no-wait]` to resume, `withdraw N HEAD` to take a pin back, and `report N` to count the workflow runs a landed batch used.
 
+## Follow a merge through release
+
+Run `lit delivery` with the GitHub Actions job that actually delivers the change. Choose a separate job for each destination. For example, a successful lab run can skip the production job entirely.
+
+```sh
+lit delivery owner/repo --pr 123 --workflow release.yml \
+  --job "Deploy production" --environment production --artifact deployment-evidence
+```
+
+The native command reads the PR's merge timestamp and commit, then looks for that commit on the PR's base branch in the same repository. It considers push, scheduled and manually dispatched workflows. It requires success for both the run and one uniquely named job in the run's latest attempt. It reports the earliest matching job completion among those attempts. Compare `merge_to_run_seconds`, `run_to_job_seconds` and `job_seconds` to see where time went. The middle interval includes earlier jobs and any waiting time.
+
+- Use `--environment` for a GitHub Actions deployment. The environment and SHA must match and a success status must link to the exact job. The time from deployment creation to job start can include scheduling and approvals.
+- Use `--artifact` for a named release record, such as a specific channel manifest. The artifact must be unexpired, unique in the run and created during the job. GitHub's artifact metadata identifies the run, so a concurrent job could also have created it.
+- If a later release combined changes, pass its explicit `--run ID`. Lit checks Git ancestry and labels the relationship `descendant`. A later revert can leave the original commit in history.
+
+The JSON is historical evidence about the configured workflow. It cannot certify artifact contents, prove a customer installed a release or authorize a promotion. Read access to pull requests, Actions and repository contents is sufficient. Environment matching also needs read access to deployments. Lit makes only GET requests and reads no logs or artifact contents.
+
+Exit 0 means `observed`. Exit 1 means `unconfirmed` and includes reasons for nonmatching runs. Exit 2 means invalid input or an API or data error. A changing or incomplete listing, including a search over 1,000 results, fails the report. Recheck after the release finishes if the job is still pending.
+
 ## Record what a test job consumed
 
 `trace` runs one job under `strace` in a fresh detached checkout and writes a footprint. Every path the job opened, executed, inspected or listed before it wrote that path counts as an input. Checkout inputs are recorded as the traced commit's Git entries: file modes and blob IDs, directory listings, and paths the job looked for and did not find. Files read outside the checkout are hashed, and environment variables are recorded as hashes. Reads of the checkout's own `.git` mark the job as revision-specific, and network connections are listed.

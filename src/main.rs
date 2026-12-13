@@ -6,6 +6,7 @@ mod assembly;
 mod cache_report;
 mod changes;
 mod collect;
+mod delivery;
 mod files;
 mod footprint;
 mod git;
@@ -44,6 +45,7 @@ type Native = fn(&[String]) -> i32;
 const NATIVE: &[(&str, Native)] = &[
     ("collect", collect::command),
     ("intake", intake::command),
+    ("delivery", delivery::command),
     ("proof", proof::command),
     ("preview", preview::command),
     ("run", run::command),

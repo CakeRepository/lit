@@ -1357,3 +1357,135 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("--boarding-window", "5", "tick")
         record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["tip"], tip)
+
+
+@unittest.skipUnless(os.environ.get("LIT_BIN"), "requires native delivery")
+class DeliveryCLI(unittest.TestCase):
+    """Run the binary with synthetic credentials and only the expected GETs available."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.api = FakeGitHub(self.root, REPO)
+        self.addCleanup(self.api.close)
+        self.api.answer = self.answer
+        self.sha = "a" * 40
+        repo = dict(full_name=REPO)
+        self.pr = dict(number=3, merged=True, merge_commit_sha=self.sha,
+                       merged_at="2026-01-01T00:00:00Z", base=dict(ref="main", repo=repo))
+        self.run_row = dict(id=7, repository=repo, head_repository=repo, head_sha=self.sha,
+                            head_branch="main", path=".github/workflows/release.yml",
+                            run_attempt=2, event="workflow_dispatch", status="completed",
+                            conclusion="success", created_at="2026-01-01T00:01:00Z")
+        self.job = dict(id=12, name="Roll out", head_sha=self.sha, status="completed",
+                        conclusion="success", run_id=7, run_attempt=2,
+                        html_url=f"https://github.com/{REPO}/actions/runs/7/job/12",
+                        started_at="2026-01-01T00:03:00Z", completed_at="2026-01-01T00:04:00Z")
+        self.artifact = dict(id=11, workflow_run=dict(id=7, head_sha=self.sha), name="receipt",
+                             expired=False, created_at="2026-01-01T00:03:54Z")
+        self.deployment = dict(id=55, environment="prod east", sha=self.sha,
+                               performed_via_github_app=dict(slug="github-actions"),
+                               created_at="2026-01-01T00:02:30Z")
+        self.status = dict(state="success", environment="prod east", log_url=self.job["html_url"],
+                           created_at="2026-01-01T00:04:01Z")
+        self.runs = dict(total_count=1, workflow_runs=[self.run_row])
+        self.jobs = dict(total_count=1, jobs=[self.job])
+        self.paths = {
+            "pulls/3": self.pr,
+            f"actions/workflows/release.yml/runs?head_sha={self.sha}&per_page=100&page=1": self.runs,
+            "actions/runs/7": self.run_row,
+            "actions/runs/7/attempts/2/jobs?per_page=100&page=1": self.jobs,
+            "actions/runs/7/artifacts?per_page=100&page=1": dict(total_count=1, artifacts=[self.artifact]),
+            f"deployments?sha={self.sha}&environment=prod%20east&per_page=100&page=1": [self.deployment],
+            "deployments/55/statuses?per_page=100&page=1": [self.status],
+        }
+
+    def answer(self, raw):
+        path = raw.removeprefix(f"/repos/{REPO}/")
+        return (200, self.paths[path]) if path in self.paths else (404, {})
+
+    def observe(self, code, *extra, evidence=True):
+        requirements = ("--environment", "prod east", "--artifact", "receipt") if evidence else ()
+        result = lit(self.root, self.api.env(), "delivery", REPO, "--pr", "3",
+                     "--workflow", "release.yml", "--job", "Roll out", *requirements, *extra)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertTrue(all(method == "GET" for method, _ in self.api.calls))
+        if code == 2:
+            self.assertFalse(result.stdout)
+            return
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "observed" if code == 0 else "unconfirmed")
+        self.assertEqual(report["first_observed"] is None, code == 1)
+        return report
+
+    def test_job_and_environment_timing_with_a_separate_lab_run(self):
+        self.runs.update(total_count=2, workflow_runs=[dict(self.run_row, id=5), self.run_row])
+        self.paths["actions/runs/5/attempts/2/jobs?per_page=100&page=1"] = dict(
+            total_count=1, jobs=[dict(self.job, id=10, run_id=5, conclusion="skipped")])
+        report = self.observe(0)
+        self.assertEqual(report["unconfirmed_runs"][0]["run_id"], 5)
+        row = report["first_observed"]
+        self.assertEqual(row["relationship"], "exact")
+        self.assertEqual([row[k] for k in ("merge_to_run_seconds", "run_to_job_seconds",
+                                         "job_seconds", "merge_to_job_completion_seconds")], [60, 120, 60, 240])
+        self.assertEqual(row["deployment"]["created_to_start_seconds"], 30)
+        self.assertEqual((row["attempt"], row["artifact_id"], row["deployment"]["id"]), (2, 11, 55))
+
+    def test_reject_unrelated_or_incomplete_evidence(self):
+        for row, key, wrong in [
+            (self.run_row, "path", ".github/workflows/other.yml"),
+            (self.run_row, "head_branch", "test"),
+            (self.run_row, "event", "pull_request_target"),
+            (self.run_row, "head_repository", dict(full_name="fork/repo")),
+            (self.run_row, "conclusion", "failure"),
+            (self.run_row, "created_at", "2025-12-31T23:59:59Z"),
+            (self.job, "name", "Roll out preview"),
+            (self.job, "conclusion", "skipped"),
+            (self.job, "status", "waiting"),
+            (self.artifact, "expired", True),
+            (self.artifact, "created_at", "2026-01-01T00:01:05Z"),
+            (self.artifact, "name", "receipt-lab"),
+            (self.artifact, "workflow_run", dict(id=6, head_sha=self.sha)),
+            (self.deployment, "sha", "b" * 40),
+            (self.deployment, "performed_via_github_app", dict(slug="other")),
+            (self.status, "log_url", self.job["html_url"] + "3"),
+            (self.status, "environment", "lab"),
+            (self.status, "state", "waiting"),
+        ]:
+            with self.subTest(key=key, wrong=wrong), patch.dict(row, {key: wrong}):
+                self.observe(1)
+        self.jobs.update(total_count=2, jobs=[self.job, dict(self.job, id=14)])
+        self.observe(1)
+        self.runs.update(total_count=0, workflow_runs=[])
+        self.observe(1)
+
+    def test_refuse_to_guess_from_inconsistent_records(self):
+        for row, changes in [
+            (self.pr, dict(merged=False)),
+            (self.pr, dict(merge_commit_sha="../bad")),
+            (self.runs, dict(total_count=1001)),
+            (self.jobs, dict(total_count=2)),
+            (self.job, dict(run_attempt=1)),
+            (self.job, dict(head_sha="c" * 40)),
+            (self.job, dict(completed_at="2026-01-01T00:02:00Z")),
+        ]:
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                self.observe(2, evidence=False)
+        self.api.calls.clear()
+        self.observe(2, "--workflow", "../other.yml")
+        self.assertEqual(self.api.calls, [])
+
+    def test_later_release_requires_explicit_run_and_verified_ancestry(self):
+        later = "b" * 40
+        self.run_row.update(head_sha=later)
+        self.job.update(head_sha=later)
+        self.observe(1, evidence=False)
+        comparison = dict(status="diverged", merge_base_commit=dict(sha="c" * 40))
+        self.paths[f"compare/{self.sha}...{later}?per_page=1"] = comparison
+        self.observe(1, "--run", "7", evidence=False)
+        comparison.update(status="ahead")
+        self.observe(1, "--run", "7", evidence=False)
+        comparison["merge_base_commit"]["sha"] = self.sha
+        report = self.observe(0, "--run", "7", evidence=False)
+        self.assertEqual(report["first_observed"]["relationship"], "descendant")
