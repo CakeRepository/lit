@@ -20,6 +20,7 @@ struct Target<'a> {
     job: &'a str,
     artifact: Option<&'a str>,
     environment: Option<&'a str>,
+    context: Option<&'a str>,
     run: Option<u64>,
 }
 
@@ -40,6 +41,7 @@ impl<'a> Target<'a> {
                 "--job",
                 "--artifact",
                 "--environment",
+                "--context",
                 "--run",
             ],
         )?;
@@ -58,12 +60,13 @@ impl<'a> Target<'a> {
         let job = a.required("--job")?;
         let artifact = a.optional("--artifact");
         let environment = a.optional("--environment");
-        if [Some(job), artifact, environment]
+        let context = a.optional("--context");
+        if [Some(job), artifact, environment, context]
             .into_iter()
             .flatten()
             .any(|v| v.trim().is_empty())
         {
-            return Err("Expected a nonempty job, artifact or environment name".into());
+            return Err("Expected a nonempty job, artifact, environment or context name".into());
         }
         Ok(Self {
             repo,
@@ -72,6 +75,7 @@ impl<'a> Target<'a> {
             job,
             artifact,
             environment,
+            context,
             run: a.optional("--run").map(positive).transpose()?,
         })
     }
@@ -236,8 +240,43 @@ impl Target<'_> {
             }
         }
         observed.sort_by_key(|(end, n, _)| (*end, *n));
-        let found = !observed.is_empty();
-        let report = object([
+        let mut first = observed.into_iter().next();
+        let mut timing = std::collections::BTreeMap::new();
+        if let Some(context) = self.context {
+            let head = text(pr.field("head")?, "sha")?;
+            if !valid_oid(head) {
+                return Err("Invalid PR source head".into());
+            }
+            let green = crate::intake::trusted_green_at(
+                client,
+                text(base.field("repo")?, "full_name")?,
+                head,
+                context,
+                landing.merged,
+            )?;
+            let mut to_merge = Value::Null;
+            let mut to_job = Value::Null;
+            if let Some(start) = &green {
+                let start = start.parse().map_err(|_| "Invalid green timestamp")?;
+                to_merge = elapsed(start, landing.merged)?;
+                if let Some((end, _, _)) = &first {
+                    to_job = elapsed(start, *end)?;
+                }
+            } else {
+                first = None;
+                timing.insert("reason".into(), "No trusted green status at merge".into());
+            }
+            timing.insert("source_head".into(), head.into());
+            timing.insert("context".into(), context.into());
+            timing.insert(
+                "trusted_green_at".into(),
+                green.map_or(Value::Null, Value::String),
+            );
+            timing.insert("trusted_green_to_merge_seconds".into(), to_merge);
+            timing.insert("trusted_green_to_job_completion_seconds".into(), to_job);
+        }
+        let found = first.is_some();
+        let mut report = object([
             ("repository", self.repo.into()),
             ("pr", self.pr.into()),
             ("branch", landing.branch.into()),
@@ -257,15 +296,12 @@ impl Target<'_> {
                 "status",
                 if found { "observed" } else { "unconfirmed" }.into(),
             ),
-            (
-                "first_observed",
-                observed
-                    .into_iter()
-                    .next()
-                    .map_or(Value::Null, |(_, _, v)| v),
-            ),
+            ("first_observed", first.map_or(Value::Null, |(_, _, v)| v)),
             ("unconfirmed_runs", Value::Array(attempts)),
         ]);
+        if let Value::Object(fields) = &mut report {
+            fields.extend(timing);
+        }
         Ok((report, found))
     }
 

@@ -1424,6 +1424,7 @@ class DeliveryCLI(unittest.TestCase):
         self.paths["actions/runs/5/attempts/2/jobs?per_page=100&page=1"] = dict(
             total_count=1, jobs=[dict(self.job, id=10, run_id=5, conclusion="skipped")])
         report = self.observe(0)
+        self.assertNotIn("trusted_green_at", report)
         self.assertEqual(report["unconfirmed_runs"][0]["run_id"], 5)
         row = report["first_observed"]
         self.assertEqual(row["relationship"], "exact")
@@ -1431,6 +1432,69 @@ class DeliveryCLI(unittest.TestCase):
                                          "job_seconds", "merge_to_job_completion_seconds")], [60, 120, 60, 240])
         self.assertEqual(row["deployment"]["created_to_start_seconds"], 30)
         self.assertEqual((row["attempt"], row["artifact_id"], row["deployment"]["id"]), (2, 11, 55))
+
+    def source_statuses(self):
+        head = "d" * 40
+        self.pr["head"] = dict(sha=head)
+        self.pages = f"commits/{head}/statuses?per_page=100&page="
+        self.green = dict(context="Trusted source", creator=dict(login="github-actions[bot]"),
+                          target_url=f"https://github.com/{REPO}/actions/runs/48",
+                          created_at="2025-12-31T23:59:00Z", state="success")
+        self.paths[self.pages + "1"] = [self.green]
+
+    def test_measure_green_streak_on_source_across_pages(self):
+        self.source_statuses()
+        self.paths[self.pages + "1"] = [
+            dict(self.green, created_at="2026-01-01T00:01:00Z", state="failure"),
+            self.green, *[dict(self.green, context="other", state="pending")] * 98,
+        ]
+        self.paths[self.pages + "2"] = [
+            dict(self.green, created_at="2025-12-31T23:58:00Z"),
+            dict(self.green, created_at="2025-12-31T23:57:00Z", state="pending"),
+            dict(self.green, created_at="2025-12-31T23:56:00Z"),
+        ]
+        report = self.observe(0, "--context", "Trusted source")
+        self.assertEqual(report["source_head"], self.pr["head"]["sha"])
+        self.assertEqual(report["trusted_green_at"], "2025-12-31T23:58:00Z")
+        self.assertEqual(report["trusted_green_to_merge_seconds"], 120)
+        self.assertEqual(report["trusted_green_to_job_completion_seconds"], 360)
+        self.artifact.update(expired=True)
+        report = self.observe(1, "--context", "Trusted source")
+        self.assertEqual(report["trusted_green_to_merge_seconds"], 120)
+        self.assertIsNone(report["trusted_green_to_job_completion_seconds"])
+
+    def test_do_not_substitute_a_prior_success_or_a_late_retry(self):
+        self.source_statuses()
+        for changes in [dict(state="pending"), dict(state="failure"), dict(creator=None),
+                        dict(creator=dict(login="someone")),
+                        dict(target_url="https://github.com/other/repo/actions/runs/48"),
+                        dict(target_url=self.green["target_url"] + "/job/9")]:
+            with self.subTest(changes=changes):
+                self.paths[self.pages + "1"] = [
+                    dict(self.green, created_at="2026-01-01T00:00:01Z"),
+                    dict(self.green, created_at="2026-01-01T00:00:00Z", **changes),
+                    self.green,
+                ]
+                report = self.observe(1, "--context", "Trusted source")
+                self.assertIsNone(report["trusted_green_at"])
+                self.assertIsNone(report["trusted_green_to_merge_seconds"])
+                self.assertIsNone(report["trusted_green_to_job_completion_seconds"])
+        self.observe(1, "--context", "Other source")
+        self.observe(0)
+
+    def test_incomplete_or_inconsistent_source_history_is_an_error(self):
+        self.source_statuses()
+        self.paths[self.pages + "1"] = [self.green] * 100  # page two is unavailable
+        self.observe(2, "--context", "Trusted source")
+        self.paths[self.pages + "1"] = [self.green, dict(self.green, created_at="2025-12-31T23:59:50Z")]
+        self.observe(2, "--context", "Trusted source")
+        self.green.update(created_at="bad")
+        self.observe(2, "--context", "Trusted source")
+        self.pr.update(head=dict(sha="../bad"))
+        self.observe(2, "--context", "Trusted source")
+        self.api.calls.clear()
+        self.observe(2, "--context", " ")
+        self.assertEqual(self.api.calls, [])
 
     def test_reject_unrelated_or_incomplete_evidence(self):
         for row, key, wrong in [

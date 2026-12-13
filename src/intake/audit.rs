@@ -37,6 +37,52 @@ fn queue_pr(branch: &str) -> Option<u64> {
     }
     id.parse().ok()
 }
+/// GitHub lists statuses newest first. Only the uninterrupted success streak
+/// in force at merge counts. A later retry must never reset the delivery clock.
+pub(crate) fn trusted_green_at(
+    client: &Client,
+    repo: &str,
+    head: &str,
+    context: &str,
+    end: jiff::Timestamp,
+) -> std::result::Result<Option<String>, String> {
+    let mut green = None;
+    let mut previous = None;
+    for page in 1.. {
+        let rows = client.get(&format!(
+            "repos/{repo}/commits/{head}/statuses?per_page=100&page={page}"
+        ))?;
+        let rows = rows.array()?;
+        for row in rows {
+            if row.field("context")?.string()? != context {
+                continue;
+            }
+            let stamp = row.field("created_at")?.string()?;
+            let at = date(stamp).map_err(|e| e.to_string())?;
+            if previous.is_some_and(|newer| at > newer) {
+                return Err("Out-of-order commit statuses".into());
+            }
+            previous = Some(at);
+            if at > end {
+                continue;
+            }
+            if string(row, "state") != Some("success")
+                || row.get("creator").and_then(|v| string(v, "login"))
+                    != Some("github-actions[bot]")
+                || string(row, "target_url")
+                    .and_then(|u| guard::run_id(repo, u))
+                    .is_none()
+            {
+                return Ok(green);
+            }
+            green = Some(stamp.to_owned());
+        }
+        if rows.len() < 100 {
+            break;
+        }
+    }
+    Ok(green)
+}
 impl Intake<'_> {
     fn latency(&self, n: u64, head: &str, landed: bool) -> Result<Value> {
         let repo = self.src.repository;
@@ -46,34 +92,12 @@ impl Intake<'_> {
         } else {
             None
         };
-        let mut green = None;
-        if let Some(end) = merged {
-            'pages: for page in 1.. {
-                let rows = self.src.client.get(&format!(
-                    "repos/{repo}/commits/{head}/statuses?per_page=100&page={page}"
-                ))?;
-                let rows = rows.array()?;
-                for row in rows {
-                    let stamp = row.field("created_at")?.string()?;
-                    if string(row, "context") != Some(self.src.context) || stamp > end {
-                        continue;
-                    }
-                    if string(row, "state") != Some("success")
-                        || row.get("creator").and_then(|v| string(v, "login"))
-                            != Some("github-actions[bot]")
-                        || string(row, "target_url")
-                            .and_then(|u| guard::run_id(repo, u))
-                            .is_none()
-                    {
-                        break 'pages;
-                    }
-                    green = Some(stamp.to_owned());
-                }
-                if rows.len() < 100 {
-                    break;
-                }
+        let green = match merged {
+            Some(end) => {
+                trusted_green_at(self.src.client, repo, head, self.src.context, date(end)?)?
             }
-        }
+            None => None,
+        };
         let elapsed = green
             .as_ref()
             .zip(merged)

@@ -1,5 +1,6 @@
 //! Coordinate reviewed source revisions through the protected GitHub merge queue.
 mod audit;
+pub(crate) use audit::trusted_green_at;
 mod coordinator;
 mod direct;
 mod guard;
