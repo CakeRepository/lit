@@ -1,0 +1,18 @@
+usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
+                    [--artifact NAME] [--environment NAME] [--run ID]
+
+Read GitHub Actions metadata for a merged PR. Report elapsed seconds to
+the first observed successful job in a successful release run. This is a
+historical observation of the workflow, never a deployment authorization.
+
+  --pr N           Merged pull request number
+  --workflow FILE  Workflow filename on the PR's base branch (e.g. release.yml)
+  --job NAME       Exact, unique deployment or publication job name
+  --artifact NAME  Also require a retained artifact created during that job
+  --environment NAME
+                   Require an Actions deployment success linked to that job
+  --run ID         Inspect one run, allowing a proven descendant of the merge
+                   commit. By default search only the exact merge SHA.
+
+Exit 0 for observed, 1 for unconfirmed, 2 for invalid or incomplete data.
+No logs, artifact contents, repository checkouts or write access required.
