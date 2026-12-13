@@ -815,6 +815,33 @@ class SignedProofCLI(unittest.TestCase):
             self.assertIn("signature does not match", command("verify", proof, *common, "--into", "bad", code=1))
             self.assertFalse((work / "bad").exists())
 
+            # The signed job owns one table shared by several unit records.
+            # Check both engines, including the case where all votes are held.
+            job = work / "store" / "frontend"
+            (job / "units").mkdir(parents=True)
+            (job / "symbols").mkdir()
+            oid = "d" * 40
+            table = {"render": "fixture"}
+            (job / "symbols" / f"{oid}.json").write_text(json.dumps(table))
+            for name in ("a", "b", "c"):
+                unit = dict(exit_code=0, incomplete=[], tracked=["lib.ts"], symbols={"lib.ts": ["render"]})
+                row = dict(bundle, tracked={"lib.ts": ["100644", oid]}, units={name: unit})
+                (job / "units" / f"{name}.json").write_text(json.dumps(row))
+            archive = "frontend.json.gz"
+            command("pack", "--store", "store", "--job", "frontend", "--repository", "o/r",
+                    "--image", "image", "--out", archive)
+            for who in ("one", "two"):
+                command("sign", archive, "--key", who)
+                command("push", archive, "--remote", "origin")
+            command("take", "--remote", "origin", *common, "--quorum", "3", "--into", "held")
+            self.assertFalse((work / "held/frontend").exists())
+            command("take", "--remote", "origin", *common, "--quorum", "2", "--into", "combined")
+            dest = work / "combined/frontend"
+            self.assertEqual(json.loads((dest / "symbols" / f"{oid}.json").read_text()), table)
+            self.assertEqual(len(list((dest / "units").glob("*.json"))), 3)
+            self.assertEqual(json.loads((dest / "proof-signers.json").read_text()),
+                             {name: ["one", "two"] for name in ("a", "b", "c")})
+
 
 class FootprintSelectionCLI(unittest.TestCase):
     def setUp(self):

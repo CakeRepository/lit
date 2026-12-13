@@ -1,5 +1,6 @@
 //! Store signed proofs and audit books in Git, using leases on published refs.
 use super::*;
+use std::rc::Rc;
 const PREFIX: &str = "refs/heads/lit/proof/";
 const BOOK_REF: &str = "refs/heads/lit/audits";
 
@@ -232,8 +233,24 @@ fn agreement(bundle: &Value, name: &str) -> Result<String> {
 struct Vote {
     signers: BTreeSet<String>,
     bundle: Value,
-    symbols: Option<Value>,
+    symbols: Option<Rc<Value>>,
 }
+
+impl Vote {
+    // Consume the winning votes after all disagreements and votes below
+    // quorum have been dropped. The last owner publishes the job's tables.
+    // This preserves the final writer even for overlapping sources A, B, A.
+    fn write(self, dir: &Path, name: &str) -> Result<Value> {
+        payload::write_record(dir, name, &self.bundle)?;
+        if let Some(tables) = self.symbols.and_then(Rc::into_inner) {
+            payload::write_symbols(dir, Some(&tables))?;
+        }
+        Ok(Value::Array(
+            self.signers.iter().map(|s| external(s)).collect(),
+        ))
+    }
+}
+
 pub fn take(
     args: &Args<'_>,
     repo: &Repo,
@@ -332,6 +349,10 @@ pub fn take(
             ("fingerprint", external(&proof.fingerprint)),
         ]));
         for (job, part) in map(proof.payload.field("jobs")?)? {
+            // The tables belong to this signed job. Only votes that select
+            // their bundle from this source should retain a reference.
+            let tables = part.get("symbols").filter(|v| v.truthy());
+            let mut symbols = None;
             for (name, bundle) in map(part.field("units")?)? {
                 let key = (job.clone(), name.clone(), agreement(bundle, name)?);
                 votes
@@ -339,7 +360,9 @@ pub fn take(
                     .or_insert_with(|| Vote {
                         signers: BTreeSet::new(),
                         bundle: bundle.clone(),
-                        symbols: part.get("symbols").cloned(),
+                        symbols: tables.map(|tables| {
+                            Rc::clone(symbols.get_or_insert_with(|| Rc::new(tables.clone())))
+                        }),
                     })
                     .signers
                     .insert(proof.signer.clone());
@@ -364,12 +387,8 @@ pub fn take(
         let mut index = Map::new();
         for (name, slot) in units {
             if let Some(vote) = slot {
-                payload::write_record(&dir, &name, &vote.bundle)?;
-                payload::write_symbols(&dir, vote.symbols.as_ref())?;
-                index.insert(
-                    name,
-                    Value::Array(vote.signers.iter().map(|s| external(s)).collect()),
-                );
+                let signers = vote.write(&dir, &name)?;
+                index.insert(name, signers);
             } else {
                 println!("Signers disagree about {job} {name}; it runs");
             }
@@ -400,4 +419,34 @@ pub fn take(
         println!("[\n{}\n]", items.join(",\n"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_tables_only_at_the_last_winning_unit_of_each_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let oid = "a".repeat(40);
+        let file = dir.join("symbols").join(format!("{oid}.json"));
+        let source = |name: &str| Rc::new(object([(oid.as_str(), name.into())]));
+        let vote = |tables| Vote {
+            signers: BTreeSet::from(["machine".to_owned()]),
+            bundle: Value::Null,
+            symbols: Some(tables),
+        };
+        let a = source("first");
+        let votes = [vote(a.clone()), vote(source("second")), vote(a)];
+        for (i, vote) in votes.into_iter().enumerate() {
+            vote.write(dir, &format!("unit-{i}")).unwrap();
+            match i {
+                0 => assert!(!file.exists()),
+                1 => assert_eq!(paths::read(&file).unwrap(), Value::from("second")),
+                _ => assert_eq!(paths::read(&file).unwrap(), Value::from("first")),
+            }
+        }
+        assert_eq!(fs::read_dir(dir.join("units")).unwrap().count(), 3);
+    }
 }
