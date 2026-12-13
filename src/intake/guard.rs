@@ -139,7 +139,7 @@ impl Sources<'_> {
     /// earlier read: admitting a batch and landing a PR on its own.
     pub fn pull_fresh(&self, numbers: &[u64]) -> Result<Pulled> {
         let now = super::coordinator::generation();
-        let sources = self.read_many(numbers)?;
+        let sources = self.read_many(numbers, "")?;
         // A fresh verification may be the first read after a push. The direct
         // status and the required status should use the same fresh observation.
         let mut seen = self.seen.borrow_mut();
@@ -149,7 +149,16 @@ impl Sources<'_> {
         }
         Ok(sources)
     }
-    fn read_many(&self, numbers: &[u64]) -> Result<Pulled> {
+    /// Read the active batch PR and its latest removal together. Never reuse
+    /// this observation across polls or add a timeline lookup to source PRs.
+    pub fn pull_batch(&self, n: u64) -> Result<Value> {
+        const HISTORY: &str = " lastRemoval:timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename}}";
+        self.read_many(&[n], HISTORY)?
+            .remove(&n)
+            .map(|(pr, _)| pr)
+            .ok_or_else(|| "Missing batch PR".into())
+    }
+    fn read_many(&self, numbers: &[u64], extra: &'static str) -> Result<Pulled> {
         let (owner, name) = self.repository.split_once('/').unwrap();
         let mut seen = BTreeSet::new();
         let numbers = numbers
@@ -162,7 +171,12 @@ impl Sources<'_> {
         }
         let mut sources = BTreeMap::new();
         for group in numbers.chunks(SOURCE_BATCH) {
-            let fields=group.iter().map(|n|format!("p{n}:pullRequest(number:{n}){{...LitSource}} r{n}:ref(qualifiedName:\"{}\"){{target{{oid}}}}",pin(*n))).collect::<Vec<_>>().join(" ");
+            let fields = group.iter().map(|n| {
+                format!(
+                    "p{n}:pullRequest(number:{n}){{...LitSource{extra}}} r{n}:ref(qualifiedName:\"{}\"){{target{{oid}}}}",
+                    pin(*n)
+                )
+            }).collect::<Vec<_>>().join(" ");
             let q=format!("query($owner:String!,$repo:String!){{repository(owner:$owner,name:$repo){{{fields}}}}} {}",include_str!("source.graphql").trim_end());
             let data = self.query(&q, object([("owner", owner.into()), ("repo", name.into())]))?;
             let found = data.field("repository")?;
@@ -500,6 +514,7 @@ mod tests {
             .collect();
         *src.seen.borrow_mut() = Some((super::super::coordinator::generation(), read.clone()));
         assert_eq!(src.pull_many(&[7]).unwrap(), read);
+        assert!(src.pull_batch(7).is_err());
         // A PR not read yet, and a read that must be fresh, go to GitHub (unreachable here).
         assert!(src.pull_many(&[7, 8]).is_err());
         assert!(src.pull_fresh(&[7]).is_err());
