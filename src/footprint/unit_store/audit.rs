@@ -95,39 +95,44 @@ impl Audits {
                 batch_ok
             };
             for signer in self.vouchers.get(name).into_iter().flatten() {
-                let row = signers.entry(signer.clone()).or_insert_with(|| {
-                    object([
-                        ("clean", 0u64.into()),
-                        ("failed", 0u64.into()),
-                        ("reset", Value::Null),
-                    ])
-                });
-                let Value::Object(state) = row else {
-                    return Err("Invalid signer audit record".into());
-                };
                 let count = counts.entry(signer.clone()).or_default();
                 if ok {
-                    let n = state
-                        .get("clean")
-                        .map(Value::number)
-                        .transpose()?
-                        .unwrap_or(0);
-                    state.insert("clean".into(), (n + 1).into());
                     count.0 += 1;
                 } else {
-                    let n = state
-                        .get("failed")
-                        .map(Value::number)
-                        .transpose()?
-                        .unwrap_or(0);
-                    state.insert("failed".into(), (n + 1).into());
-                    state.insert("clean".into(), 0u64.into());
-                    state.insert(
-                        "reset".into(),
-                        Value::String(cache::iso(jiff::Timestamp::now())),
-                    );
                     count.1 += 1;
                 }
+            }
+        }
+        // Filename order is not a history of independent audits. A miss
+        // resets this signer for the entire invocation, including later names.
+        let now = jiff::Timestamp::now();
+        for (signer, &(ok, wrong)) in &counts {
+            let row = signers.entry(signer.clone()).or_insert_with(|| {
+                object([
+                    ("clean", 0u64.into()),
+                    ("failed", 0u64.into()),
+                    ("reset", Value::Null),
+                ])
+            });
+            let Value::Object(state) = row else {
+                return Err("Invalid signer audit record".into());
+            };
+            let (key, increment) = if wrong == 0 {
+                ("clean", ok)
+            } else {
+                ("failed", wrong)
+            };
+            let total = state
+                .get(key)
+                .map(Value::number)
+                .transpose()?
+                .unwrap_or(0)
+                .checked_add(increment)
+                .ok_or("Signer audit count overflow")?;
+            state.insert(key.into(), total.into());
+            if wrong != 0 {
+                state.insert("clean".into(), 0u64.into());
+                state.insert("reset".into(), Value::String(cache::iso(now)));
             }
         }
         if !counts.is_empty() {

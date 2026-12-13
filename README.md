@@ -317,7 +317,7 @@ A proof counts only when an allowed signer in `.lit/allowed_signers` signed it, 
 Trust is earned rather than granted by the key. Two things make one machine's word count for less until it has a record:
 
 - **Agreement:** `take --quorum 2` uses a file's record only when at least two different signers report it alike: the same repository inputs with the same contents, the same directories listed, the same missing files and a pass. Timing and the machine itself are left out of the comparison. Signers that report a file differently leave it to run.
-- **Audits:** `cached-units --audit-book book.json` reruns each file a proof covers at its signers' share instead of `--audit-rate`. A new signer's share is 1, so everything it vouches for reruns. Every 20 clean audits halve the share, down to 5%. One wrong result puts it back to 1 and drops every proof that signer made before then; `take --audit-book` skips those.
+- **Audits** use the highest of `--audit-rate` and the shares for a file's signers when you run `cached-units --audit-book book.json`. A new signer's share is 100%. Every 20 clean audits halve it, down to 5%. Lit updates each signer once per invocation. If any of that signer's audited files fails, Lit counts every failure and resets the share to 100%. Passes in the same invocation still appear in the receipt. Only later clean runs rebuild the streak. `take --audit-book` skips proofs made before the reset.
 
 CI keeps the book at `refs/heads/lit/audits`, fetched before the run and pushed after it. The push fails rather than overwrite a newer book:
 

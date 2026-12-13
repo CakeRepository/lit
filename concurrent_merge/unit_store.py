@@ -262,10 +262,10 @@ def cached_units(
 
     audit_book: a file of each proof signer's audit record (proof.Book). A file
     reused from a proof whose store names its signers (proof take writes that)
-    is rerun at the highest of those signers' shares, not audit_rate, while mode
-    is enforce. Each rerun's pass or fail goes back into the book for every
-    signer who vouched for it, so a clean signer is checked less over time and
-    one wrong result drops the rest of that signer's earlier proofs.
+    is rerun at the highest of those signers' shares and audit_rate in enforce
+    mode. Update each signer once for this invocation. Any wrong result resets
+    that signer's clean streak and drops their earlier proofs, regardless of
+    the order of the files.
 
     host: compare files outside the checkout too. Off when the check runs on a
     machine unlike the one that recorded, as a merge queue's proof does.
@@ -407,9 +407,11 @@ def cached_units(
             else:
                 ok = batched is not None and (batched["exit_code"] == 0 or bool(named))
             for signer in vouched[n]:
-                book.record(signer, ok)
                 checked.setdefault(signer, dict(ok=0, wrong=0))["ok" if ok else "wrong"] += 1
         if checked:
+            now = datetime.now(timezone.utc)
+            for signer, counts in checked.items():
+                book.record_batch(signer, **counts, now=now)
             book.save(audit_book)
     predicted = [n for n in names if decisions[n]["reuse"]]
     row = dict(
