@@ -292,6 +292,40 @@ class AgreementTests(unittest.TestCase):
         self.assertEqual(vouched, [])
         self.assertTrue(any("disagree" in line for line in log))
 
+    def test_symbol_tables_are_written_once_per_selected_job(self):
+        store = self.root / "store"
+        oid = "d" * 40
+        for job in ("unit", "integration"):
+            for name in ("a", "b", "c"):
+                bundle = record(name=name, read=["100644", oid])
+                bundle["units"][name]["symbols"] = {"src/a.py": ["f"]}
+                proof.write_json(store / job / "units" / f"{name}.json", bundle)
+            proof.write_json(proof.symbols_path(store / job, oid), {"f": job})
+        out = proof.pack(store, ["unit", "integration"], repository="o/r", commit=COMMIT,
+                         tree=TREE, image=IMAGE, out=self.root / "proof.json.gz")
+        for signer in ("bench", "laptop"):
+            proof.push(out, proof.sign(out, self.keys[signer]), str(self.remote), self.repo)
+        with patch.object(proof, "write_json", wraps=proof.write_json) as write:
+            self.take(quorum=2)
+            writes = [(path.parent.parent.name, value) for (path, value), _ in write.call_args_list
+                      if path.parent.name == "symbols"]
+        self.assertCountEqual(writes, [("unit", {"f": "unit"}), ("integration", {"f": "integration"})])
+        self.take(into="waiting", quorum=3)
+        self.assertFalse((self.root / "waiting").exists())
+
+    def test_job_totals_are_stable_when_signatures_arrive_in_reverse_job_order(self):
+        proofs = []
+        store = self.root / "store"
+        for job in ("web", "api"):
+            proof.write_json(store / job / "units" / "sample.json", record())
+            out = proof.pack(store, [job], repository="o/r", commit=COMMIT, tree=TREE,
+                             image=IMAGE, out=self.root / job / "proof.json.gz")
+            proofs.append((out, proof.sign(out, self.keys["bench"])))
+        with patch.object(proof, "fetch", return_value=proofs):
+            accepted, _, log = self.take()
+        self.assertEqual(len(accepted), 2)
+        self.assertEqual([line.split()[2] for line in log if line.startswith("Took ")], ["api", "web"])
+
     def test_a_failed_audit_drops_what_that_signer_signed_before_it(self):
         self.publish("bench", read="x")
         book = proof.Book()

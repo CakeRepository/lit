@@ -397,6 +397,7 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
                     slot["signers"].add(payload["signer"])
                     slot.setdefault("bundle", bundle)
                     slot.setdefault("symbols", part.get("symbols", {}))
+                    slot.setdefault("source", len(accepted))
     agreed = {}
     for (job, name, _), slot in votes.items():
         if len(slot["signers"]) < quorum:
@@ -407,16 +408,21 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
     index = {}
     for job, files in agreed.items():
         directory = job_dir(store, job)
+        # Keep the final write from each selected proof in this job. Using
+        # the first occurrence would reverse precedence for A, B, A.
+        last = {slot["source"]: name for name, slot in files.items() if slot is not None}
         for name, slot in files.items():
             if slot is None:
                 log(f"Signers disagree about {job} {name}; it runs")
                 continue
             write_json(unit_path(directory, name), slot["bundle"])
-            for oid, table in slot["symbols"].items():
-                write_json(symbols_path(directory, oid), table)
+            if last[slot["source"]] == name:
+                for oid, table in slot["symbols"].items():
+                    write_json(symbols_path(directory, oid), table)
             index.setdefault(job, {})[name] = sorted(slot["signers"])
         write_json(directory / SIGNERS_INDEX, index.get(job, {}))
-    for job, files in index.items():
+    # Match the native job summary even if proofs arrive in a different order.
+    for job, files in sorted(index.items()):
         log(f"Took {len(files)} {job} files that {quorum} or more signers agree on")
     return accepted
 
