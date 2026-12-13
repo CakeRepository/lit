@@ -1433,6 +1433,83 @@ class DeliveryCLI(unittest.TestCase):
         self.assertEqual(row["deployment"]["created_to_start_seconds"], 30)
         self.assertEqual((row["attempt"], row["artifact_id"], row["deployment"]["id"]), (2, 11, 55))
 
+    def delivery_steps(self):
+        self.verify = dict(name="Verify", number=2, status="completed", conclusion="success",
+                           started_at="2026-01-01T00:03:00Z", completed_at="2026-01-01T00:03:00Z")
+        self.apply = dict(self.verify, name="Apply release", number=5, completed_at="2026-01-01T00:03:50Z")
+        # Use step numbers, even with ties, gaps, and a shuffled response.
+        other = dict(self.verify, name="Optional", number=3, conclusion="skipped",
+                     started_at=None, completed_at=None)
+        self.job["steps"] = [self.apply, other, self.verify]
+        return ("--step", "Verify", "--step", "Apply release")
+
+    def test_ordered_steps_use_only_the_observed_job_and_existing_requests(self):
+        args = self.delivery_steps()
+        baseline = self.observe(0, "--timeline")
+        calls = self.api.calls.copy()
+        self.api.calls.clear()
+        report = self.observe(0, "--timeline", *args)
+        self.assertEqual(self.api.calls, calls)
+        self.assertEqual(report.pop("required_steps"), ["Verify", "Apply release"])
+        self.assertEqual(report["first_observed"].pop("steps"), [
+            {k: step[k] for k in ("name", "number", "started_at", "completed_at")}
+            for step in (self.verify, self.apply)])
+        self.assertEqual(report, baseline)
+        with patch.dict(self.artifact, expired=True):
+            self.observe(1, *args)
+        with patch.dict(self.status, state="failure"):
+            self.observe(1, *args)
+        self.api.calls.clear()
+        for wrong in [("--step", " "), ("--step", "Verify", "--step=Verify")]:
+            self.observe(2, *wrong)
+        self.assertEqual(self.api.calls, [])
+
+    def test_successful_job_can_skip_or_reorder_required_steps(self):
+        args = self.delivery_steps()
+        for changes, reason in [
+            (dict(name="apply release"), "step missing"),
+            (dict(conclusion="skipped", started_at=None), "step has not succeeded"),
+            (dict(conclusion="failure"), "step has not succeeded"),
+            (dict(status="in_progress"), "step has not succeeded"),
+            (dict(number=1), "step out of order"),
+        ]:
+            with self.subTest(changes=changes), patch.dict(self.apply, changes):
+                self.observe(0)
+                self.assertEqual(self.observe(1, *args)["unconfirmed_runs"], [
+                    dict(run_id=7, step="Apply release", reason=reason)])
+        self.job["steps"].append(dict(self.verify, number=6, conclusion="skipped"))
+        self.assertEqual(self.observe(1, *args)["unconfirmed_runs"], [
+            dict(run_id=7, step="Verify", reason="ambiguous step name")])
+        self.observe(0, "--step=Apply release")
+
+    def test_step_evidence_cannot_be_combined_across_jobs_or_runs(self):
+        args = self.delivery_steps()
+        self.runs.update(total_count=2, workflow_runs=[dict(self.run_row, id=5), self.run_row])
+        earlier = dict(self.job, id=10, run_id=5, steps=[self.apply], completed_at="2026-01-01T00:03:55Z")
+        self.paths["actions/runs/5/attempts/2/jobs?per_page=100&page=1"] = dict(total_count=1, jobs=[earlier])
+        self.jobs.update(total_count=2, jobs=[self.job, dict(self.job, id=15, name="Another job")])
+        with patch.dict(self.job, steps=[self.verify]):
+            self.assertEqual([r["step"] for r in self.observe(1, *args, evidence=False)["unconfirmed_runs"]],
+                             ["Verify", "Apply release"])
+        self.assertEqual(self.observe(0, evidence=False)["first_observed"]["run_id"], 5)
+        self.assertEqual(self.observe(0, *args, evidence=False)["first_observed"]["run_id"], 7)
+        with patch.dict(self.job, run_attempt=1):
+            self.observe(2, *args, evidence=False)
+
+    def test_step_evidence_rejects_incomplete_or_inconsistent_metadata(self):
+        args = self.delivery_steps()
+        for changes in [dict(number=0), dict(number=2), dict(name=None), dict(started_at=None),
+                        dict(started_at="2026-01-01T00:02:59Z"),
+                        dict(started_at="2026-01-01T00:03:51Z"),
+                        dict(completed_at="2026-01-01T00:04:01Z")]:
+            with self.subTest(changes=changes), patch.dict(self.apply, changes):
+                self.observe(2, *args)
+        with patch.dict(self.verify, completed_at="2026-01-01T00:03:02Z"):
+            self.observe(2, *args)
+        self.job.pop("steps")
+        self.observe(0)
+        self.observe(2, *args)
+
     def parallel_jobs(self):
         self.prepare = dict(self.job, id=31, name="Prepare / Archive",
                             started_at="2026-01-01T00:01:20Z", completed_at="2026-01-01T00:02:10Z")

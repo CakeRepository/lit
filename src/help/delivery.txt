@@ -1,7 +1,7 @@
 usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
                     [--artifact NAME] [--environment NAME] [--run ID]
                     [--context NAME] [--prepare-job NAME --gate-job NAME]
-                    [--timeline]
+                    [--step NAME]... [--timeline]
 
 Read GitHub Actions metadata for a merged PR. Report elapsed seconds to
 the first observed successful job in a successful release run. This is a
@@ -10,6 +10,10 @@ historical observation of the workflow, never a deployment authorization.
   --pr N           Merged pull request number
   --workflow FILE  Workflow filename on the PR's base branch (e.g. release.yml)
   --job NAME       Exact, unique deployment or publication job name
+  --step NAME      Require a unique step with this exact name to succeed in
+                   the delivery job. Repeat in order with distinct names.
+                   Other steps may intervene. Step results alone cannot
+                   establish what happened outside the job.
   --artifact NAME  Also require a retained artifact created during that job
   --environment NAME
                    Require an Actions deployment success linked to that job
