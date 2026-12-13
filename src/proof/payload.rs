@@ -15,6 +15,30 @@ fn valid_unit(unit: &Value) -> bool {
     unit.get("exit_code").and_then(|v| v.number().ok()) == Some(0)
         && !unit.get("incomplete").is_some_and(Value::truthy)
 }
+fn valid_listings(bundle: &Value, unit: &Value) -> bool {
+    // Older records can omit listings or give just the directory names.
+    // For a recorded digest, check the exact evidence used for agreement.
+    match unit.get("listings") {
+        None => true,
+        Some(Value::Array(dirs)) => dirs.iter().all(|dir| dir.string().is_ok()),
+        Some(Value::Object(dirs)) => dirs.iter().all(|(dir, digest)| {
+            let Some(Value::Array(children)) =
+                bundle.get("listing_children").and_then(|m| m.get(dir))
+            else {
+                return false;
+            };
+            let Ok(names) = children
+                .iter()
+                .map(Value::string)
+                .collect::<Result<Vec<_>>>()
+            else {
+                return false;
+            };
+            paths::listing_digest(&names).is_ok_and(|hash| digest.string() == Ok(hash.as_str()))
+        }),
+        _ => false,
+    }
+}
 fn names(dir: &Path) -> Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -255,6 +279,9 @@ pub fn verify(proof: &Path, sig: &Path, policy: &Policy<'_>) -> Result<Verified>
                 return Err(format!(
                     "Proof record for {job} {name} is not a passing record of its commit"
                 ));
+            }
+            if !unit.is_some_and(|u| valid_listings(bundle, u)) {
+                return Err(format!("Invalid directory listing for {job} {name}"));
             }
         }
         if let Some(tables) = part.get("symbols") {

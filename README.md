@@ -319,6 +319,8 @@ Trust is earned rather than granted by the key. Two things make one machine's wo
 - **Agreement:** `take --quorum 2` uses a file's record only when at least two different signers report it alike: the same repository inputs with the same contents, the same directories listed, the same missing files and a pass. Timing and the machine itself are left out of the comparison. Signers that report a file differently leave it to run.
 - **Audits** use the highest of `--audit-rate` and the shares for a file's signers when you run `cached-units --audit-book book.json`. A new signer's share is 100%. Every 20 clean audits halve it, down to 5%. Lit updates each signer once per invocation. If any of that signer's audited files fails, Lit counts every failure and resets the share to 100%. Passes in the same invocation still appear in the receipt. Only later clean runs rebuild the streak. `take --audit-book` skips proofs made before the reset.
 
+For each directory a test listed, `cached-units` records a digest in the unit and the ordered child names in the bundle. Verification checks that the names reproduce the digest before admitting the proof. Agreement compares the child names for each observed directory, including when an older record lists the directory paths as an array. A change to the listing can still require the test to run on the receiving machine.
+
 When several units use function tables from the same signed job, `proof take` writes that collection once, at the last selected unit from that job. Each file still needs its own agreement. A job with no selected units contributes no tables.
 
 CI keeps the book at `refs/heads/lit/audits`, fetched before the run and pushed after it. The push fails rather than overwrite a newer book:

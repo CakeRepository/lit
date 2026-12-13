@@ -25,6 +25,7 @@ import subprocess
 import tempfile
 
 from .engine import write_json
+from .footprint import listing_digest
 from .unit_store import job_dir, symbols_path, unit_path
 
 KIND = "lit-proof"
@@ -120,6 +121,25 @@ def sign(proof, key):
     return sig
 
 
+def _valid_listings(bundle, unit):
+    listings = unit.get("listings", [])
+    if isinstance(listings, list):
+        return all(isinstance(d, str) for d in listings)
+    if not isinstance(listings, dict):
+        return False
+    table = bundle.get("listing_children")
+    for directory, digest in listings.items():
+        names = table.get(directory) if isinstance(table, dict) else None
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return False
+        try:
+            if listing_digest(names) != digest:
+                return False
+        except UnicodeEncodeError:
+            return False
+    return True
+
+
 def _signer(proof, sig, allowed_signers):
     """(principal, key fingerprint) when sig is a valid signature by an allowed signer."""
     found = subprocess.run(
@@ -174,6 +194,8 @@ def verify(proof, sig, allowed_signers, *, repository, commits, image=None,
                     or bundle.get("tree", payload.get("tree")) != payload.get("tree")
                     or not unit or unit.get("exit_code") != 0 or unit.get("incomplete")):
                 raise Rejected(f"Proof record for {job} {name} is not a passing record of its commit")
+            if not _valid_listings(bundle, unit):
+                raise Rejected(f"Invalid directory listing for {job} {name}")
         for oid in part.get("symbols", {}):
             if not HEX.fullmatch(oid):
                 raise Rejected("Proof holds a function table with a bad name")

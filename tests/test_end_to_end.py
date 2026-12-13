@@ -842,6 +842,36 @@ class SignedProofCLI(unittest.TestCase):
             self.assertEqual(json.loads((dest / "proof-signers.json").read_text()),
                              {name: ["one", "two"] for name in ("a", "b", "c")})
 
+            # Both forms of listing agree on the child names. Different
+            # children must stay separate even under the same directory.
+            directory = work / "store" / "directories" / "units"
+            directory.mkdir(parents=True)
+            for who in ("one", "two", "inconsistent"):
+                for name in ("mixed", "changed"):
+                    children = ["café", who if name == "changed" else "lib"]
+                    digest = hashlib.sha256("\0".join(children).encode()).hexdigest()
+                    listings = ["src"] if (name, who) == ("mixed", "one") else {"src": digest}
+                    unit = dict(exit_code=0, incomplete=[], tracked=[], listings=listings)
+                    if who == "inconsistent":
+                        children.pop()
+                    row = dict(bundle, tracked={}, units={name: unit}, listing_children={"src": children})
+                    (directory / f"{name}.json").write_text(json.dumps(row))
+                archive = f"directories-{who}.json.gz"
+                command("pack", "--store", "store", "--job", "directories", "--repository", "o/r",
+                        "--image", "image", "--out", archive)
+                if who == "inconsistent":
+                    command("sign", archive, "--key", "one")
+                    error = command("verify", archive, *common, "--into", "invalid-listing", code=1)
+                    self.assertIn("Invalid directory listing", error)
+                    self.assertFalse((work / "invalid-listing").exists())
+                else:
+                    command("sign", archive, "--key", who)
+                    command("push", archive, "--remote", "origin")
+            command("take", "--remote", "origin", *common, "--quorum", "2", "--into", "agreed")
+            dest = work / "agreed/directories"
+            self.assertEqual(json.loads((dest / "proof-signers.json").read_text()), {"mixed": ["one", "two"]})
+            self.assertEqual(len(list((dest / "units").glob("*.json"))), 1)
+
 
 class FootprintSelectionCLI(unittest.TestCase):
     def setUp(self):
@@ -956,6 +986,60 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
+    def test_directory_observations_survive_signed_quorum_and_invalidate_on_change(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "work"
+            git(root, "init", "-q", "-b", "main", "work")
+            git(root, "init", "-q", "--bare", "-b", "main", "remote.git")
+            git(repo, "remote", "add", "origin", str(root / "remote.git"))
+            (repo / "src").mkdir()
+            (repo / "src/a").write_text("a")
+            (repo / "read.test").write_text("cat src/a")
+            (repo / "list.test").write_text("ls src")
+            (repo / ".lit").mkdir()
+            with (repo / ".lit/allowed_signers").open("w") as out:
+                for who in ("one", "two"):
+                    key = root / who
+                    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+                    out.write(f'{who} namespaces="lit-proof" {key.with_suffix(".pub").read_text()}')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "observe directories")
+            commit = git(repo, "rev-parse", "HEAD")
+
+            def command(*args):
+                result = lit(repo, {}, *args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            def units(store, mode, *options):
+                command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
+                        "--each", "sh {}", "--discover", "*.test", "--listings", "exact",
+                        "--receipt", "../receipt.json", "--log", "../test.log", *options)
+                return json.loads((root / "receipt.json").read_text())
+
+            self.assertEqual(units("../source", "shadow")["ran"], 2)
+            archive = "../proof.json.gz"
+            scope = ["--repository", "o/r", "--image", "image"]
+            command("proof", "pack", "--store", "../source", "--job", "tests", *scope, "--out", archive)
+            for who in ("one", "two"):
+                command("proof", "sign", archive, "--key", "../" + who)
+                command("proof", "push", archive, "--remote", "origin")
+            command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                    "--signers-at", "HEAD", "--quorum", "2", "--into", "../taken")
+            taken = root / "taken/tests"
+            self.assertEqual(json.loads((taken / "proof-signers.json").read_text()),
+                             {name: ["one", "two"] for name in ("list.test", "read.test")})
+            self.assertEqual(units("../local", "plan", "--proof-store", "../taken")["reusable_by_proof"], 2)
+            (repo / "src/b").write_text("b")
+            git(repo, "add", "src/b")
+            git(repo, "commit", "-qm", "change only the listing")
+            plan = units("../local", "plan", "--proof-store", "../taken")
+            self.assertEqual(plan["reusable_by_proof"], 1)
+            self.assertEqual(plan["reusable"], ["read.test"])
+
     def test_one_missed_audit_resets_the_signer_regardless_of_filename_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
