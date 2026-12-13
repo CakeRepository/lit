@@ -10,7 +10,7 @@ use crate::{
     snapshot::valid_oid,
 };
 use jiff::Timestamp;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, String>;
 const HELP: &str = include_str!("help/delivery.txt");
@@ -20,6 +20,7 @@ struct Target<'a> {
     pr: u64,
     workflow: &'a str,
     job: &'a str,
+    steps: Vec<&'a str>,
     artifact: Option<&'a str>,
     environment: Option<&'a str>,
     context: Option<&'a str>,
@@ -43,6 +44,7 @@ impl<'a> Target<'a> {
                 "--pr",
                 "--workflow",
                 "--job",
+                "--step",
                 "--artifact",
                 "--environment",
                 "--context",
@@ -66,6 +68,14 @@ impl<'a> Target<'a> {
             return Err("Expected a workflow filename".into());
         }
         let job = a.required("--job")?;
+        let steps = a.all("--step").to_vec();
+        let mut names = BTreeSet::new();
+        if steps
+            .iter()
+            .any(|s| s.trim().is_empty() || !names.insert(*s))
+        {
+            return Err("Expected distinct, nonempty --step names".into());
+        }
         let artifact = a.optional("--artifact");
         let environment = a.optional("--environment");
         let context = a.optional("--context");
@@ -98,6 +108,7 @@ impl<'a> Target<'a> {
             pr: positive(a.required("--pr")?)?,
             workflow,
             job,
+            steps,
             artifact,
             environment,
             context,
@@ -179,6 +190,60 @@ fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
     Ok((start, end))
 }
 
+// The attempt's job record already includes its steps. Match by exact name,
+// but use the step numbers for order: timestamps can tie and numbers can skip.
+fn step_evidence(
+    job: &Value,
+    required: &[&str],
+    start: Timestamp,
+    end: Timestamp,
+) -> Result<Observation> {
+    let mut by_name = BTreeMap::new();
+    let mut numbers = BTreeSet::new();
+    for step in job.field("steps")?.array()? {
+        let number = step.field("number")?.number()?;
+        if number == 0 || !numbers.insert(number) {
+            return Err("Invalid or duplicate delivery step number".into());
+        }
+        // A skipped duplicate makes a name ambiguous too.
+        by_name
+            .entry(text(step, "name")?)
+            .and_modify(|row| *row = None)
+            .or_insert(Some((number, step)));
+    }
+    let mut evidence = Vec::new();
+    let mut last_number = 0;
+    let mut last_end = start;
+    for &name in required {
+        let mismatch = |reason| Observation::StepMismatch(name.into(), reason);
+        let (number, step) = match by_name.get(name) {
+            None => return Ok(mismatch("step missing")),
+            Some(None) => return Ok(mismatch("ambiguous step name")),
+            Some(Some(row)) => *row,
+        };
+        if !success(step) {
+            return Ok(mismatch("step has not succeeded"));
+        }
+        if number <= last_number {
+            return Ok(mismatch("step out of order"));
+        }
+        let began = stamp(step, "started_at")?;
+        let finished = stamp(step, "completed_at")?;
+        if began < last_end || finished < began || finished > end {
+            return Err("Inconsistent delivery step timestamps".into());
+        }
+        evidence.push(object([
+            ("name", name.into()),
+            ("number", number.into()),
+            ("started_at", step.field("started_at")?.clone()),
+            ("completed_at", step.field("completed_at")?.clone()),
+        ]));
+        last_number = number;
+        last_end = finished;
+    }
+    Ok(Observation::Observed(Value::Array(evidence)))
+}
+
 // Both intervals must belong to the same successful attempt. Only their
 // intersection is observed overlap. The time after both finish includes waits.
 fn preparation(
@@ -224,6 +289,7 @@ struct Landing<'a> {
 enum Observation {
     Observed(Value),
     Unconfirmed(&'static str),
+    StepMismatch(String, &'static str),
 }
 
 // A run can visit several environments, or visit one environment several times.
@@ -320,6 +386,11 @@ impl Target<'_> {
                     ("run_id", run_id.into()),
                     ("reason", reason.into()),
                 ])),
+                Observation::StepMismatch(name, reason) => attempts.push(object([
+                    ("run_id", run_id.into()),
+                    ("step", Value::String(name)),
+                    ("reason", reason.into()),
+                ])),
             }
         }
         observed.sort_by_key(|(end, n, _)| (*end, *n));
@@ -384,6 +455,12 @@ impl Target<'_> {
         ]);
         if let Value::Object(fields) = &mut report {
             fields.extend(timing);
+            if !self.steps.is_empty() {
+                fields.insert(
+                    "required_steps".into(),
+                    Value::Array(self.steps.iter().copied().map(Value::from).collect()),
+                );
+            }
         }
         Ok((report, found))
     }
@@ -451,6 +528,14 @@ impl Target<'_> {
             return Ok(Unconfirmed("job has not succeeded"));
         }
         let (start, end) = job_span(run, job)?;
+        let steps = if self.steps.is_empty() {
+            None
+        } else {
+            match step_evidence(job, &self.steps, start, end)? {
+                Observed(rows) => Some(rows),
+                mismatch => return Ok(mismatch),
+            }
+        };
         let parallel = if let Some(names) = self.parallel {
             let Some(times) = preparation(run, &jobs, names, start)? else {
                 return Ok(Unconfirmed(
@@ -515,6 +600,9 @@ impl Target<'_> {
             ),
         ]);
         if let Value::Object(fields) = &mut observation {
+            if let Some(rows) = steps {
+                fields.insert("steps".into(), rows);
+            }
             if let Some(times) = parallel {
                 fields.insert("preparation".into(), times);
             }
