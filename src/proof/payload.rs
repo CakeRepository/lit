@@ -39,22 +39,6 @@ fn valid_listings(bundle: &Value, unit: &Value) -> bool {
         _ => false,
     }
 }
-fn names(dir: &Path) -> Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(files::error(dir, e)),
-    };
-    let mut paths = Vec::new();
-    for entry in entries {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_some_and(|e| e == "json") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    Ok(paths)
-}
 pub fn pack(args: &Args<'_>) -> Result<()> {
     let repo = Repo::new(Path::new(args.optional("--workdir").unwrap_or(".")))?;
     let commit = repo.text(&["rev-parse", "HEAD"], None)?;
@@ -69,8 +53,9 @@ pub fn pack(args: &Args<'_>) -> Result<()> {
     let mut jobs = Map::new();
     for &job in args.all("--job") {
         let dir = job_dir(Path::new(args.required("--store")?), job)?;
+        let current = index::Index::read(&dir);
         let (mut units, mut symbols) = (Map::new(), Map::new());
-        for p in names(&dir.join("units"))? {
+        for p in current.paths(&dir)? {
             let Ok(bundle) = paths::read(&p) else {
                 continue;
             };
@@ -80,7 +65,7 @@ pub fn pack(args: &Args<'_>) -> Result<()> {
                 continue;
             }
             for (name, unit) in map(bundle.field("units")?)? {
-                if !valid_unit(unit) {
+                if !current.includes(&dir, &p, name) || !valid_unit(unit) {
                     continue;
                 }
                 units.insert(name.clone(), bundle.clone());
@@ -297,11 +282,7 @@ pub fn verify(proof: &Path, sig: &Path, policy: &Policy<'_>) -> Result<Verified>
     })
 }
 pub fn write_record(dir: &Path, name: &str, bundle: &Value) -> Result<()> {
-    let id = crate::sha256::hex(paths::utf8(name)?.as_bytes());
-    save(
-        &dir.join("units").join(format!("{}.json", &id[..32])),
-        bundle,
-    )
+    save(&crate::store::unit_path(dir, name)?, bundle)
 }
 pub fn write_symbols(dir: &Path, symbols: Option<&Value>) -> Result<()> {
     if let Some(tables) = symbols {

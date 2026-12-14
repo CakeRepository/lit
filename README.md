@@ -325,6 +325,10 @@ Two passing executions can read the same file and exercise different functions. 
 
 When several units use function tables from the same signed job, `proof take` writes that collection once, at the last selected unit from that job. Each file still needs its own agreement. A job with no selected units contributes no tables.
 
+Use a dedicated `--into` directory. Each `proof take` publishes the complete set of eligible records for that invocation. Repeat `--commit` in one command to include several commits. If the quorum increases or a signer loses eligibility, old files may remain on disk but stop counting, even if the new set is empty. Finish the import successfully before using the store. Use separate directories for concurrent imports.
+
+The store's `@lit-proof-store.json` lists current jobs and the SHA-256 of each canonical `proof-signers.json`. Publication starts with an empty set so an interrupted write cannot publish a partial import. A missing or mismatched signer index makes that job ineligible. The index checks consistency and does not authenticate the store itself. Keep the directory outside the test job's write access. Ordinary caches without either index still work, and older proof stores use their existing signer lists. Refresh an older proof store before reuse and use a reader that understands the new index.
+
 CI keeps the book at `refs/heads/lit/audits`, fetched before the run and pushed after it. The push fails rather than overwrite a newer book:
 
 ```sh

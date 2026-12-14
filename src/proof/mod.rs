@@ -1,5 +1,6 @@
 //! Portable signed test results, published under leased Git refs.
 mod coverage;
+pub(crate) mod index;
 mod payload;
 pub(crate) mod sandbox;
 mod transport;

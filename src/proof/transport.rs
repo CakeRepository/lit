@@ -400,6 +400,8 @@ pub fn take(
             .and_modify(|v| *v = None)
             .or_insert(Some(vote));
     }
+    index::begin(store, !agreed.is_empty())?;
+    let mut current = Map::new();
     let mut totals = Vec::new();
     for (job, units) in agreed {
         let dir = job_dir(store, &job)?;
@@ -413,10 +415,11 @@ pub fn take(
             }
         }
         if !index.is_empty() {
-            totals.push((job, index.len()));
+            totals.push((job.clone(), index.len()));
         }
-        save(&dir.join("proof-signers.json"), &Value::Object(index))?;
+        current.insert(job, index::write_job(&dir, index)?);
     }
+    index::finish(store, current)?;
     for (job, n) in totals {
         println!("Took {n} {job} files that {quorum} or more signers agree on");
     }

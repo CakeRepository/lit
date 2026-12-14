@@ -1,0 +1,93 @@
+"""Membership of the last completed proof import, independent of leftover files."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import stat
+
+from .engine import write_json
+
+
+SNAPSHOT = "@lit-proof-store.json"  # @ cannot begin a job name.
+KIND = "lit-proof-store-v1"
+SIGNERS_INDEX = "proof-signers.json"
+_ABSENT = object()
+
+
+def unit_path(directory, name):
+    return directory / "units" / (sha256(name.encode("utf8")).hexdigest()[:32] + ".json")
+
+
+def _optional(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return _ABSENT
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Invalid proof index: {path}")
+    return json.loads(path.read_text(encoding="utf8"))
+
+
+def _jobs(snapshot):
+    if (not isinstance(snapshot, dict) or snapshot.get("kind") != KIND
+            or not isinstance(snapshot.get("jobs"), dict)):
+        raise ValueError("Unknown proof store format")
+    return snapshot["jobs"]
+
+
+def digest(index):
+    return sha256(json.dumps(index, sort_keys=True).encode()).hexdigest()
+
+
+def begin(store, has_jobs):
+    """Publish an empty set before changing files. An interrupted write stays empty."""
+    path = Path(store) / SNAPSHOT
+    previous = _optional(path)
+    if previous is not _ABSENT:
+        _jobs(previous)
+    if has_jobs or path.parent.exists():
+        write_json(path, dict(jobs={}, kind=KIND))
+
+
+def finish(store, jobs):
+    if jobs:
+        write_json(Path(store) / SNAPSHOT, dict(jobs=dict(sorted(jobs.items())), kind=KIND))
+
+
+class Index:
+    """A plain store has no index. An empty or unreadable import allows no records."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.rows = {}
+        try:
+            snapshot = _optional(self.directory.parent / SNAPSHOT)
+            if snapshot is not _ABSENT and self.directory.name not in _jobs(snapshot):
+                return
+            index = _optional(self.directory / SIGNERS_INDEX)
+            if snapshot is not _ABSENT:
+                if index is _ABSENT or _jobs(snapshot).get(self.directory.name) != digest(index):
+                    return
+            elif index is _ABSENT:
+                self.rows = None
+                return
+            if isinstance(index, dict) and all(
+                isinstance(row, list) and all(isinstance(s, str) and s for s in row)
+                for row in index.values()
+            ):
+                self.rows = {name: row for name, row in index.items() if row}
+        except (OSError, ValueError):
+            pass
+
+    def signers(self, name):
+        return (self.rows or {}).get(name, [])
+
+    def paths(self):
+        if self.rows is None:
+            return sorted((self.directory / "units").glob("*.json"))
+        return sorted(unit_path(self.directory, name) for name in self.rows)
+
+    def allows(self, name, path=None):
+        if self.rows is None:
+            return True
+        return name in self.rows and (path is None or path == unit_path(self.directory, name))

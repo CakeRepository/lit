@@ -13,7 +13,6 @@ cached-run, the store must live where the job cannot write it.
 
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -24,6 +23,7 @@ import tempfile
 import time
 
 from .engine import Repo, write_json
+from .proof_index import Index, unit_path
 from . import footprint
 from . import symbols as symbol_tables
 from .footprint import (
@@ -44,18 +44,17 @@ def job_dir(store, job):
     return Path(store) / job
 
 
-def unit_path(directory, name):
-    return directory / "units" / (sha256(name.encode("utf8")).hexdigest()[:32] + ".json")
-
-
 def slowest(directory, top=20, shards=1):
     """The seconds a store recorded: its slowest units, the spread, and the floor no split of whole units beats."""
     seconds = {}
-    for path in sorted((directory / "units").glob("*.json")):
+    current = Index(directory)
+    for path in current.paths():
         try:
             bundle = json.loads(path.read_text(encoding="utf8"))
             units = bundle["units"] if bundle.get("kind") == "lit-unit-footprints" else {}
             for name, unit in units.items():
+                if not current.allows(name, path):
+                    continue
                 value = unit.get("seconds")
                 seconds[name] = float(value) if type(value) in (int, float) else 0.0
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -140,11 +139,12 @@ def discover_units(entries, patterns, strip):
 
 
 def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, scratch=(),
-         host=True, ignore_env=()):
+         host=True, ignore_env=(), index=None):
+    membership = index or Index(directory)
     listed = Listings(entries)
     decisions, kept, loaded = {}, {}, {}
     for name in names:
-        bundle = stored(directory, name)
+        bundle = stored(directory, name) if membership.allows(name) else None
         if bundle is None:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="new")])
             continue
@@ -315,25 +315,27 @@ def cached_units(
         allow_network=allow_network, listings=listings, env=env,
         scratch=keep_empty, host=host, ignore_env=ignore_env,
     )
+    vouched = {}
     for other in proofs:
         waiting = [n for n in names if not decisions[n]["reuse"]]
         if not waiting:
             break
+        other_dir = job_dir(other, job)
+        current = Index(other_dir)
         found = plan(
-            job_dir(other, job), waiting, commit, entries, workdir,
+            other_dir, waiting, commit, entries, workdir, index=current,
             allow_network=allow_network, listings=listings, env=env,
             scratch=keep_empty, host=host, ignore_env=ignore_env,
         )
         for n in waiting:
             if found[n]["reuse"]:
                 decisions[n] = dict(found[n], proof=str(other))
-    book, vouched = None, {}
+                if audit_book is not None:
+                    vouched[n] = current.signers(n)
+    book = None
     if audit_book is not None:
-        from .proof import Book, vouchers
+        from .proof import Book
         book = Book.load(audit_book)
-        for n, d in decisions.items():
-            if d["reuse"] and d.get("proof"):
-                vouched[n] = vouchers(d["proof"], job, n)
 
     def rate(n):
         if vouched.get(n):
