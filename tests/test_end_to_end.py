@@ -1004,8 +1004,83 @@ class FootprintRecordingCLI(unittest.TestCase):
         def command(*args, code=0):
             result = lit(repo, {}, *args)
             self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            return result.stdout
 
         return repo, command
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
+    def test_proof_refresh_replaces_eligibility_and_audit_attribution(self):
+        import gzip
+        from concurrent_merge.frontier import from_store
+        from concurrent_merge.proof import unit_path, vouchers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, command = self.signed_workspace(root)
+            (repo / "src/data").write_text("fixture")
+            for name in ("shared.test", "single.test"):
+                (repo / name).write_text("cat src/data")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "two tests")
+            commit = git(repo, "rev-parse", "HEAD")
+            scope = ["--repository", "o/r", "--image", "image"]
+            store = root / "taken"
+            store.mkdir()
+            keep = store / "unrelated"
+            keep.write_text("keep me")
+
+            def run(dest, mode, glob, *options):
+                command("cached-units", "--store", dest, "--job", "tests", "--mode", mode,
+                        "--each", "sh {}", "--discover", glob, "--receipt", "../receipt.json",
+                        "--log", "../test.log", *options)
+                return json.loads((root / "receipt.json").read_text())
+
+            for who, glob, count in (("one", "*.test", 2), ("two", "shared.test", 1)):
+                dest = "../store-" + who
+                self.assertEqual(run(dest, "shadow", glob)["ran"], count)
+                archive = "../" + who + ".json.gz"
+                command("proof", "pack", "--store", dest, "--job", "tests", *scope, "--out", archive)
+                command("proof", "sign", archive, "--key", "../" + who)
+                command("proof", "push", archive, "--remote", "origin")
+
+            for i, (quorum, expected) in enumerate(((1, ["shared.test", "single.test"]),
+                                                     (2, ["shared.test"]), (3, []), (2, ["shared.test"]))):
+                command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                        "--signers-at", "HEAD", "--quorum", str(quorum), "--into", "../taken")
+                self.assertTrue(unit_path(store / "tests", "single.test").exists())
+                # A broken, unlisted record must not interfere with a current import.
+                retired = store / "tests/units/retired.json"
+                if i == 0:
+                    retired.write_text(json.dumps(dict(kind="lit-unit-footprints", commit=commit, units=None)))
+                self.assertTrue(retired.exists())
+                self.assertEqual(keep.read_text(), "keep me")
+                self.assertEqual(vouchers(store, "tests", "single.test"), ["one"] if quorum == 1 else [])
+                self.assertEqual(sorted(from_store(root / "empty", "tests", proofs=store).certs), expected)
+                report = command("slowest-units", "--store", "../taken", "--job", "tests")
+                self.assertEqual(json.loads(report)["units"], len(expected))
+                if expected:
+                    command("proof", "pack", "--store", "../taken", "--job", "tests", *scope,
+                            "--out", "../repacked.gz")
+                    repacked = json.loads(gzip.decompress((root / "repacked.gz").read_bytes()))
+                    self.assertEqual(sorted(repacked["jobs"]["tests"]["units"]), expected)
+                row = run(f"../local-{i}", "enforce", "*.test", "--proof-store", "../taken",
+                          "--audit-book", f"../book-{i}.json")
+                self.assertEqual(row["reusable"], expected)
+                self.assertEqual(row["ran"], 2)
+                self.assertEqual(row["reused"], 0)
+                self.assertEqual(row["audited"], len(expected))
+                audits = {"one": {"ok": len(expected), "wrong": 0}, "two": {"ok": 1, "wrong": 0}}
+                self.assertEqual(row["signer_audits"], audits if expected else {})
+
+            # Absent and mismatched signer data cannot turn a managed store
+            # back into a plain supplemental cache.
+            signers = store / "tests/proof-signers.json"
+            signers.unlink()
+            for replacement in (None, "broken", '{"single.test":["one"]}'):
+                if replacement is not None:
+                    signers.write_text(replacement)
+                row = run("../plan", "plan", "*.test", "--proof-store", "../taken")
+                self.assertEqual(row["reusable"], [])
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
     def test_directory_observations_survive_signed_quorum_and_invalidate_on_change(self):

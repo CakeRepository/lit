@@ -41,19 +41,10 @@ pub(super) fn runner(key: &str) -> Result<Option<String>> {
 }
 
 fn records(dir: &Path, proof: bool) -> Result<Vec<(String, Certificate)>> {
-    let entries = match fs::read_dir(dir.join("units")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut files = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|s| s == "json"))
-        .collect::<Vec<_>>();
-    files.sort();
+    let current = crate::proof::index::Index::read(dir);
     let mut certs = Vec::new();
     let mut tables = BTreeMap::new();
-    for p in files {
+    for p in current.paths(dir)? {
         let Some(bundle) = paths::read(&p)
             .ok()
             .filter(|b| b.get("kind") == Some(&"lit-unit-footprints".into()))
@@ -61,7 +52,8 @@ fn records(dir: &Path, proof: bool) -> Result<Vec<(String, Certificate)>> {
             continue;
         };
         for (name, unit) in bundle.field("units")?.object()? {
-            if unit.get("exit_code").is_some_and(Value::truthy)
+            if !current.includes(dir, &p, name)
+                || unit.get("exit_code").is_some_and(Value::truthy)
                 || unit.get("incomplete").is_some_and(Value::truthy)
             {
                 continue;

@@ -1,11 +1,5 @@
 use super::*;
-use crate::sha256;
-pub(super) fn unit_path(directory: &Path, name: &str) -> Result<PathBuf> {
-    Ok(directory.join("units").join(format!(
-        "{}.json",
-        &sha256::hex(paths::utf8(name)?.as_bytes())[..32]
-    )))
-}
+pub(super) use crate::store::unit_path;
 pub(super) fn symbol_path(dir: &Path, oid: &str) -> Result<PathBuf> {
     if !crate::snapshot::valid_oid(oid) {
         return Err("Invalid symbol blob identity".into());
@@ -65,6 +59,7 @@ pub(super) struct Decision {
     pub prior: Option<(Value, Value)>,
     pub functions: Vec<String>,
     pub proof: Option<PathBuf>,
+    pub signers: Vec<String>,
 }
 impl Decision {
     fn new() -> Self {
@@ -73,6 +68,7 @@ impl Decision {
             prior: None,
             functions: vec![],
             proof: None,
+            signers: Vec::new(),
         }
     }
     pub fn reuse(&self) -> bool {
@@ -112,6 +108,7 @@ pub(super) fn from_store(
     settings: &Settings,
 ) -> Result<BTreeMap<String, Decision>> {
     let mut decisions = BTreeMap::new();
+    let current = crate::proof::index::Index::read(dir);
     let mut tables = symbols::Tables::default();
     let mut versions = BTreeMap::new();
     let ignore = settings
@@ -126,6 +123,10 @@ pub(super) fn from_store(
         names: settings.names_mode,
     };
     for name in names {
+        if !current.allows(name) {
+            decisions.insert(name.clone(), Decision::new());
+            continue;
+        }
         let Some(bundle) = paths::read(&unit_path(dir, name)?).ok().filter(|b| {
             b.get("kind") == Some(&"lit-unit-footprints".into())
                 && b.get("units").and_then(|u| u.get(name)).is_some()
@@ -208,6 +209,7 @@ pub(super) fn from_store(
                 reasons: kept,
                 functions,
                 proof: None,
+                signers: current.signers(name),
                 prior: Some((
                     bundle.field("commit")?.clone(),
                     unit.get("seconds")

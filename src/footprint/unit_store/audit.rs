@@ -22,7 +22,6 @@ impl Audits {
             .or_insert_with(|| Value::Object(Map::new()));
         book.entry("parent".into()).or_insert(Value::Null);
         let mut rng = crate::sampling::Sampler::from_commit(commit);
-        let mut indices = BTreeMap::new();
         let mut chosen = BTreeSet::new();
         let mut vouchers = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -31,31 +30,21 @@ impl Audits {
                 continue;
             }
             let mut rate = config.audit_rate;
-            if let Some(other) = decisions[name]
-                .proof
-                .as_ref()
-                .filter(|_| config.audit_book.is_some())
+            let decision = &decisions[name];
+            if decision.proof.is_some()
+                && config.audit_book.is_some()
+                && !decision.signers.is_empty()
             {
-                let dir = job_dir(other, &config.job)?;
-                let index = indices
-                    .entry(dir.clone())
-                    .or_insert_with(|| paths::read(&dir.join("proof-signers.json")).ok());
-                if let Some(row) = index.as_ref().and_then(|v| v.get(name)) {
-                    let signers = strings(row)?
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>();
-                    for signer in &signers {
-                        let clean = book["signers"]
-                            .get(signer)
-                            .and_then(|s| s.get("clean"))
-                            .map(Value::number)
-                            .transpose()?
-                            .unwrap_or(0);
-                        rate = rate.max(0.5f64.powi((clean / 20).min(64) as i32).max(0.05));
-                    }
-                    vouchers.insert(name.clone(), signers);
+                for signer in &decision.signers {
+                    let clean = book["signers"]
+                        .get(signer)
+                        .and_then(|s| s.get("clean"))
+                        .map(Value::number)
+                        .transpose()?
+                        .unwrap_or(0);
+                    rate = rate.max(0.5f64.powi((clean / 20).min(64) as i32).max(0.05));
                 }
+                vouchers.insert(name.clone(), decision.signers.clone());
             }
             if rng.sample() < rate {
                 chosen.insert(name.clone());

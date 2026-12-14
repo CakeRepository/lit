@@ -4,7 +4,6 @@ use crate::files;
 use crate::json::{self, object, Value};
 use crate::store::job_dir;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, String>;
@@ -31,16 +30,9 @@ fn tenths(x: f64) -> Value {
 }
 
 fn recorded(directory: &Path) -> BTreeMap<String, f64> {
+    let current = crate::proof::index::Index::read(directory);
     let mut seconds = BTreeMap::new();
-    let Ok(entries) = fs::read_dir(directory.join("units")) else {
-        return seconds;
-    };
-    let mut paths: Vec<_> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|x| x == "json"))
-        .collect();
-    paths.sort();
-    for path in paths {
+    for path in current.paths(directory).unwrap_or_default() {
         // A torn or foreign file is skipped, as the reference does.
         let Some(bundle) = files::read(&path)
             .ok()
@@ -56,6 +48,9 @@ fn recorded(directory: &Path) -> BTreeMap<String, f64> {
             continue;
         };
         for (name, unit) in units {
+            if !current.includes(directory, &path, name) {
+                continue;
+            }
             let value = match unit.get("seconds") {
                 Some(Value::Number(n)) => n.parse().unwrap_or(0.0),
                 _ => 0.0,

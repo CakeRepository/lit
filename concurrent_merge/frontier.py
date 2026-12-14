@@ -354,11 +354,13 @@ def from_store(store, job, runner=True, proofs=None):
 def _certificates(store, job, runner):
     """([Certificate], {key: digest} the records read) from one store's job."""
     from .footprint import MACHINE_LOCAL, under
+    from .proof_index import Index
 
     directory = Path(store) / job
+    current = Index(directory)
     tables, base = {}, {}
     certs = []
-    for path in sorted((directory / "units").glob("*.json")):
+    for path in current.paths():
         try:
             bundle = json.loads(path.read_text(encoding="utf8"))
         except (OSError, ValueError):
@@ -366,7 +368,7 @@ def _certificates(store, job, runner):
         if bundle.get("kind") != "lit-unit-footprints":
             continue
         for name, unit in bundle["units"].items():
-            if unit.get("exit_code", 0) != 0 or unit.get("incomplete"):
+            if not current.allows(name, path) or unit.get("exit_code", 0) != 0 or unit.get("incomplete"):
                 continue
             ran = unit.get("symbols") or {}
             inputs = {}

@@ -25,6 +25,8 @@ import subprocess
 import tempfile
 
 from .engine import write_json
+from . import proof_index
+from .proof_index import SIGNERS_INDEX
 from .footprint import listing_digest
 from .unit_store import job_dir, symbols_path, unit_path
 
@@ -59,8 +61,9 @@ def pack(store, jobs, *, repository, commit, tree, image, out, now=None):
     packed = {}
     for job in jobs:
         directory = job_dir(store, job)
+        current = proof_index.Index(directory)
         units, symbols = {}, {}
-        for path in sorted((directory / "units").glob("*.json")):
+        for path in current.paths():
             try:
                 bundle = json.loads(path.read_text(encoding="utf8"))
             except (OSError, ValueError):
@@ -68,7 +71,7 @@ def pack(store, jobs, *, repository, commit, tree, image, out, now=None):
             if bundle.get("kind") != "lit-unit-footprints" or bundle.get("commit") != commit:
                 continue
             for name, unit in bundle["units"].items():
-                if unit.get("exit_code") != 0 or unit.get("incomplete"):
+                if not current.allows(name, path) or unit.get("exit_code") != 0 or unit.get("incomplete"):
                     continue
                 units[name] = bundle
                 for tracked in (unit.get("symbols") or {}):
@@ -355,7 +358,6 @@ class Book:
             row["clean"] += ok
 
 
-SIGNERS_INDEX = "proof-signers.json"
 BOOK_REF = "refs/heads/lit/audits"
 
 
@@ -483,6 +485,8 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
         held = agreed.setdefault(job, {})
         # Two different agreeing groups for one file is a disagreement: use neither.
         held[name] = None if name in held else slot
+    proof_index.begin(store, bool(agreed))
+    active = {}
     index = {}
     for job, files in agreed.items():
         directory = job_dir(store, job)
@@ -498,7 +502,10 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
                 for oid, table in slot["symbols"].items():
                     write_json(symbols_path(directory, oid), table)
             index.setdefault(job, {})[name] = sorted(slot["signers"])
-        write_json(directory / SIGNERS_INDEX, index.get(job, {}))
+        signers = index.get(job, {})
+        write_json(directory / SIGNERS_INDEX, signers)
+        active[job] = proof_index.digest(signers)
+    proof_index.finish(store, active)
     # Match the native job summary even if proofs arrive in a different order.
     for job, files in sorted(index.items()):
         log(f"Took {len(files)} {job} files that {quorum} or more signers agree on")
@@ -507,11 +514,7 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
 
 def vouchers(proof_store, job, name):
     """The signers whose agreeing proofs put name's record in proof_store, if any."""
-    try:
-        index = json.loads((job_dir(proof_store, job) / SIGNERS_INDEX).read_text(encoding="utf8"))
-    except (OSError, ValueError):
-        return []
-    return index.get(name, [])
+    return proof_index.Index(job_dir(proof_store, job)).signers(name)
 
 
 def signers_at(repo, rev, out):

@@ -311,6 +311,48 @@ class AgreementTests(unittest.TestCase):
         _, vouched, _ = self.take(into="taken2", quorum=2)
         self.assertEqual(vouched, ["bench@lit", "laptop@lit"])
 
+    def test_interrupted_refresh_withdraws_the_old_set_until_publication(self):
+        self.publish("bench", read="x")
+        self.assertEqual(self.take()[1], ["bench@lit"])
+        self.publish("laptop", read="x")
+        # Abort after records and signer rows have been written.
+        with patch.object(proof.proof_index, "finish", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.take(quorum=2)
+        store = self.root / "taken"
+        self.assertEqual(proof.vouchers(store, "unit", "tests/test_a.py"), [])
+        self.assertEqual(self.take(quorum=2)[1], ["bench@lit", "laptop@lit"])
+
+    def test_proof_refresh_keeps_plain_stores_and_respects_legacy_indexes(self):
+        store = self.root / "local"
+        name = "tests/test_a.py"
+        directory = store / "unit"
+        path = proof.unit_path(directory, name)
+        proof.write_json(path, record())
+        self.assertTrue(proof.proof_index.Index(directory).allows(name, path))
+        proof.write_json(directory / proof.SIGNERS_INDEX, {name: ["bench@lit"]})
+        legacy = proof.proof_index.Index(directory)
+        self.assertTrue(legacy.allows(name, path))
+        self.assertFalse(legacy.allows("not-signed"))
+        self.assertFalse(legacy.allows(name, directory / "units/wrong.json"))
+        self.take(into="local")
+        self.assertTrue(path.exists())
+        self.assertFalse(proof.proof_index.Index(directory).allows(name, path))
+        with self.assertRaisesRegex(ValueError, "No passing records"):
+            proof.pack(store, ["unit"], repository="o/r", commit=COMMIT, tree=TREE,
+                       image=IMAGE, out=self.root / "ignored.gz")
+
+    def test_foreign_snapshot_is_not_overwritten_or_treated_as_plain(self):
+        store = self.root / "taken"
+        store.mkdir()
+        path = store / proof.proof_index.SNAPSHOT
+        path.write_text('{"kind":"another-tool"}')
+        self.publish("bench", read="x")
+        with self.assertRaisesRegex(ValueError, "Unknown proof store format"):
+            self.take()
+        self.assertEqual(path.read_text(), '{"kind":"another-tool"}')
+        self.assertFalse(proof.proof_index.Index(store / "unit").allows("tests/test_a.py"))
+
     def test_signers_who_disagree_about_a_file_leave_it_to_run(self):
         self.publish("bench", read="x")
         self.publish("laptop", read="y")

@@ -9,7 +9,7 @@ use crate::{
     json_paths as paths, sha256,
 };
 use lit::frontier::{Admission, Frontier, Inputs, Intent, Members, Units};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, path::Path};
 type Map = BTreeMap<String, Value>;
 const HELP: &str = include_str!("../../help/shadow.txt");
 fn names(items: impl IntoIterator<Item = String>) -> Value {
