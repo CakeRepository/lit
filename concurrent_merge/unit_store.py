@@ -296,8 +296,8 @@ def cached_units(
     env = dict(os.environ)
     decisions = plan(
         directory, names, commit, entries, workdir,
-        allow_network=allow_network, listings=listings, env=env,
-        scratch=keep_empty, host=host, ignore_env=ignore_env,
+        allow_network=allow_network, listings=listings, env=env, host=host,
+        scratch=keep_empty, ignore_env=ignore_env,
     )
     vouched = {}
     for other in proofs:
@@ -308,8 +308,8 @@ def cached_units(
         current = Index(other_dir)
         found = plan(
             other_dir, waiting, commit, entries, workdir, index=current,
-            allow_network=allow_network, listings=listings, env=env,
-            scratch=keep_empty, host=host, ignore_env=ignore_env,
+            allow_network=allow_network, listings=listings, env=env, host=host,
+            scratch=keep_empty, ignore_env=ignore_env,
         )
         for n in waiting:
             if found[n]["reuse"]:

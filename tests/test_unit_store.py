@@ -74,6 +74,21 @@ class UnitStoreTests(unittest.TestCase):
         self.assertEqual(second["unsound"], [])
         self.assertEqual(second["first_reasons"], {"changed": 1, "reusable": 1})
 
+    def test_shard_workers_ignore_only_their_declared_environment_differences(self):
+        with patch.dict(os.environ, {"WORKER_NUMBER": "1", "TEST_CONFIG": "old"}):
+            self.run_units()
+            os.environ["WORKER_NUMBER"] = "2"
+            opts = dict(mode="enforce", shards=2, shard=1, audit_rate=0, ignore_env=["WORKER_NUMBER"])
+            hit, ran = self.run_units(**opts)
+            self.assertEqual(ran, [])
+            self.assertEqual(hit["shard_reused"], 1)
+            os.environ["TEST_CONFIG"] = "new"
+            miss, ran = self.run_units(**opts)
+            self.assertEqual(len(ran), 1)
+            self.assertEqual(miss["shard_reused"], 0)
+            self.assertEqual(miss["shard_plan"], hit["shard_plan"])
+            self.assertEqual(miss["first_reasons"], {"environment": 2})
+
     def test_shard_audit_draws_do_not_move_when_an_earlier_miss_becomes_a_hit(self):
         self.run_units()
         unit_path(self.store / "unit", "tests/test_a.py").unlink()
