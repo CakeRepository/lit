@@ -1,5 +1,6 @@
 //! Keep one passing footprint per unit across local and signed proof stores.
 mod audit;
+mod check;
 mod plan;
 mod shards;
 use super::{
@@ -63,6 +64,7 @@ struct Settings {
     audit_rate: f64,
     shard: usize,
     shards: usize,
+    shard_run: Option<String>,
     pinned: BTreeSet<String>,
 }
 fn marked(s: &str) -> String {
@@ -98,7 +100,21 @@ impl Settings {
             ignore.extend(RUN_ENV.iter().map(|s| (*s).into()));
         }
         ignore.extend(a.all("--ignore-env").iter().map(|s| marked(s)));
+        let batch = a
+            .optional("--batch")
+            .filter(|s| !s.is_empty())
+            .map(|s| trace_cli::template(&marked(s)))
+            .transpose()?;
         let mode = a.optional("--mode").unwrap_or("shadow");
+        if let Some(run) = a.optional("--shard-run") {
+            shards::validate_run(run, mode)?;
+            if batch
+                .as_ref()
+                .is_some_and(|parts| !parts.iter().any(|p| p.contains("{}")))
+            {
+                return Err("A shard run needs {} in the batch command".into());
+            }
+        }
         if !matches!(mode, "shadow" | "enforce" | "plan") {
             return Err(err(format!("argument --mode: invalid choice: '{mode}' (choose from 'shadow', 'enforce', 'plan')")));
         }
@@ -129,11 +145,7 @@ impl Settings {
             store,
             job,
             template,
-            batch: a
-                .optional("--batch")
-                .filter(|s| !s.is_empty())
-                .map(|s| trace_cli::template(&marked(s)))
-                .transpose()?,
+            batch,
             batch_report: batch_report.map(Into::into),
             cwd: marked(a.optional("--cwd").unwrap_or("")),
             mode: mode.into(),
@@ -160,6 +172,7 @@ impl Settings {
             })?,
             shard: (i - 1) as usize,
             shards: n as usize,
+            shard_run: a.optional("--shard-run").map(str::to_owned),
             pinned: a
                 .optional("--pin-file")
                 .map(trace_cli::lines)
@@ -357,7 +370,7 @@ fn execute(config: &Settings) -> Result<Value> {
     digests::load(&db);
     let mut work = Workspace::new(&repo, "HEAD", Some(&config.root))?;
     let mut units = config.units(&work);
-    if config.shards > 1 {
+    if config.shards > 1 || config.shard_run.is_some() {
         units = sort_names(units);
         units.dedup();
     }
@@ -390,13 +403,14 @@ fn execute(config: &Settings) -> Result<Value> {
             .cloned()
             .collect(),
     };
-    let (mut to_run, shard_plan) = if config.shards > 1 && config.mode != "plan" {
-        let (mine, digest, reused) =
-            shards::claim(&dir, &work.commit, &units, &decisions, to_run, config)?;
-        (mine, Some((digest, reused)))
-    } else {
-        (to_run, None)
-    };
+    let (mut to_run, shard_plan) =
+        if (config.shards > 1 && config.mode != "plan") || config.shard_run.is_some() {
+            let (mine, digest, skipped) =
+                shards::claim(&dir, &work.commit, &units, &decisions, to_run, config)?;
+            (mine, Some((digest, skipped)))
+        } else {
+            (to_run, None)
+        };
     let here = to_run.iter().cloned().collect::<BTreeSet<_>>();
     let batched = config
         .batch
@@ -550,15 +564,25 @@ fn execute(config: &Settings) -> Result<Value> {
         ("starved", Value::Bool(starved)),
         ("exit_code", u64::from(!failed.is_empty()).into()),
     ]);
-    if let (Some((digest, reused)), Value::Object(fields)) = (shard_plan, &mut row) {
-        fields.insert("shard_plan".into(), Value::String(digest));
-        fields.insert("shard_reused".into(), (reused as u64).into());
+    if let (Some((digest, skipped)), Value::Object(fields)) = (&shard_plan, &mut row) {
+        fields.insert("shard_plan".into(), Value::String(digest.clone()));
+        fields.insert("shard_reused".into(), (skipped.len() as u64).into());
     }
     cache::append(&dir.join("ledger.jsonl"), &row)?;
     digests::flush(&db)?;
     let Value::Object(mut result) = row else {
         unreachable!()
     };
+    if let (Some(run), Some((_, skipped))) = (&config.shard_run, shard_plan) {
+        let executed = if batched.is_some() {
+            super::sorted(&here)
+        } else {
+            super::sorted(ran.keys())
+        };
+        result.insert("shard_run".into(), Value::String(run.clone()));
+        result.insert("shard_executed".into(), names(executed));
+        result.insert("shard_skipped".into(), names(&skipped));
+    }
     result.insert("reusable".into(), names(predicted));
     result.insert("failed_reads".into(), Value::Object(reads));
     // Files that passed but saved no record, and why: the next run cannot reuse them.
@@ -600,6 +624,7 @@ fn run(argv: &[String]) -> Result<i32> {
             "--receipt",
             "--list",
             "--shard",
+            "--shard-run",
             "--pin-file",
             "--symbols",
             "--scratch",
@@ -631,7 +656,7 @@ fn run(argv: &[String]) -> Result<i32> {
     let Value::Object(mut brief) = result else {
         unreachable!()
     };
-    for k in ["decisions", "reusable"] {
+    for k in ["decisions", "reusable", "shard_executed", "shard_skipped"] {
         brief.remove(k);
     }
     let failed = brief["failed"].array()?.len();
@@ -641,4 +666,8 @@ fn run(argv: &[String]) -> Result<i32> {
 }
 pub fn command(argv: &[String]) -> i32 {
     super::dispatch(argv, HELP, run)
+}
+
+pub fn check_shards(argv: &[String]) -> i32 {
+    super::dispatch(argv, check::HELP, check::run)
 }

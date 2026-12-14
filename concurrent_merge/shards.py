@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 import os
+import re
 import stat
 import tempfile
 
@@ -33,6 +34,22 @@ def _digest(data):
     return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def validate_run(run, mode):
+    if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", run):
+        raise ValueError("Invalid shard run ID")
+    if mode not in ("shadow", "enforce"):
+        raise ValueError("Only shadow and enforce can produce shard run receipts")
+
+
+def plan_key(job, commit, mode, shards, names, pinned):
+    return _digest(["lit-shards-v1", job, commit, mode, shards,
+                    [[name, name in pinned] for name in names]])
+
+
+def fingerprint(key, order):
+    return _digest([key, order])
+
+
 def _publish(path, data):
     """Link a complete file once. A losing worker must use the winner's map."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -49,13 +66,21 @@ def _publish(path, data):
 
 
 def claim(directory, commit, mode, decisions, required, shard, shards, pinned):
+    """Return the original count-based interface for callers of claim."""
+    mine, digest, skipped = allocation(directory, commit, mode, decisions, required, shard, shards, pinned)
+    return mine, digest, len(skipped)
+
+
+def allocation(directory, commit, mode, decisions, required, shard, shards, pinned):
     """Assign every unit once, then apply this worker's own execution decisions."""
     names = sorted(decisions)
     pinned = set(pinned)
-    key = _digest(["lit-shards-v1", directory.name, commit, mode, shards,
-                   [[name, name in pinned] for name in names]])
+    key = plan_key(directory.name, commit, mode, shards, names, pinned)
     path = directory / "shards" / (key + ".json")
     required = set(required)
+    if shards == 1:
+        return ([n for n in names if n in required], fingerprint(key, [0] * len(names)),
+                [n for n in names if n not in required])
     if not path.exists():
         weights = {n: d.get("prior_seconds") or 0.1 for n, d in decisions.items()}
         # Preserve the weighted split of today's work. Even a reusable unit
@@ -63,7 +88,7 @@ def claim(directory, commit, mode, decisions, required, shard, shards, pinned):
         owners = dict(_assign((n for n in names if n in required), weights, shards, pinned))
         owners.update(_assign((n for n in names if n not in required), weights, shards, pinned))
         order = [owners[n] for n in names]
-        _publish(path, dict(owners=order, digest=_digest([key, order])))
+        _publish(path, dict(owners=order, digest=fingerprint(key, order)))
 
     if not stat.S_ISREG(path.lstat().st_mode):
         raise ValueError(f"Invalid shard plan: {path}")
@@ -72,8 +97,8 @@ def claim(directory, commit, mode, decisions, required, shard, shards, pinned):
     if (not isinstance(order, list) or len(order) != len(names)
             or any(type(i) is not int or not 0 <= i < shards or (n in pinned and i != 0)
                    for n, i in zip(names, order))
-            or data.get("digest") != _digest([key, order])):
+            or data.get("digest") != fingerprint(key, order)):
         raise ValueError(f"Invalid shard plan: {path}")
     owned = [n for n, i in zip(names, order) if i == shard]
     mine = [n for n in owned if n in required]
-    return mine, data["digest"], len(owned) - len(mine)
+    return mine, data["digest"], [n for n in owned if n not in required]

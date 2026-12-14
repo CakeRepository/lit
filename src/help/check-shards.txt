@@ -1,0 +1,19 @@
+usage: concurrent-merge check-shards [-h] --shard-run ID --job JOB --commit
+                                     COMMIT --mode {shadow,enforce} --shards
+                                     SHARDS --units-file UNITS_FILE
+                                     [--pin-file PIN_FILE]
+                                     receipts [receipts ...]
+
+positional arguments:
+  receipts              One cached-units receipt per worker
+
+options:
+  -h, --help            show this help message and exit
+  --shard-run ID
+  --job JOB
+  --commit COMMIT
+  --mode {shadow,enforce}
+  --shards SHARDS
+  --units-file UNITS_FILE
+                        Expected unit names, one per line
+  --pin-file PIN_FILE   Same pin list as the workers

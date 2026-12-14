@@ -54,6 +54,7 @@ const NATIVE: &[(&str, Native)] = &[
     ("trace-units", footprint::trace_cli::units),
     ("select", footprint::select),
     ("cached-units", footprint::unit_store::command),
+    ("check-shards", footprint::unit_store::check_shards),
     ("dotnet-units", footprint::dotnet::command),
     ("blame", reports::blame_command),
     ("score-bun", reports::score_command),

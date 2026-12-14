@@ -555,6 +555,7 @@ def run_cached_units(args):
         log=args.log,
         shard=args.shard[0] - 1,
         shards=args.shard[1],
+        shard_run=args.shard_run,
         pinned=[
             line.strip()
             for line in (args.pin_file.read_text(encoding="utf8").splitlines() if args.pin_file else [])
@@ -572,7 +573,8 @@ def run_cached_units(args):
         args.list.write_text(
             "".join(n + "\n" for n in sorted(result["decisions"])), encoding="utf8"
         )
-    summary = {k: v for k, v in result.items() if k not in ("decisions", "failed", "reusable")}
+    summary = {k: v for k, v in result.items()
+               if k not in ("decisions", "failed", "reusable", "shard_executed", "shard_skipped")}
     summary["failed"] = len(result["failed"])
     print(json.dumps(summary, indent=2))
     return result["exit_code"]
@@ -993,6 +995,10 @@ def main():
         help="Run only shard I of N of the files that must run, balanced by recorded seconds",
     )
     store_units.add_argument(
+        "--shard-run", metavar="ID",
+        help="Fresh public attempt ID shared by all workers for check-shards",
+    )
+    store_units.add_argument(
         "--pin-file", type=Path,
         help="Unit names, one per line, that always run on shard 1",
     )
@@ -1006,6 +1012,15 @@ def main():
         help="Untracked directory (repository path) where tests keep runtime data; nothing "
         "read or written there counts as an input (repeatable)",
     )
+    check = cmds.add_parser("check-shards", help="Verify one complete attempt against an expected test list")
+    check.add_argument("--shard-run", required=True, metavar="ID")
+    check.add_argument("--job", required=True)
+    check.add_argument("--commit", required=True)
+    check.add_argument("--mode", required=True, choices=("shadow", "enforce"))
+    check.add_argument("--shards", required=True, type=int)
+    check.add_argument("--units-file", required=True, type=Path, help="Expected unit names, one per line")
+    check.add_argument("--pin-file", type=Path, help="Same pin list as the workers")
+    check.add_argument("receipts", nargs="+", type=Path, help="One cached-units receipt per worker")
     dotnet_units = cmds.add_parser(
         "dotnet-units",
         help="Run a .NET test project's classes against a store of each class's last passing program map",
@@ -1250,6 +1265,19 @@ def main():
             return select_units(args)
         elif args.action == "cached-units":
             return run_cached_units(args)
+        elif args.action == "check-shards":
+            from .check_shards import check_shards
+
+            def lines(path):
+                return [s.strip() for s in path.read_text(encoding="utf8").splitlines() if s.strip()]
+
+            result = check_shards(
+                (json.loads(path.read_text(encoding="utf8")) for path in args.receipts),
+                run=args.shard_run, job=args.job, commit=args.commit, mode=args.mode, shards=args.shards,
+                units=lines(args.units_file), pinned=lines(args.pin_file) if args.pin_file else [],
+            )
+            print(json.dumps(result, sort_keys=True, indent=2))
+            return 0
         elif args.action == "dotnet-units":
             from .dotnet_units import run_dotnet_units
 

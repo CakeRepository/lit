@@ -13,8 +13,8 @@ usage: concurrent-merge cached-units [-h] --store STORE --job JOB
                                      [--ignore-env PATTERN] [--strict-env]
                                      [--log LOG] [--receipt RECEIPT]
                                      [--list LIST] [--shard I/N]
-                                     [--pin-file PIN_FILE] [--symbols PATTERN]
-                                     [--scratch DIR]
+                                     [--shard-run ID] [--pin-file PIN_FILE]
+                                     [--symbols PATTERN] [--scratch DIR]
 
 options:
   -h, --help            show this help message and exit
@@ -49,6 +49,8 @@ options:
   --list LIST           Write the files that had to run here
   --shard I/N           Run only shard I of N of the files that must run,
                         balanced by recorded seconds
+  --shard-run ID        Fresh public attempt ID shared by all workers for
+                        check-shards
   --pin-file PIN_FILE   Unit names, one per line, that always run on shard 1
   --symbols PATTERN     Keep per-function records for JS/TS files matching
                         PATTERN (repeatable); put {lcov} in --each where bun's

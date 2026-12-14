@@ -7,19 +7,41 @@ fn digest(value: Value) -> String {
     crate::sha256::hex(paths::sorted(&value, false).as_bytes())
 }
 
-fn key(commit: &str, units: &[String], config: &Settings) -> String {
+pub(super) fn validate_run(id: &str, mode: &str) -> Result<()> {
+    if id.len() > 128
+        || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    {
+        return Err("Invalid shard run ID".into());
+    }
+    if !matches!(mode, "enforce" | "shadow") {
+        return Err("Only shadow and enforce can produce shard run receipts".into());
+    }
+    Ok(())
+}
+
+pub(super) fn key(
+    job: &str,
+    commit: &str,
+    mode: &str,
+    shards: usize,
+    units: &[String],
+    pinned: &BTreeSet<String>,
+) -> String {
     let members = units.iter().map(|name| {
         Value::Array(vec![
             Value::String(name.clone()),
-            Value::Bool(config.pinned.contains(name)),
+            Value::Bool(pinned.contains(name)),
         ])
     });
     digest(Value::Array(vec![
         "lit-shards-v1".into(),
-        config.job.as_str().into(),
+        job.into(),
         commit.into(),
-        config.mode.as_str().into(),
-        (config.shards as u64).into(),
+        mode.into(),
+        (shards as u64).into(),
         Value::Array(members.collect()),
     ]))
 }
@@ -61,7 +83,7 @@ fn assign(
     Ok(Value::Array(owners))
 }
 
-fn fingerprint(key: &str, owners: &Value) -> String {
+pub(super) fn fingerprint(key: &str, owners: &Value) -> String {
     digest(Value::Array(vec![key.into(), owners.clone()]))
 }
 
@@ -88,8 +110,21 @@ pub(super) fn claim(
     decisions: &BTreeMap<String, plan::Decision>,
     required: Vec<String>,
     config: &Settings,
-) -> Result<(Vec<String>, String, usize)> {
-    let id = key(commit, units, config);
+) -> Result<(Vec<String>, String, Vec<String>)> {
+    let id = key(
+        &config.job,
+        commit,
+        &config.mode,
+        config.shards,
+        units,
+        &config.pinned,
+    );
+    if config.shards == 1 {
+        let hash = fingerprint(&id, &Value::Array(vec![0u64.into(); units.len()]));
+        let ran = required.iter().collect::<BTreeSet<_>>();
+        let skipped = units.iter().filter(|n| !ran.contains(n)).cloned().collect();
+        return Ok((required, hash, skipped));
+    }
     let path = dir.join("shards").join(format!("{id}.json"));
     let required = required.into_iter().collect::<BTreeSet<_>>();
     if !path.try_exists().map_err(|e| files::error(&path, e))? {
@@ -108,7 +143,7 @@ pub(super) fn claim(
         return Err(invalid());
     }
     let mut mine = Vec::new();
-    let mut reused = 0;
+    let mut skipped = Vec::new();
     for (name, owner) in units.iter().zip(order) {
         let i = owner.number()?;
         if i >= config.shards as u64 || (i != 0 && config.pinned.contains(name)) {
@@ -118,11 +153,11 @@ pub(super) fn claim(
             if required.contains(name) {
                 mine.push(name.clone());
             } else {
-                reused += 1;
+                skipped.push(name.clone());
             }
         }
     }
-    Ok((mine, hash, reused))
+    Ok((mine, hash, skipped))
 }
 
 #[cfg(test)]

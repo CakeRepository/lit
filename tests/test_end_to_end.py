@@ -986,6 +986,91 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_check_shards_requires_a_retry_after_batch_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            (work / "a.test").write_text("exit 0\n")
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "individual test passes")
+            (root / "suite").write_text("a.test\n")
+            result = lit(root, {}, "cached-units", "--store", "store", "--job", "tests",
+                         "--workdir", "work", "--each", "sh {}", "--batch", "false {}",
+                         "--units-file", "suite", "--mode", "enforce", "--shard-run", "one",
+                         "--log", "output", "--receipt", "first.json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            path = root / "first.json"
+            row = json.loads(path.read_text())
+            batch = row["batch"]
+            self.assertEqual((batch["exit_code"], batch["traced"]), (1, 1))
+            args = ["check-shards", "--job", "tests", "--mode", "enforce", "--shard-run", "one",
+                    "--commit", git(work, "rev-parse", "HEAD"), "--units-file", "suite",
+                    "--shards", "1", "first.json"]
+            checked = lit(root, {}, *args)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            for change in (dict(exit_code=0), dict(traced=0, traced_after=False), dict(traced=2),
+                           dict(traced_after=False), dict(files=0), dict(exit_code=True)):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**row, "batch": {**batch, **change}}))
+                    self.assertEqual(lit(root, {}, *args).returncode, 2)
+
+    def test_check_shards_does_not_join_successes_from_two_failed_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            names = ["a.test", "b.test", "c.test", "d.test"]
+            (root / "expected").write_text("\n".join(reversed(names)))
+            for name in names:
+                (work / name).write_text(f'test "$FAIL_UNIT" != "{name}"\n')
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "exercise worker verdicts")
+            commit = git(work, "rev-parse", "HEAD")
+
+            def run(attempt, worker, fail, code):
+                path = f"{attempt}-{worker}.json"
+                result = lit(root, {"FAIL_UNIT": fail}, "cached-units", "--store", "store",
+                             "--job", "tests", "--workdir", "work", "--each", "sh {}",
+                             "--discover", "*.test", "--shard", f"{worker}/2", "--shard-run", attempt,
+                             "--mode", "shadow", "--log", "output", "--receipt", path)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                return path
+
+            def check(attempt, *paths, code=2):
+                result = lit(root, {}, "check-shards", "--job", "tests", "--shard-run", attempt,
+                             "--mode", "shadow", "--commit", commit, "--units-file", "expected",
+                             "--shards", "2", *paths)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                return result.stderr if code else json.loads(result.stdout)
+
+            a = [run("first", 1, "a.test", 1), run("first", 2, "a.test", 0)]
+            b = [run("retry", 1, "b.test", 0), run("retry", 2, "b.test", 1)]
+            check("first", *a)
+            check("retry", *b)
+            mixed = [b[0], a[1]]
+            rows = [json.loads((root / p).read_text()) for p in mixed]
+            self.assertEqual([r["exit_code"] for r in rows], [0, 0])
+            self.assertEqual(rows[0]["shard_plan"], rows[1]["shard_plan"])
+            self.assertEqual(sum(r["ran"] + r["shard_reused"] for r in rows), 4)
+            self.assertIn("expected attempt", check("retry", *mixed))
+
+            clean = [run("clean", i, "", 0) for i in (1, 2)]
+            # The coordinator only has the receipts and its own expected inputs.
+            (root / "store").rename(root / "offline")
+            good = check("clean", *reversed(clean), code=0)
+            self.assertEqual((good["units"], good["ran"], good["reused"]), (4, 4, 0))
+            self.assertEqual(good["shard_plan"], rows[0]["shard_plan"])
+            check("later", *clean)
+            check("clean", clean[0])
+            check("clean", clean[0], clean[0])
+            # Preserve every count, name and digest but exchange the owners.
+            left, right = [json.loads((root / p).read_text()) for p in clean]
+            left["shard_executed"], right["shard_executed"] = right["shard_executed"], left["shard_executed"]
+            for path, row in zip(clean, (left, right)):
+                (root / path).write_text(json.dumps(row))
+            self.assertIn("ownership", check("clean", *clean))
+
     def test_shared_shards_cannot_move_a_failure_to_a_finished_worker(self):
         from concurrent_merge.shards import claim
 

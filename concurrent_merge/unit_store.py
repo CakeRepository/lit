@@ -24,7 +24,7 @@ import time
 
 from .engine import Repo, write_json
 from .proof_index import Index, unit_path
-from .shards import claim, shard_of
+from .shards import allocation, shard_of, validate_run
 from . import footprint
 from . import symbols as symbol_tables
 from .footprint import (
@@ -235,6 +235,7 @@ def cached_units(
     proofs=(),
     audit_book=None,
     host=True,
+    shard_run=None,
 ):
     """proofs: further stores, such as the one a pull request's own CI left at
     its head. A file whose inputs here match its record in any of them, not only
@@ -273,6 +274,10 @@ def cached_units(
     is set, and is dropped otherwise."""
     if mode not in MODES:
         raise ValueError("mode is shadow, enforce or plan")
+    if shard_run is not None:
+        validate_run(shard_run, mode)
+        if batch and not any("{}" in part for part in batch):
+            raise ValueError("A shard run needs {} in the batch command")
     if not any("{}" in part for part in template):
         raise ValueError("The unit command needs {} where the unit name goes")
     workdir = Path(workdir).resolve()
@@ -291,7 +296,7 @@ def cached_units(
     entries = workspace(repo, commit, workdir)
     if names is None:
         names = discover_units(entries, discover or [], strip)
-    if shards > 1:
+    if shards > 1 or shard_run is not None:
         names = sorted(set(names))
     env = dict(os.environ)
     decisions = plan(
@@ -341,8 +346,8 @@ def cached_units(
     else:
         to_run = [n for n in names if not decisions[n]["reuse"] or n in audited]
     shard_plan = None
-    if shards > 1 and mode != "plan":
-        to_run, shard_plan, shard_reused = claim(
+    if (shards > 1 and mode != "plan") or shard_run is not None:
+        to_run, shard_plan, skipped = allocation(
             directory, commit, mode, decisions, to_run, shard, shards, pinned,
         )
     run_here = set(to_run)
@@ -467,12 +472,15 @@ def cached_units(
     }
     if shard_plan is not None:
         row["shard_plan"] = shard_plan
-        row["shard_reused"] = shard_reused
+        row["shard_reused"] = len(skipped)
     ledger = directory / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ledger.open("a", encoding="utf8") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
     write_json(digests, dict(list(footprint.DIGESTS.items())[-200000:]))
+    if shard_run is not None:
+        executed = batched["units"] if batched is not None else ran
+        row.update(shard_run=shard_run, shard_executed=sorted(executed), shard_skipped=skipped)
     return dict(
         row,
         reusable=predicted,
