@@ -26,7 +26,14 @@ impl Audits {
         let mut vouchers = BTreeMap::new();
         let mut seen = BTreeSet::new();
         for name in units {
-            if !seen.insert(name) || !decisions[name].reuse() {
+            if !seen.insert(name) {
+                continue;
+            }
+            if !decisions[name].reuse() {
+                // A peer recording a new hit cannot shift later audit draws.
+                if config.shards > 1 {
+                    rng.sample();
+                }
                 continue;
             }
             let mut rate = config.audit_rate;

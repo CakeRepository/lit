@@ -24,6 +24,7 @@ import time
 
 from .engine import Repo, write_json
 from .proof_index import Index, unit_path
+from .shards import claim, shard_of
 from . import footprint
 from . import symbols as symbol_tables
 from .footprint import (
@@ -195,25 +196,6 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
     return decisions
 
 
-def shard_of(names, weights, shard, shards, pinned=()):
-    """Deal names heaviest first to the least-loaded shard; keep those of one shard.
-
-    Every shard computes the same assignment from the same weights, so shards
-    need no coordination. Ties go by name, then to the lowest shard number.
-    Pinned names (tests that must not run beside each other) all go to shard 0.
-    """
-    pinned = set(pinned)
-    loads = [0.0] * shards
-    mine = [n for n in names if n in pinned] if shard == 0 else []
-    loads[0] = sum(weights.get(n, 0.1) for n in names if n in pinned)
-    for name in sorted((n for n in names if n not in pinned), key=lambda n: (-weights.get(n, 0.1), n)):
-        target = loads.index(min(loads))
-        loads[target] += weights.get(name, 0.1)
-        if target == shard:
-            mine.append(name)
-    return sorted(mine)
-
-
 def starved(decisions, floor=10):
     """True when most files have records yet none can be reused: a sign that
     something every record shares, such as an environment variable, changed,
@@ -309,11 +291,13 @@ def cached_units(
     entries = workspace(repo, commit, workdir)
     if names is None:
         names = discover_units(entries, discover or [], strip)
+    if shards > 1:
+        names = sorted(set(names))
     env = dict(os.environ)
     decisions = plan(
         directory, names, commit, entries, workdir,
-        allow_network=allow_network, listings=listings, env=env,
-        scratch=keep_empty, host=host, ignore_env=ignore_env,
+        allow_network=allow_network, listings=listings, env=env, host=host,
+        scratch=keep_empty, ignore_env=ignore_env,
     )
     vouched = {}
     for other in proofs:
@@ -324,8 +308,8 @@ def cached_units(
         current = Index(other_dir)
         found = plan(
             other_dir, waiting, commit, entries, workdir, index=current,
-            allow_network=allow_network, listings=listings, env=env,
-            scratch=keep_empty, host=host, ignore_env=ignore_env,
+            allow_network=allow_network, listings=listings, env=env, host=host,
+            scratch=keep_empty, ignore_env=ignore_env,
         )
         for n in waiting:
             if found[n]["reuse"]:
@@ -342,16 +326,25 @@ def cached_units(
             return max([audit_rate] + [book.share(s) for s in vouched[n]])
         return audit_rate
 
-    audited = {n for n, d in decisions.items() if d["reuse"] and rng() < rate(n)}
+    # A new hit on an earlier unit must not shift another worker's audit draw.
+    audited = set()
+    for n, decision in decisions.items():
+        if decision["reuse"]:
+            if rng() < rate(n):
+                audited.add(n)
+        elif shards > 1:
+            rng()
     if mode == "shadow":
         to_run = list(names)
     elif mode == "plan":
         to_run, audited = [], set()
     else:
         to_run = [n for n in names if not decisions[n]["reuse"] or n in audited]
-    if shards > 1:
-        weights = {n: d.get("prior_seconds") or 0.1 for n, d in decisions.items()}
-        to_run = shard_of(to_run, weights, shard, shards, pinned)
+    shard_plan = None
+    if shards > 1 and mode != "plan":
+        to_run, shard_plan, shard_reused = claim(
+            directory, commit, mode, decisions, to_run, shard, shards, pinned,
+        )
     run_here = set(to_run)
     batched = None
     named = None
@@ -472,6 +465,9 @@ def cached_units(
         for n, u in sorted(ran.items())
         if u["exit_code"] == 0 and u["incomplete"]
     }
+    if shard_plan is not None:
+        row["shard_plan"] = shard_plan
+        row["shard_reused"] = shard_reused
     ledger = directory / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     with ledger.open("a", encoding="utf8") as f:

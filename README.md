@@ -295,6 +295,18 @@ lit select units.json --workdir . --discover 'web/*.test.*' --strip web/ \
 
 With `--each`, every unit runs as its own command under its own trace, one after another. Alternatively, `--pattern REGEX --test COMMAND` traces one command and starts a unit at each process whose argument list matches the pattern, so any runner that starts one process per file works unchanged. A unit runs when it failed when recorded, when any input it read differs, or when a file matched by `--discover` has no footprint. Files that an earlier unit of the same recording wrote, such as bytecode or transpiler caches, are listed as shared state and are not treated as inputs. Running a selected subset still breaks any test that depends on what another file did first.
 
+### Sharing a cache across test workers
+
+Use `cached-units --shard 1/2` and `--shard 2/2` to split one job. Give all workers the same commit, job, mode, test set, pin list and shard count. Keep the store protected from the test commands. A worker can finish before another starts. For example, if the first worker passes A and C, their new cache entries must leave B and D with the second worker.
+
+The first worker publishes a complete assignment under `<store>/<job>/shards/` before running tests. It balances the required files by recorded seconds and gives every other file an owner in case it needs to run later. Units in `--pin-file` stay together on worker 1. Each owner checks reuse and audits against its own inputs. A sharded run reserves one audit draw per distinct unit in name order, so a new cache hit cannot shift another test's draw.
+
+Run every shard with the same LIT version and a shared store that supports atomic publication. For separate machines, start from identical cache snapshots and inputs. Give each worker fresh log and receipt paths for this run. Require one successful receipt for each worker and matching `shard_plan` values. This digest identifies the assignment. It cannot establish that a test passed.
+
+For a coverage check, sum `ran + shard_reused` across all workers and compare with the number of distinct tests discovered. Each worker counts reuse only for the tests it owns in `shard_reused`. The existing `reused` field describes the worker's view of the whole suite and can include records another worker just wrote.
+
+Repeated runs with the same assignment inputs keep the original split, even when durations change. A new commit gets a new plan. A damaged plan stops the run. Keep plans in place while workers are active. To recover or rebalance, start all workers together with a fresh store or clear the job's `shards/` directory while idle. Single-worker runs and `--mode plan` do not publish assignments.
+
 ### Signed results from other machines
 
 A machine that ran a job's files with `cached-units` can hand its passing records to CI, so the merge runs only what those records do not cover. Each proof holds the records written for one commit, the repository, the tree and the container image, and is signed with `ssh-keygen`:

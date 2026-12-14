@@ -222,39 +222,3 @@ pub(super) fn from_store(
     }
     Ok(decisions)
 }
-pub(super) fn shard(
-    names: Vec<String>,
-    decisions: &BTreeMap<String, Decision>,
-    settings: &Settings,
-) -> Result<Vec<String>> {
-    if settings.shards == 1 {
-        return Ok(names);
-    }
-    let mut loads = vec![0.0f64; settings.shards];
-    let mut mine = Vec::new();
-    let mut pool = Vec::new();
-    for n in names {
-        let w = number(&decisions[&n].seconds())?;
-        let w = if w == 0.0 { 0.1 } else { w };
-        if settings.pinned.contains(&n) {
-            loads[0] += w;
-            if settings.shard == 0 {
-                mine.push(n);
-            }
-        } else {
-            pool.push((n, w));
-        }
-    }
-    pool.sort_by(|(a, wa), (b, wb)| wb.total_cmp(wa).then_with(|| paths::compare(a, b)));
-    for (n, w) in pool {
-        let i = (0..loads.len())
-            .min_by(|&a, &b| loads[a].total_cmp(&loads[b]))
-            .unwrap();
-        loads[i] += w;
-        if i == settings.shard {
-            mine.push(n);
-        }
-    }
-    mine.sort_by(|a, b| paths::compare(a, b));
-    Ok(mine)
-}
