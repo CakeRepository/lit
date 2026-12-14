@@ -196,6 +196,8 @@ def verify(proof, sig, allowed_signers, *, repository, commits, image=None,
                 raise Rejected(f"Proof record for {job} {name} is not a passing record of its commit")
             if not _valid_listings(bundle, unit):
                 raise Rejected(f"Invalid directory listing for {job} {name}")
+        if not isinstance(part.get("symbols", {}), dict):
+            raise Rejected("Expected a JSON object")
         for oid in part.get("symbols", {}):
             if not HEX.fullmatch(oid):
                 raise Rejected("Proof holds a function table with a bad name")
@@ -393,13 +395,63 @@ def book_push(path, remote, repo, *, ref=BOOK_REF):
     return commit
 
 
+def _observe_tables(seen, tables):
+    # Every unit in this job reads the same table for a given blob. A
+    # conflicting version must not enable finer reuse through a later write.
+    for oid, table in tables.items():
+        digest = sha256(json.dumps(table, sort_keys=True).encode()).digest()
+        if seen.setdefault(oid, digest) != digest:
+            seen[oid] = None
+
+
+def _coverage(bundle, name, tables):
+    reads = bundle["units"][name].get("symbols")
+    tracked = bundle.get("tracked")
+    if not isinstance(reads, dict) or not isinstance(tracked, dict):
+        return {}
+    paths = {}
+    for path, names in reads.items():
+        entry = tracked.get(path)
+        if not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[1], str):
+            continue
+        oid = entry[1]
+        table = tables.get(oid)
+        if (isinstance(table, dict) and isinstance(names, list) and names
+                and all(isinstance(n, str) and isinstance(table.get(n), str) for n in names)):
+            paths[path] = (oid, set(names))
+    return paths
+
+
+def _combine_coverage(kept, incoming):
+    # A path must have evidence in every record. A change to any function
+    # observed in any of those records requires a rerun.
+    for path, (oid, names) in list(kept.items()):
+        if path not in incoming or incoming[path][0] != oid:
+            del kept[path]
+        else:
+            names.update(incoming[path][1])
+
+
+def _agreed_bundle(slot, name, seen):
+    bundle = slot["bundle"]
+    unit = bundle["units"][name]
+    if "symbols" not in unit:
+        return bundle
+    unit = unit.copy()
+    unit.pop("symbols")
+    combined = {p: sorted(names) for p, (oid, names) in slot["coverage"].items() if seen.get(oid) is not None}
+    if combined:
+        unit["symbols"] = combined
+    return dict(bundle, units={**bundle["units"], name: unit})
+
+
 def take(remote, repo, commits, store, *, repository, allowed_signers, image=None,
          max_age=timedelta(hours=72), revoked=(), quorum=1, book=None, log=print):
     """Fetch and verify every proof for commits, then unpack each file's record
     that at least `quorum` different signers reported alike (see agreement_key).
     Writes store/<job>/proof-signers.json naming who vouched for each file, for
     the audit share cached-units applies. Returns the accepted proofs."""
-    accepted, votes = [], {}
+    accepted, votes, job_tables = [], {}, {}
     with tempfile.TemporaryDirectory(prefix="lit-proofs-") as scratch:
         for proof, sig in fetch(remote, repo, commits, scratch):
             try:
@@ -414,12 +466,16 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
             accepted.append(dict(commit=payload["commit"], signer=payload["signer"],
                                  fingerprint=payload["fingerprint"]))
             for job, part in payload["jobs"].items():
+                tables = part.get("symbols", {})
+                _observe_tables(job_tables.setdefault(job, {}), tables)
                 for name, bundle in part["units"].items():
                     slot = votes.setdefault((job, name, agreement_key(bundle, name)), dict(signers=set()))
                     slot["signers"].add(payload["signer"])
-                    slot.setdefault("bundle", bundle)
-                    slot.setdefault("symbols", part.get("symbols", {}))
-                    slot.setdefault("source", len(accepted))
+                    coverage = _coverage(bundle, name, tables)
+                    if "coverage" in slot:
+                        _combine_coverage(slot["coverage"], coverage)
+                    else:
+                        slot.update(bundle=bundle, symbols=tables, source=len(accepted), coverage=coverage)
     agreed = {}
     for (job, name, _), slot in votes.items():
         if len(slot["signers"]) < quorum:
@@ -437,7 +493,7 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
             if slot is None:
                 log(f"Signers disagree about {job} {name}; it runs")
                 continue
-            write_json(unit_path(directory, name), slot["bundle"])
+            write_json(unit_path(directory, name), _agreed_bundle(slot, name, job_tables[job]))
             if last[slot["source"]] == name:
                 for oid, table in slot["symbols"].items():
                     write_json(symbols_path(directory, oid), table)
