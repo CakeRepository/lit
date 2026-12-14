@@ -74,6 +74,30 @@ class UnitStoreTests(unittest.TestCase):
         self.assertEqual(second["unsound"], [])
         self.assertEqual(second["first_reasons"], {"changed": 1, "reusable": 1})
 
+    def test_shard_audit_draws_do_not_move_when_an_earlier_miss_becomes_a_hit(self):
+        self.run_units()
+        unit_path(self.store / "unit", "tests/test_a.py").unlink()
+
+        def run(shard):
+            return self.run_units(mode="enforce", audit_rate=0.5, rng=iter([0.75, 0.25]).__next__,
+                                  shard=shard, shards=2, pinned=["tests/test_a.py"])
+
+        first, ran = run(0)
+        self.assertEqual(ran, ["a"])
+        self.assertEqual(first["reusable"], ["tests/test_b.py"])
+        self.assertEqual(first["audited"], 1)
+        second, ran = run(1)
+        self.assertEqual(ran, ["b"])
+        self.assertEqual(second["predicted_reusable"], 2)
+        self.assertEqual(second["audited"], 1)
+        self.assertEqual(first["shard_plan"], second["shard_plan"])
+        self.assertEqual(first["shard_reused"] + second["shard_reused"], 0)
+        self.assertEqual(second["reused"], 1)
+
+        warm = [self.run_units(mode="enforce", audit_rate=0, shard=i, shards=2)[0] for i in range(2)]
+        self.assertEqual(sum(r["ran"] for r in warm), 0)
+        self.assertEqual(sum(r["shard_reused"] for r in warm), 2)
+
     def test_enforce_runs_only_changed_new_and_audited_files(self):
         self.run_units()
         self.commit({"src/a.py": "bad\n", "tests/test_c.py": TEST.format(name="b")})
@@ -281,6 +305,66 @@ class SlowestUnitsTests(unittest.TestCase):
 
 
 class ShardTests(unittest.TestCase):
+    def test_shared_shard_plan_uses_initial_weights_and_covers_later_misses(self):
+        from concurrent_merge.shards import claim
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "suite"
+            names = dict(a=60, b=30, c=30, d=1, e=1, f=500)
+            decisions = {n: dict(prior_seconds=w) for n, w in names.items()}
+            first, plan, reused = claim(directory, "head", "enforce", decisions, "abcde", 0, 2, [])
+            self.assertEqual(first, ["a", "d"])
+            self.assertEqual(reused, 1)
+            # The other worker sees different durations and two new hits.
+            changed = {n: {} for n in reversed(names)}
+            second, same, reused = claim(directory, "head", "enforce", changed, "bce", 1, 2, [])
+            self.assertEqual(second, ["b", "c", "e"])
+            self.assertEqual(same, plan)
+            self.assertEqual(reused, 0)
+            # f was initially reusable. No assignment can excuse it from running.
+            self.assertEqual(claim(directory, "head", "enforce", changed, "f", 0, 2, []), (["f"], plan, 2))
+            for commit, mode, count, pins, universe in (
+                ("new", "enforce", 2, [], changed), ("head", "shadow", 2, [], changed),
+                ("head", "enforce", 3, [], changed), ("head", "enforce", 2, ["b"], changed),
+                ("head", "enforce", 2, [], dict(changed, g={})),
+            ):
+                _, other, _ = claim(directory, commit, mode, universe, universe, 0, count, pins)
+                self.assertNotEqual(other, plan)
+
+    def test_shard_plan_rejects_damage_and_invalid_owners_even_with_matching_digest(self):
+        from concurrent_merge.shards import claim, _digest
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "suite"
+            args = directory, "head", "shadow", {"a": {}, "b": {}}, "ab", 0, 2, ["a"]
+            claim(*args)
+            path, = (directory / "shards").glob("*.json")
+            for owners in ([], [0, 1, 0], [0, 2], [0, -1], [0, False], [1, 0]):
+                text = json.dumps(dict(owners=owners, digest=_digest([path.stem, owners])))
+                path.write_text(text)
+                with self.assertRaisesRegex(ValueError, "Invalid shard plan"):
+                    claim(*args)
+                self.assertEqual(path.read_text(), text)
+
+    def test_shard_workers_with_competing_weights_use_one_complete_plan(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from concurrent_merge.shards import claim
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "suite"
+            names = list("abcdefghijkl")
+            ready = Barrier(4)
+
+            def worker(i):
+                decisions = {n: dict(prior_seconds=100 if j == i else 1) for j, n in enumerate(names)}
+                ready.wait(timeout=10)
+                return claim(directory, "head", "enforce", decisions, names, i, 4, ["k"])
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(worker, range(4)))
+            self.assertEqual(len({plan for _, plan, _ in results}), 1)
+            self.assertIn("k", results[0][0])
+            self.assertEqual(sorted(n for group, _, _ in results for n in group), names)
+            self.assertEqual(len(list((directory / "shards").iterdir())), 1)
+
     def test_shards_cover_every_name_once_and_balance_seconds(self):
         from concurrent_merge.unit_store import shard_of
 

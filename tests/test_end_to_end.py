@@ -986,6 +986,53 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_shared_shards_cannot_move_a_failure_to_a_finished_worker(self):
+        from concurrent_merge.shards import claim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            names = ["a.test", "b.test", "c.test", "d.test"]
+            for name in names:
+                (work / name).write_text(f"echo ran-{name}\nexit {int(name == 'b.test')}\n")
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "b always fails")
+            commit = git(work, "rev-parse", "HEAD")
+
+            def run(worker, code):
+                log = f"worker-{worker}.log"
+                result = lit(root, {}, "cached-units", "--store", "store", "--job", "tests",
+                             "--workdir", "work", "--each", "sh {}", "--discover", "*.test",
+                             "--mode", "enforce", "--audit-rate", "0", "--shard", f"{worker}/2",
+                             "--log", log, "--receipt", "receipt.json")
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code == 2:
+                    self.assertIn("Invalid shard plan", result.stderr)
+                    return
+                ran = [n for n in names if "ran-" + n in (root / log).read_text()]
+                return ran, json.loads((root / "receipt.json").read_text())
+
+            first, row = run(1, 0)
+            self.assertEqual(first, ["a.test", "c.test"])
+            # Worker two starts only after both successful records are visible.
+            second, later = run(2, 1)
+            self.assertEqual(later["reusable"], first)
+            self.assertEqual(second, ["b.test", "d.test"])
+            self.assertEqual(later["failed"], ["b.test"])
+            self.assertEqual(row["shard_plan"], later["shard_plan"])
+            self.assertEqual(later["reused"], 2)
+            self.assertEqual(row["shard_reused"] + later["shard_reused"], 0)
+            directory = root / "store/tests"
+            self.assertEqual(claim(directory, commit, "enforce", {n: {} for n in names},
+                                   second, 1, 2, []), (second, row["shard_plan"], 0))
+            plan, = (directory / "shards").glob("*.json")
+            broken = json.loads(plan.read_text())
+            broken["owners"][1] = 0
+            plan.write_text(json.dumps(broken))
+            run(2, 2)
+            self.assertEqual(json.loads(plan.read_text()), broken)
+
     def signed_workspace(self, root):
         import subprocess
 

@@ -1,6 +1,7 @@
 //! Keep one passing footprint per unit across local and signed proof stores.
 mod audit;
 mod plan;
+mod shards;
 use super::{
     cache,
     compare::{self, strings},
@@ -355,7 +356,11 @@ fn execute(config: &Settings) -> Result<Value> {
     let db = config.store.join("digests.json");
     digests::load(&db);
     let mut work = Workspace::new(&repo, "HEAD", Some(&config.root))?;
-    let units = config.units(&work);
+    let mut units = config.units(&work);
+    if config.shards > 1 {
+        units = sort_names(units);
+        units.dedup();
+    }
     let mut decisions = plan::from_store(&dir, &units, &mut work, config)?;
     for other in &config.proofs {
         let waiting = units
@@ -385,7 +390,13 @@ fn execute(config: &Settings) -> Result<Value> {
             .cloned()
             .collect(),
     };
-    let mut to_run = plan::shard(to_run, &decisions, config)?;
+    let (mut to_run, shard_plan) = if config.shards > 1 && config.mode != "plan" {
+        let (mine, digest, reused) =
+            shards::claim(&dir, &work.commit, &units, &decisions, to_run, config)?;
+        (mine, Some((digest, reused)))
+    } else {
+        (to_run, None)
+    };
     let here = to_run.iter().cloned().collect::<BTreeSet<_>>();
     let batched = config
         .batch
@@ -493,7 +504,7 @@ fn execute(config: &Settings) -> Result<Value> {
     } else {
         0
     };
-    let row = object([
+    let mut row = object([
         ("job", marked(&config.job).as_str().into()),
         ("mode", config.mode.as_str().into()),
         (
@@ -539,6 +550,10 @@ fn execute(config: &Settings) -> Result<Value> {
         ("starved", Value::Bool(starved)),
         ("exit_code", u64::from(!failed.is_empty()).into()),
     ]);
+    if let (Some((digest, reused)), Value::Object(fields)) = (shard_plan, &mut row) {
+        fields.insert("shard_plan".into(), Value::String(digest));
+        fields.insert("shard_reused".into(), (reused as u64).into());
+    }
     cache::append(&dir.join("ledger.jsonl"), &row)?;
     digests::flush(&db)?;
     let Value::Object(mut result) = row else {
