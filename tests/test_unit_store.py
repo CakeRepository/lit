@@ -89,6 +89,61 @@ class UnitStoreTests(unittest.TestCase):
             self.assertEqual(miss["shard_plan"], hit["shard_plan"])
             self.assertEqual(miss["first_reasons"], {"environment": 2})
 
+    def test_shard_receipts_validate_real_reuse_and_reject_inconsistent_evidence(self):
+        from concurrent_merge.check_shards import check_shards
+        self.run_units()
+        units = ["tests/test_a.py", "tests/test_b.py"]
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.work, text=True).strip()
+        scope = dict(job="unit", commit=commit, mode="enforce",
+                     shards=3, run="warm.2", units=units, pinned=units)
+        rows = [self.run_units(mode="enforce", audit_rate=0, shard_run="warm.2",
+                               pinned=units, shards=3, shard=i)[0] for i in range(3)]
+        self.assertEqual([r["shard_reused"] for r in rows], [2, 0, 0])
+        result = check_shards(reversed(rows), **scope)
+        self.assertEqual((result["ran"], result["reused"]), (0, 2))
+        # Empty workers still have to report.
+        for incomplete in (rows[:-1], [rows[0], rows[1], rows[1]]):
+            with self.assertRaises(ValueError):
+                check_shards(incomplete, **scope)
+        for changes in (
+            dict(commit="0" * 40), dict(job="other"), dict(mode="shadow"), dict(run="other"),
+            dict(shards=2), dict(units=[]), dict(units=units + units), dict(units=["a", "b"]),
+            dict(pinned=[]),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                check_shards(rows, **{**scope, **changes})
+        for change in (
+            dict(shard="0/3"), dict(shard="01/3"), dict(shard="4/3"), dict(shard_plan=None),
+            dict(shard_plan="0" * 64), dict(shard_run=None), dict(shard_reused=True),
+            dict(shard_reused=1), dict(ran=-1), dict(exit_code=False), dict(failed=["a"]),
+            dict(unsound=["a"]), dict(failed_reads={"a": {}}), dict(shard_executed=[units[0]]),
+            dict(shard_skipped=[units[0]] * 2), dict(shard_skipped=["other", units[0]]),
+            dict(reusable=[units[0]]), dict(decisions={units[1]: {}}), dict(audited=1),
+            dict(units=1), dict(batch={"files": 2}),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_shards([{**rows[0], **change}, *rows[1:]], **scope)
+
+    def test_shard_receipts_are_opt_in_and_require_execution(self):
+        from concurrent_merge.check_shards import check_shards
+        legacy, _ = self.run_units(mode="enforce")
+        self.assertNotIn("shard_run", legacy)
+        self.assertNotIn("shard_executed", legacy)
+        for opts in (dict(mode="plan"), dict(batch=["true"])):
+            with self.assertRaises(ValueError):
+                self.run_units(shard_run="worker", **opts)
+        for invalid in ("", ".bad", "a\nb", "two words", "a" * 129):
+            with self.assertRaises(ValueError):
+                self.run_units(shard_run=invalid)
+        row, ran = self.run_units(mode="enforce", shard_run="single", audit_rate=1)
+        self.assertEqual(ran, ["a", "b"])
+        scope = dict(job="unit", commit=row["commit"], run="single", shards=1, mode="enforce",
+                     units=["tests/test_a.py", "tests/test_b.py"])
+        self.assertEqual(check_shards([row], **scope)["ran"], 2)
+        self.assertFalse((self.store / "unit/shards").exists())
+        with self.assertRaises(ValueError):
+            check_shards([legacy], **scope)
+
     def test_shard_audit_draws_do_not_move_when_an_earlier_miss_becomes_a_hit(self):
         self.run_units()
         unit_path(self.store / "unit", "tests/test_a.py").unlink()

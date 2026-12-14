@@ -1,11 +1,11 @@
 usage: concurrent-merge [-h]
-                        {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+                        {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
                         ...
 
 Batch reviewed GitHub PRs and test their combined Git tree.
 
 positional arguments:
-  {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+  {collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
     collect             Snapshot the ready changes (the GitHub merge queue, or
                         PRs picked by number, label or approvals) and fetch
                         their pinned inputs into a bare copy
@@ -27,6 +27,8 @@ positional arguments:
                         passing footprints
     cached-units        Run a job's test files against a store of each file's
                         newest passing footprint
+    check-shards        Verify one complete attempt against an expected test
+                        list
     dotnet-units        Run a .NET test project's classes against a store of
                         each class's last passing program map
     blame               Name the change a failed combined run's failing test

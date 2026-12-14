@@ -307,6 +307,32 @@ For a coverage check, sum `ran + shard_reused` across all workers and compare wi
 
 Repeated runs with the same assignment inputs keep the original split, even when durations change. A new commit gets a new plan. A damaged plan stops the run. Keep plans in place while workers are active. To recover or rebalance, start all workers together with a fresh store or clear the job's `shards/` directory while idle. Single-worker runs and `--mode plan` do not publish assignments.
 
+#### Checking one attempt across workers
+
+Two attempts can share an assignment even if different workers fail each time. Collecting just the successful receipt from each attempt can give the right total while neither attempt passed. To catch this, have the coordinator choose a fresh public `--shard-run` ID **before** launching the workers. Give every worker that ID and use a new one on every retry. Keep the expected commit, complete unit list, pin list and receipts outside the test commands' write access.
+
+In this example `$suite` is a coordinator-supplied file with one distinct test path per line. The workers can run in parallel. Always require their exit statuses as well as the receipt check.
+
+```sh
+set -e
+attempt=$(python3 -c 'import uuid; print(uuid.uuid4())')
+commit=$(git rev-parse HEAD)
+out=$(mktemp -d)
+for worker in 1 2; do
+  lit cached-units --store "$store" --job suite --each 'sh {}' --units-file "$suite" \
+    --mode enforce --shard "$worker/2" --shard-run "$attempt" \
+    --receipt "$out/$worker.json" --log "$out/$worker.log"
+done
+lit check-shards --job suite --commit "$commit" --mode enforce --shards 2 \
+  --shard-run "$attempt" --units-file "$suite" "$out/1.json" "$out/2.json"
+```
+
+Pass the same `--pin-file` to both commands if used. The ID starts with an ASCII letter or digit and can contain letters, digits, dots, underscores, colons and hyphens, up to 128 characters. Use a separate ID per job attempt. A commit or branch alone repeats on retries.
+
+With `--shard-run`, each receipt records the attempt, the names dispatched to the test runner (`shard_executed`) and those reused by this worker (`shard_skipped`). `check-shards` rebuilds the assignment from those names and the coordinator's inputs without opening a worker's cache. It requires a nonempty suite, every worker including idle ones, the expected attempt, successful final verdicts and exactly one owner per test. A missing or legacy receipt, a changed assignment or a failed check exits nonzero. On success it prints the combined run and reuse counts.
+
+This checks consistency among trusted receipts. A run ID is public. It cannot authenticate the workers or distinguish retries given the same ID. The runner must actually execute its arguments. Keep normal CI status, audit, artifact provenance and review requirements in place.
+
 ### Signed results from other machines
 
 A machine that ran a job's files with `cached-units` can hand its passing records to CI, so the merge runs only what those records do not cover. Each proof holds the records written for one commit, the repository, the tree and the container image, and is signed with `ssh-keygen`:
