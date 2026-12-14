@@ -121,6 +121,14 @@ class ProofTests(unittest.TestCase):
         with self.assertRaisesRegex(proof.Rejected, "not a passing record"):
             self.check(path, sig)
 
+    def test_signed_function_table_collection_must_be_a_mapping(self):
+        path, _ = self.packed()
+        payload = json.loads(gzip.decompress(path.read_bytes()))
+        payload["jobs"]["unit"]["symbols"] = []
+        path.write_bytes(gzip.compress(json.dumps(payload).encode()))
+        with self.assertRaisesRegex(proof.Rejected, "Expected a JSON object"):
+            self.check(path, proof.sign(path, self.keys["bench"]))
+
     def test_signed_directory_digests_require_matching_child_names(self):
         from concurrent_merge.footprint import listing_digest
         path, _ = self.packed()
@@ -309,6 +317,46 @@ class AgreementTests(unittest.TestCase):
         _, vouched, log = self.take()
         self.assertEqual(vouched, [])
         self.assertTrue(any("disagree" in line for line in log))
+
+    def test_quorum_coverage_depends_on_all_records_in_either_order(self):
+        name = "tests/test_a.py"
+        a, b = "a" * 40, "b" * 40
+
+        def publish(signer, ran, table):
+            store = Path(tempfile.mkdtemp(dir=self.root))
+            bundle = record(read=["100644", a])
+            bundle["tracked"]["src/b.py"] = ["100644", b]
+            unit = bundle["units"][name]
+            unit["tracked"].append("src/b.py")
+            unit["symbols"] = {"src/b.py": ["stable"]}
+            if ran is not None:
+                unit["symbols"]["src/a.py"] = ran
+            proof.write_json(store / "unit/units/a.json", bundle)
+            if table is not None:
+                proof.write_json(proof.symbols_path(store / "unit", a), table)
+            proof.write_json(proof.symbols_path(store / "unit", b), {"stable": "s"})
+            out = proof.pack(store, ["unit"], repository="o/r", commit=COMMIT,
+                             tree=TREE, image=IMAGE, out=store / "proof.json.gz")
+            return out, proof.sign(out, self.keys[signer])
+
+        table = {"f": "1", "g": "2"}
+        first = publish("bench", ["g"], table)
+        cases = [(["f"], None, None), (None, table, None), ([], table, None),
+                 (["unknown"], table, None), (["f"], {"f": "changed", "g": "2"}, None),
+                 (["f", "f"], table, ["f", "g"])]
+        for i, (ran, symbols, combined) in enumerate(cases):
+            second = publish("laptop", ran, symbols)
+            for j, proofs in enumerate(([first, second], [second, first])):
+                into = f"taken-{i}-{j}"
+                with self.subTest(ran=ran, table=symbols, order=j), patch.object(proof, "fetch", return_value=proofs):
+                    _, vouched, _ = self.take(into=into, quorum=2)
+                    self.assertEqual(vouched, ["bench@lit", "laptop@lit"])
+                    path = proof.unit_path(self.root / into / "unit", name)
+                    reads = json.loads(path.read_text())["units"][name]["symbols"]
+                    expected = {"src/b.py": ["stable"]}
+                    if combined is not None:
+                        expected["src/a.py"] = combined
+                    self.assertEqual(reads, expected)
 
     def test_symbol_tables_are_written_once_per_selected_job(self):
         store = self.root / "store"

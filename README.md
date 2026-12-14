@@ -321,6 +321,8 @@ Trust is earned rather than granted by the key. Two things make one machine's wo
 
 For each directory a test listed, `cached-units` records a digest in the unit and the ordered child names in the bundle. Verification checks that the names reproduce the digest before admitting the proof. Agreement compares the child names for each observed directory, including when an older record lists the directory paths as an array. A change to the listing can still require the test to run on the receiving machine.
 
+Two passing executions can read the same file and exercise different functions. For each agreed test, `proof take` keeps the functions observed by **any** contributing record on a path covered by **every** record. If one run used `left` and another used `right`, changing either function requires a rerun. Editing a third, unused function can still allow reuse. Missing coverage or a missing table leaves the whole-file check in place for that path. Conflicting tables for the same blob in a job disable function-level reuse for that blob. These rules apply to the imported store. The original signed archives stay unchanged.
+
 When several units use function tables from the same signed job, `proof take` writes that collection once, at the last selected unit from that job. Each file still needs its own agreement. A job with no selected units contributes no tables.
 
 CI keeps the book at `refs/heads/lit/audits`, fetched before the run and pushed after it. The push fails rather than overwrite a newer book:

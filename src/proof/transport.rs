@@ -244,13 +244,15 @@ struct Vote {
     signers: BTreeSet<String>,
     bundle: Value,
     symbols: Option<Rc<Value>>,
+    coverage: coverage::Coverage,
 }
 
 impl Vote {
     // Consume the winning votes after all disagreements and votes below
     // quorum have been dropped. The last owner publishes the job's tables.
     // This preserves the final writer even for overlapping sources A, B, A.
-    fn write(self, dir: &Path, name: &str) -> Result<Value> {
+    fn write(mut self, dir: &Path, name: &str, tables: &coverage::Tables) -> Result<Value> {
+        self.coverage.apply(&mut self.bundle, name, tables);
         payload::write_record(dir, name, &self.bundle)?;
         if let Some(tables) = self.symbols.and_then(Rc::into_inner) {
             payload::write_symbols(dir, Some(&tables))?;
@@ -293,6 +295,7 @@ pub fn take(
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let mut accepted = Vec::new();
     let mut votes = BTreeMap::<(String, String, String), Vote>::new();
+    let mut job_tables = BTreeMap::<String, coverage::Tables>::new();
     for line in listing.lines() {
         let mut words = line.split_whitespace();
         let (Some(oid), Some(reference)) = (words.next(), words.next()) else {
@@ -362,14 +365,20 @@ pub fn take(
             // The tables belong to this signed job. Only votes that select
             // their bundle from this source should retain a reference.
             let tables = part.get("symbols").filter(|v| v.truthy());
+            job_tables.entry(job.clone()).or_default().observe(tables);
             let mut symbols = None;
             for (name, bundle) in map(part.field("units")?)? {
                 let key = (job.clone(), name.clone(), agreement(bundle, name)?);
                 votes
                     .entry(key)
+                    .and_modify(|vote| {
+                        vote.coverage
+                            .combine(coverage::Coverage::read(bundle, name, tables))
+                    })
                     .or_insert_with(|| Vote {
                         signers: BTreeSet::new(),
                         bundle: bundle.clone(),
+                        coverage: coverage::Coverage::read(bundle, name, tables),
                         symbols: tables.map(|tables| {
                             Rc::clone(symbols.get_or_insert_with(|| Rc::new(tables.clone())))
                         }),
@@ -397,7 +406,7 @@ pub fn take(
         let mut index = Map::new();
         for (name, slot) in units {
             if let Some(vote) = slot {
-                let signers = vote.write(&dir, &name)?;
+                let signers = vote.write(&dir, &name, &job_tables[&job])?;
                 index.insert(name, signers);
             } else {
                 println!("Signers disagree about {job} {name}; it runs");
@@ -446,11 +455,13 @@ mod tests {
             signers: BTreeSet::from(["machine".to_owned()]),
             bundle: Value::Null,
             symbols: Some(tables),
+            coverage: coverage::Coverage::default(),
         };
         let a = source("first");
         let votes = [vote(a.clone()), vote(source("second")), vote(a)];
         for (i, vote) in votes.into_iter().enumerate() {
-            vote.write(dir, &format!("unit-{i}")).unwrap();
+            vote.write(dir, &format!("unit-{i}"), &coverage::Tables::default())
+                .unwrap();
             match i {
                 0 => assert!(!file.exists()),
                 1 => assert_eq!(paths::read(&file).unwrap(), Value::from("second")),

@@ -986,33 +986,38 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
-    def test_directory_observations_survive_signed_quorum_and_invalidate_on_change(self):
+    def signed_workspace(self, root):
         import subprocess
 
+        repo = root / "work"
+        git(root, "init", "-q", "-b", "main", "work")
+        git(root, "init", "-q", "--bare", "-b", "main", "remote.git")
+        git(repo, "remote", "add", "origin", str(root / "remote.git"))
+        (repo / "src").mkdir()
+        (repo / ".lit").mkdir()
+        with (repo / ".lit/allowed_signers").open("w") as out:
+            for who in ("one", "two"):
+                key = root / who
+                subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+                out.write(f'{who} namespaces="lit-proof" {key.with_suffix(".pub").read_text()}')
+
+        def command(*args, code=0):
+            result = lit(repo, {}, *args)
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+        return repo, command
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
+    def test_directory_observations_survive_signed_quorum_and_invalidate_on_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo = root / "work"
-            git(root, "init", "-q", "-b", "main", "work")
-            git(root, "init", "-q", "--bare", "-b", "main", "remote.git")
-            git(repo, "remote", "add", "origin", str(root / "remote.git"))
-            (repo / "src").mkdir()
+            repo, command = self.signed_workspace(root)
             (repo / "src/a").write_text("a")
             (repo / "read.test").write_text("cat src/a")
             (repo / "list.test").write_text("ls src")
-            (repo / ".lit").mkdir()
-            with (repo / ".lit/allowed_signers").open("w") as out:
-                for who in ("one", "two"):
-                    key = root / who
-                    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
-                    out.write(f'{who} namespaces="lit-proof" {key.with_suffix(".pub").read_text()}')
             git(repo, "add", ".")
             git(repo, "commit", "-qm", "observe directories")
             commit = git(repo, "rev-parse", "HEAD")
-
-            def command(*args):
-                result = lit(repo, {}, *args)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
             def units(store, mode, *options):
                 command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
@@ -1039,6 +1044,67 @@ class FootprintRecordingCLI(unittest.TestCase):
             plan = units("../local", "plan", "--proof-store", "../taken")
             self.assertEqual(plan["reusable_by_proof"], 1)
             self.assertEqual(plan["reusable"], ["read.test"])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed coverage round trip")
+    def test_quorum_coverage_respects_both_executions_after_a_function_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, command = self.signed_workspace(root)
+            source = repo / "src/lib.ts"
+            initial = ("export function left() {\n  return 1\n}\n"
+                       "export function right() {\n  return 2\n}\n"
+                       "export function unused() {\n  return 3\n}\n")
+            source.write_text(initial)
+            for name in ("a.test", "b.test", "same.test"):
+                (repo / name).write_text(name)
+            # Each execution reads the same files. Swap which test runs
+            # right() so either choice of first signer would miss a change.
+            (repo / "worker").write_text(textwrap.dedent("""\
+                set -eu
+                for arg in "$@"; do
+                  case "$arg" in --coverage-dir=*) cover=${arg#*=};; *.test) unit=$arg;; esac
+                done
+                cat "$unit" src/lib.ts >/dev/null
+                case "$1-$unit" in one-b.test|two-a.test) a=0; b=1;; *) a=1; b=0;; esac
+                if [ -n "${cover:-}" ]; then
+                  mkdir -p "$cover"
+                  printf 'SF:src/lib.ts\\nDA:2,%s\\nDA:5,%s\\nDA:8,0\\nend_of_record\\n' "$a" "$b" > "$cover/lcov.info"
+                fi
+                if [ "$a" = 1 ]; then grep -q 'return 1' src/lib.ts; else grep -q 'return 2' src/lib.ts; fi
+                """))
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "observe different functions")
+            commit = git(repo, "rev-parse", "HEAD")
+
+            def units(store, who, mode, *options, code=0):
+                command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
+                        "--each", "sh worker " + who + " {lcov} {}", "--discover", "*.test",
+                        "--symbols", "src/*.ts", "--receipt", "../receipt.json", "--log", "../test.log",
+                        *options, code=code)
+                return json.loads((root / "receipt.json").read_text())
+
+            scope = ["--repository", "o/r", "--image", "image"]
+            for who in ("one", "two"):
+                store = "../store-" + who
+                self.assertEqual(units(store, who, "shadow")["ran"], 3)
+                archive = "../" + who + ".json.gz"
+                command("proof", "pack", "--store", store, "--job", "tests", *scope, "--out", archive)
+                command("proof", "sign", archive, "--key", "../" + who)
+                command("proof", "push", archive, "--remote", "origin")
+            command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                    "--signers-at", "HEAD", "--quorum", "2", "--into", "../taken")
+            proof = ["--proof-store", "../taken", "--audit-book", "../book.json"]
+            for edit, expected in ((3, ["a.test", "b.test", "same.test"]), (1, []), (2, ["same.test"])):
+                source.write_text(initial.replace(f"return {edit}", f"return -{edit}"))
+                git(repo, "commit", "-qam", f"change function {edit}")
+                plan = units("../local", "one", "plan", *proof)
+                self.assertEqual(plan["reusable"], expected)
+                self.assertEqual(plan["reusable_by_proof"], len(expected))
+            result = units("../local", "one", "enforce", *proof, code=1)
+            self.assertEqual(result["failed"], ["b.test"])
+            self.assertEqual(result["unsound"], [])
+            self.assertEqual(result["ran"], 3)
+            self.assertEqual(result["signer_audits"], {who: {"ok": 1, "wrong": 0} for who in ("one", "two")})
 
     def test_one_missed_audit_resets_the_signer_regardless_of_filename_order(self):
         with tempfile.TemporaryDirectory() as tmp:
