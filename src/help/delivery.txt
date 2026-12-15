@@ -2,6 +2,7 @@ usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
                     [--artifact NAME] [--environment NAME] [--run ID]
                     [--context NAME] [--prepare-job NAME --gate-job NAME]
                     [--step NAME]... [--timeline] [--source-clock]
+                    [--verify-job NAME]... [--verify-step JOB=STEP]...
 
 Read GitHub Actions metadata for a merged PR. Report elapsed seconds to
 the first observed successful job in a successful release run. This is a
@@ -10,6 +11,14 @@ historical observation of the workflow, never a deployment authorization.
   --pr N           Merged pull request number
   --workflow FILE  Workflow filename on the PR's base branch (e.g. release.yml)
   --job NAME       Exact, unique deployment or publication job name
+  --verify-job NAME
+                   Require another successful job on the same SHA and run
+                   attempt. Repeat for every additional job (no '=' in NAME).
+                   first_observed.all_jobs measures through the last one
+                   to finish, including the primary job.
+  --verify-step JOB=STEP
+                   Require this step in a --verify-job. Repeat in order per
+                   job. --step, --artifact and --environment stay with --job.
   --step NAME      Require a unique step with this exact name to succeed in
                    the delivery job. Repeat in order with distinct names.
                    Other steps may intervene. Step results alone cannot

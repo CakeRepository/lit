@@ -1713,6 +1713,121 @@ class DeliveryCLI(unittest.TestCase):
         ]
         self.paths[self.commit_pages + "1"] = self.rows
 
+    def delivery_set(self):
+        self.secondary = dict(self.job, name="Publish", id=13, completed_at="2026-01-01T00:06:00Z",
+                              steps=[dict(name="Check=healthy", number=1, status="completed",
+                                          conclusion="success", started_at="2026-01-01T00:05:00Z",
+                                          completed_at="2026-01-01T00:05:50Z")])
+        self.jobs.update(total_count=2, jobs=[self.secondary, self.job])
+        return ("--verify-job", "Publish", "--verify-step", "Publish=Check=healthy")
+
+    def test_delivery_set_measures_the_last_job_without_extra_reads_or_losing_primary_evidence(self):
+        self.source_graph()
+        self.pr["created_at"] = "2025-12-31T23:50:00Z"
+        extra = self.delivery_set()
+        options = ("--source-clock", "--context", "Trusted source", "--timeline", *self.delivery_steps())
+        baseline = self.observe(0, *options)
+        calls = self.api.calls.copy()
+        self.api.calls.clear()
+        report = self.observe(0, *options, *extra)
+        self.assertEqual(self.api.calls, calls)
+        self.assertEqual(report.pop("required_jobs"), {"Publish": ["Check=healthy"]})
+        aggregate = report["first_observed"].pop("all_jobs")
+        self.assertEqual(report, baseline)
+        self.assertEqual(aggregate.pop("additional_jobs"), [dict(
+            name="Publish", job_id=13, started_at=self.secondary["started_at"],
+            completed_at=self.secondary["completed_at"], steps=[dict(
+                name="Check=healthy", number=1, started_at="2026-01-01T00:05:00Z",
+                completed_at="2026-01-01T00:05:50Z")])])
+        self.assertEqual(aggregate, dict(completed_at=self.secondary["completed_at"],
+                                         after_primary_seconds=120, merge_to_completion_seconds=360,
+                                         trusted_green_to_completion_seconds=420,
+                                         earliest_to_completion_seconds=660, open_to_completion_seconds=960))
+        for row, changes in [(self.status, dict(state="failure")), (self.artifact, dict(expired=True)),
+                             (self.apply, dict(conclusion="failure")), (self.green, dict(state="pending")),
+                             (self.secondary["steps"][0], dict(conclusion="skipped"))]:
+            with self.subTest(changes=changes), patch.dict(row, changes):
+                clock = self.observe(1, *options, *extra)["source_clock"]
+                self.assertIsNone(clock["earliest_to_job_completion_seconds"])
+                self.assertIsNone(clock["pull_request"]["open_to_job_completion_seconds"])
+
+    def test_delivery_set_cannot_combine_partial_runs_and_ranks_by_last_completion(self):
+        args = self.delivery_set()
+        self.runs.update(total_count=2, workflow_runs=[self.run_row, dict(self.run_row, id=5)])
+        primary = dict(self.job, id=14, run_id=5, completed_at="2026-01-01T00:05:00Z")
+        publish = dict(self.secondary, id=15, run_id=5, completed_at="2026-01-01T00:05:50Z")
+        path = "actions/runs/5/attempts/2/jobs?per_page=100&page=1"
+        self.paths[path] = dict(total_count=2, jobs=[primary, publish])
+        self.assertEqual(self.observe(0, evidence=False)["first_observed"]["run_id"], 7)
+        for _ in range(2):
+            observed = self.observe(0, *args, evidence=False)["first_observed"]
+            self.assertEqual(observed["run_id"], 5)
+            self.assertEqual(observed["all_jobs"]["after_primary_seconds"], 50)
+            self.runs["workflow_runs"].reverse()
+        with patch.dict(primary, conclusion="skipped"), patch.dict(self.secondary, name="publish"):
+            self.observe(1, *args, evidence=False)
+        with patch.dict(publish, completed_at=self.secondary["completed_at"]):
+            self.assertEqual(self.observe(0, *args, evidence=False)["first_observed"]["run_id"], 5)
+
+    def test_delivery_set_checks_every_name_attempt_and_step(self):
+        args = self.delivery_set()
+        for changes, reason in [(dict(name="publish"), "job missing"), (dict(status="queued"), "job has not succeeded"),
+                                (dict(conclusion="skipped"), "job has not succeeded")]:
+            with self.subTest(changes=changes), patch.dict(self.secondary, changes):
+                self.assertEqual(self.observe(1, *args)["unconfirmed_runs"],
+                                 [dict(job="Publish", run_id=7, reason=reason)])
+        duplicate = dict(self.secondary, id=14, conclusion="skipped")
+        with patch.dict(self.jobs, total_count=3, jobs=[*self.jobs["jobs"], duplicate]):
+            self.assertEqual(self.observe(1, *args)["unconfirmed_runs"][0]["reason"], "ambiguous job name")
+        with patch.dict(self.secondary, steps=[]):
+            self.assertEqual(self.observe(1, *args)["unconfirmed_runs"],
+                             [dict(job="Publish", step="Check=healthy", run_id=7, reason="step missing")])
+        for changes in [dict(head_sha="b" * 40), dict(run_attempt=1), dict(run_id=9), dict(id=0),
+                        dict(started_at="2026-01-01T00:00:00Z"), dict(completed_at=None), dict(steps=None)]:
+            with self.subTest(changes=changes), patch.dict(self.secondary, changes):
+                self.observe(2, *args)
+        with patch.dict(self.jobs, total_count=3, jobs=[*self.jobs["jobs"], dict(duplicate, name=None)]):
+            self.observe(2, *args)
+        self.secondary.update(completed_at=self.job["started_at"])
+        self.observe(2, *args)
+        self.jobs.update(total_count=3, jobs=[*self.jobs["jobs"], dict(self.job, name="Check", id=15)])
+        result = self.observe(0, *args[:2], "--verify-job=Check")["first_observed"]["all_jobs"]
+        self.assertEqual(result["after_primary_seconds"], 0)
+        self.assertEqual(result["completed_at"], self.job["completed_at"])
+        self.assertEqual([row["job_id"] for row in result["additional_jobs"]], [15, 13])
+        self.assertNotIn("earliest_to_completion_seconds", result)
+
+    def test_delivery_set_keeps_steps_local_and_rounds_the_complete_interval_once(self):
+        args = self.delivery_set()
+        self.source_graph()
+        self.pr["created_at"] = "2025-12-31T23:49:59.200Z"
+        self.job["completed_at"] = "2026-01-01T00:04:00.900Z"
+        self.secondary.update(completed_at="2026-01-01T00:06:00.300Z")
+        self.secondary["steps"].append(dict(self.secondary["steps"][0], name="Verify", number=2,
+                                           started_at="2026-01-01T00:05:50Z"))
+        options = ("--r", "7", "--source-clock", *self.delivery_steps(), *args, "--verify-step", "Publish=Verify")
+        report = self.observe(0, *options)
+        all_jobs = report["first_observed"]["all_jobs"]
+        self.assertEqual(report["required_jobs"]["Publish"], ["Check=healthy", "Verify"])
+        self.assertEqual(all_jobs["after_primary_seconds"], 119)
+        self.assertEqual(all_jobs["open_to_completion_seconds"], 961)
+        self.assertEqual(all_jobs["earliest_to_completion_seconds"], 660)
+        self.assertNotIn("trusted_green_to_completion_seconds", all_jobs)
+        self.secondary["steps"].pop()
+        self.assertEqual(self.observe(1, *options)["unconfirmed_runs"],
+                         [dict(job="Publish", run_id=7, step="Verify", reason="step missing")])
+
+    def test_delivery_set_refuses_ambiguous_or_unused_requirements_before_reading(self):
+        args = self.delivery_set()
+        for wrong in (("--verify-job", " "), ("--verify-job", "Roll out"), args[2:],
+                      (*args, *args[:2]), (*args, *args[2:]), (*args, "--verify-step", "Publish= "),
+                      (*args, "--verify-step", "Publish"), (*args, "--verify-step", "Other=X"),
+                      (*args, "--verify-job", "Publish=Check"), (*args, "--job", "Another"),
+                      (*args, "--prepare-job", "Publish", "--gate-job", "Check")):
+            with self.subTest(wrong=wrong):
+                self.observe(2, *wrong)
+        self.assertEqual(self.api.calls, [])
+
     def test_source_clock_keeps_the_entire_visible_history_and_delivery_requirements(self):
         self.source_graph()
         options = ("--context", "Trusted source", "--timeline", *self.delivery_steps())

@@ -1,4 +1,5 @@
 //! Read-only observations of delivery after a PR merges. No data here can admit a landing.
+mod job_set;
 mod source_clock;
 mod timeline;
 
@@ -22,6 +23,7 @@ struct Target<'a> {
     workflow: &'a str,
     job: &'a str,
     steps: Vec<&'a str>,
+    required_jobs: job_set::Requirements<'a>,
     artifact: Option<&'a str>,
     environment: Option<&'a str>,
     context: Option<&'a str>,
@@ -47,6 +49,8 @@ impl<'a> Target<'a> {
                 "--workflow",
                 "--job",
                 "--step",
+                "--verify-job",
+                "--verify-step",
                 "--artifact",
                 "--environment",
                 "--context",
@@ -111,6 +115,7 @@ impl<'a> Target<'a> {
             workflow,
             job,
             steps,
+            required_jobs: job_set::parse(&a, job, parallel)?,
             artifact,
             environment,
             context,
@@ -173,6 +178,18 @@ fn success(v: &Value) -> bool {
     text(v, "status") == Ok("completed") && text(v, "conclusion") == Ok("success")
 }
 
+fn unique_job<'a>(jobs: &'a [Value], name: &str) -> std::result::Result<&'a Value, &'static str> {
+    let mut matches = jobs.iter().filter(|v| text(v, "name") == Ok(name));
+    let job = matches.next().ok_or("job missing")?;
+    if matches.next().is_some() {
+        return Err("ambiguous job name");
+    }
+    if !success(job) {
+        return Err("job has not succeeded");
+    }
+    Ok(job)
+}
+
 fn check_job_identity(run: &Value, job: &Value) -> Result<()> {
     if job.field("run_id")?.number()? != id(run)?
         || job.field("run_attempt")?.number()? != run.field("run_attempt")?.number()?
@@ -197,6 +214,7 @@ fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
 // but use the step numbers for order: timestamps can tie and numbers can skip.
 fn step_evidence(
     job: &Value,
+    additional_job: Option<&str>,
     required: &[&str],
     start: Timestamp,
     end: Timestamp,
@@ -218,7 +236,11 @@ fn step_evidence(
     let mut last_number = 0;
     let mut last_end = start;
     for &name in required {
-        let mismatch = |reason| Observation::StepMismatch(name.into(), reason);
+        let mismatch = |reason| Observation::Mismatch {
+            job: additional_job.map(str::to_owned),
+            step: Some(name.into()),
+            reason,
+        };
         let (number, step) = match by_name.get(name) {
             None => return Ok(mismatch("step missing")),
             Some(None) => return Ok(mismatch("ambiguous step name")),
@@ -255,12 +277,7 @@ fn preparation(
     names: (&str, &str),
     delivery: Timestamp,
 ) -> Result<Option<Value>> {
-    let unique = |name: &str| {
-        let mut matches = jobs.iter().filter(|v| text(v, "name") == Ok(name));
-        let row = matches.next()?;
-        (matches.next().is_none() && success(row)).then_some(row)
-    };
-    let (Some(prep), Some(gate)) = (unique(names.0), unique(names.1)) else {
+    let (Ok(prep), Ok(gate)) = (unique_job(jobs, names.0), unique_job(jobs, names.1)) else {
         return Ok(None);
     };
     let (p0, p1) = job_span(run, prep)?;
@@ -292,7 +309,11 @@ struct Landing<'a> {
 enum Observation {
     Observed(Value),
     Unconfirmed(&'static str),
-    StepMismatch(String, &'static str),
+    Mismatch {
+        job: Option<String>,
+        step: Option<String>,
+        reason: &'static str,
+    },
 }
 
 // A run can visit several environments, or visit one environment several times.
@@ -383,17 +404,28 @@ impl Target<'_> {
             let run_id = id(run)?;
             match self.match_job(client, &landing, run)? {
                 Observation::Observed(row) => {
-                    observed.push((stamp(&row, "completed_at")?, run_id, row))
+                    let last = if self.required_jobs.is_empty() {
+                        &row
+                    } else {
+                        row.field("all_jobs")?
+                    };
+                    observed.push((stamp(last, "completed_at")?, run_id, row))
                 }
                 Observation::Unconfirmed(reason) => attempts.push(object([
                     ("run_id", run_id.into()),
                     ("reason", reason.into()),
                 ])),
-                Observation::StepMismatch(name, reason) => attempts.push(object([
-                    ("run_id", run_id.into()),
-                    ("step", Value::String(name)),
-                    ("reason", reason.into()),
-                ])),
+                Observation::Mismatch { job, step, reason } => {
+                    let mut row = object([("run_id", run_id.into()), ("reason", reason.into())]);
+                    if let Value::Object(fields) = &mut row {
+                        for (key, name) in [("job", job), ("step", step)] {
+                            if let Some(name) = name {
+                                fields.insert(key.into(), Value::String(name));
+                            }
+                        }
+                    }
+                    attempts.push(row);
+                }
             }
         }
         observed.sort_by_key(|(end, n, _)| (*end, *n));
@@ -418,8 +450,8 @@ impl Target<'_> {
                 let start = start.parse().map_err(|_| "Invalid green timestamp")?;
                 green_at = Some(start);
                 to_merge = elapsed(start, landing.merged)?;
-                if let Some((end, _, _)) = &first {
-                    to_job = elapsed(start, *end)?;
+                if let Some((_, _, row)) = &first {
+                    to_job = elapsed(start, stamp(row, "completed_at")?)?;
                 }
             } else {
                 first = None;
@@ -442,9 +474,23 @@ impl Target<'_> {
                 &pr,
                 landing.merged,
                 green_at,
-                first.as_ref().map(|(end, _, _)| *end),
+                first
+                    .as_ref()
+                    .map(|(_, _, row)| stamp(row, "completed_at"))
+                    .transpose()?,
             )?;
             timing.insert("source_clock".into(), clock);
+        }
+        if !self.required_jobs.is_empty() {
+            timing.insert(
+                "required_jobs".into(),
+                job_set::describe(&self.required_jobs),
+            );
+            if let Some((end, _, Value::Object(row))) = &mut first {
+                if let Some(Value::Object(all)) = row.get_mut("all_jobs") {
+                    job_set::add_clocks(all, *end, green_at, timing.get("source_clock"))?;
+                }
+            }
         }
         let found = first.is_some();
         let mut report = object([
@@ -534,22 +580,24 @@ impl Target<'_> {
         }
         let path = format!("{root}/actions/runs/{n}");
         let jobs = list(client, &format!("{path}/attempts/{attempt}/jobs"), "jobs")?;
-        let mut matching = jobs.iter().filter(|v| text(v, "name") == Ok(self.job));
-        let Some(job) = matching.next() else {
-            return Ok(Unconfirmed("job missing"));
+        let job = match unique_job(&jobs, self.job) {
+            Ok(job) => job,
+            Err(reason) => return Ok(Unconfirmed(reason)),
         };
-        if matching.next().is_some() {
-            return Ok(Unconfirmed("ambiguous job name"));
-        }
-        if !success(job) {
-            return Ok(Unconfirmed("job has not succeeded"));
-        }
         let (start, end) = job_span(run, job)?;
         let steps = if self.steps.is_empty() {
             None
         } else {
-            match step_evidence(job, &self.steps, start, end)? {
+            match step_evidence(job, None, &self.steps, start, end)? {
                 Observed(rows) => Some(rows),
+                mismatch => return Ok(mismatch),
+            }
+        };
+        let all_jobs = if self.required_jobs.is_empty() {
+            None
+        } else {
+            match job_set::measure(&self.required_jobs, run, &jobs, landing.merged, end)? {
+                Observed(all) => Some(all),
                 mismatch => return Ok(mismatch),
             }
         };
@@ -617,6 +665,9 @@ impl Target<'_> {
             ),
         ]);
         if let Value::Object(fields) = &mut observation {
+            if let Some(all) = all_jobs {
+                fields.insert("all_jobs".into(), all);
+            }
             if let Some(rows) = steps {
                 fields.insert("steps".into(), rows);
             }
