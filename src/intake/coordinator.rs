@@ -1421,7 +1421,7 @@ impl Intake<'_> {
                                 &base,
                                 &tip,
                                 all,
-                                row.get("red"),
+                                Some(&row),
                                 Some(("fresh", Value::Bool(true))),
                             )?)?;
                             continue;
@@ -1445,7 +1445,7 @@ impl Intake<'_> {
                 };
                 if let Some((base, tip)) = self.assemble(&refs, first.as_deref(), &cut)? {
                     let kind = first.as_ref().map(|_| ("isolating", Value::Bool(true)));
-                    self.push(self.claim_edits(&refs, &base, &tip, rest, row.get("red"), kind)?)?;
+                    self.push(self.claim_edits(&refs, &base, &tip, rest, Some(&row), kind)?)?;
                 } else if first.is_some() {
                     self.finish(&refs, lock, &row, &[], rest)?;
                 } else if self.boarding_hold.replace(false) {

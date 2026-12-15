@@ -533,7 +533,8 @@ class Intake:
                 )
         return record
 
-    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False, isolated_sibling=False, guard=(), successor_of=None):
+    def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False,
+              isolated_sibling=False, guard=(), successor_of=None, displaced=()):
         self.fetch_commits([refs[self.target]])
         members = manifest(self.repo, batch_name(base, tip), tip, refs[self.target])
         green = verify_sources(self.repository, self.branch, members, self.context)
@@ -547,6 +548,8 @@ class Intake:
         )
         if red:
             record["red"] = red
+        if displaced and set(map(tuple, displaced)).intersection(map(tuple, members)):
+            record["retry_after_overtake"] = True
         if fresh:
             # Never-failed PRs went first; the next round takes the first suspect group.
             record["fresh"] = True
@@ -701,8 +704,13 @@ class Intake:
             edits.append((ref, old, head))
         pending = record.get("remaining", []) if pending is None else pending
         red = record.get("red")
-        if pending:
+        displaced = []
+        if record.get("closing", {}).get("overtaken"):
+            displaced = [(n, h) for n, h in record["members"] if refs.get(pin_ref(n)) == h]
+        if pending or displaced:
             next = dict(remaining=pending, **({"red": red} if red else {}))
+            if displaced:
+                next["displaced"] = displaced
             if record.get("fresh"):
                 next["after_fresh"] = True
             next_lock = self.record(next, lock)
@@ -1134,6 +1142,12 @@ class Intake:
         if (not context or not self.exact or "closing" in record or record.get("isolating")
                 or "successor_of" in record or record.get("individual") or "originals" in record):
             return False
+        # The normal advance still runs first. Bound the retry in case its checks stall.
+        if record.get("retry_after_overtake"):
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds()
+            if 0 <= age < 3600:
+                print(f"Batch {record['tip'][:12]} is retrying after a direct landing. Waiting for its checks before another overtake.", flush=True)
+                return False
         target = refs.get(self.target)
         if not target:
             return False
@@ -1175,7 +1189,7 @@ class Intake:
             if batch:
                 print(f"#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)
                 return False
-            closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", [])))
+            closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", []), overtaken=True))
             edits.append((self.active, lock, self.record(closing, lock)))
         try:
             self.push(edits)
@@ -1821,7 +1835,8 @@ class Intake:
                     if fresh else None
                 )
                 if prepared:
-                    self.claim(refs, *prepared, remaining=groups, red=record.get("red"), fresh=True)
+                    self.claim(refs, *prepared, remaining=groups, red=record.get("red"), fresh=True,
+                               displaced=record.get("displaced", ()))
                     continue
             if groups:
                 prepared = self.assemble(refs, groups[0], None, "re-testing a suspect group")
@@ -1830,7 +1845,8 @@ class Intake:
                     refs, None, batch_limit(self.max_batch, record), limit_note(self.max_batch, record), True, True
                 )
             if prepared:
-                self.claim(refs, *prepared, remaining=groups[1:], red=record.get("red"), isolating=bool(groups))
+                self.claim(refs, *prepared, remaining=groups[1:], red=record.get("red"), isolating=bool(groups),
+                           displaced=record.get("displaced", ()))
             elif groups:
                 self.finish(refs, lock, record, pending=groups[1:])
             elif self.boarding_hold:
