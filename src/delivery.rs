@@ -1,4 +1,5 @@
 //! Read-only observations of delivery after a PR merges. No data here can admit a landing.
+mod source_clock;
 mod timeline;
 
 use crate::{
@@ -26,6 +27,7 @@ struct Target<'a> {
     context: Option<&'a str>,
     parallel: Option<(&'a str, &'a str)>,
     timeline: bool,
+    source_clock: bool,
     run: Option<u64>,
 }
 
@@ -52,7 +54,7 @@ impl<'a> Target<'a> {
                 "--gate-job",
                 "--run",
             ],
-            &["--timeline"],
+            &["--timeline", "--source-clock"],
             &[],
         )?;
         let [repo] = a.positional[..] else {
@@ -114,6 +116,7 @@ impl<'a> Target<'a> {
             context,
             parallel,
             timeline: a.has("--timeline"),
+            source_clock: a.has("--source-clock"),
             run: a.optional("--run").map(positive).transpose()?,
         })
     }
@@ -396,6 +399,7 @@ impl Target<'_> {
         observed.sort_by_key(|(end, n, _)| (*end, *n));
         let mut first = observed.into_iter().next();
         let mut timing = std::collections::BTreeMap::new();
+        let mut green_at = None;
         if let Some(context) = self.context {
             let head = text(pr.field("head")?, "sha")?;
             if !valid_oid(head) {
@@ -412,6 +416,7 @@ impl Target<'_> {
             let mut to_job = Value::Null;
             if let Some(start) = &green {
                 let start = start.parse().map_err(|_| "Invalid green timestamp")?;
+                green_at = Some(start);
                 to_merge = elapsed(start, landing.merged)?;
                 if let Some((end, _, _)) = &first {
                     to_job = elapsed(start, *end)?;
@@ -428,6 +433,18 @@ impl Target<'_> {
             );
             timing.insert("trusted_green_to_merge_seconds".into(), to_merge);
             timing.insert("trusted_green_to_job_completion_seconds".into(), to_job);
+        }
+        // Measure only after every requested condition, including trusted green.
+        if self.source_clock {
+            let clock = source_clock::measure(
+                client,
+                &format!("{root}/pulls/{}", self.pr),
+                &pr,
+                landing.merged,
+                green_at,
+                first.as_ref().map(|(end, _, _)| *end),
+            )?;
+            timing.insert("source_clock".into(), clock);
         }
         let found = first.is_some();
         let mut report = object([
