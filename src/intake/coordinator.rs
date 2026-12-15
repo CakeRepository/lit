@@ -900,6 +900,8 @@ impl Intake<'_> {
     /// merge as the token's App). The check then starts over on the tree a direct landing would
     /// put on the branch, so a PR that goes green lands without being tested a second time. A
     /// pinned or sent-back head, a green or red one, and one GitHub will not update stay as they are.
+    /// A check already running on such an update is left to finish: lit restarts a running check
+    /// once per pushed revision, and a PR that goes green behind the branch is tested again in a batch.
     fn freshen(
         &mut self,
         numbers: &[u64],
@@ -918,6 +920,7 @@ impl Intake<'_> {
             let Some(head) = string(pr, "headRefOid").filter(|h| h.len() == 40) else {
                 continue;
             };
+            let status = self.src.trusted(pr, head).and_then(|s| string(s, "state"));
             if string(pr, "state") != Some("OPEN")
                 || pr.get("isDraft") != Some(&Value::Bool(false))
                 || string(pr, "baseRefName") != Some(branch)
@@ -929,29 +932,30 @@ impl Intake<'_> {
                 || [pin(*n), rejected(*n)]
                     .iter()
                     .any(|r| refs.get(r).map(String::as_str) == Some(head))
-                || self
-                    .src
-                    .trusted(pr, head)
-                    .and_then(|s| string(s, "state"))
-                    .is_some_and(|s| matches!(s, "SUCCESS" | "FAILURE" | "ERROR"))
+                || status.is_some_and(|s| matches!(s, "SUCCESS" | "FAILURE" | "ERROR"))
             {
                 continue;
             }
-            pending.push((n, head, string(pr, "mergeStateStatus") == Some("DIRTY")));
+            pending.push((
+                n,
+                head,
+                string(pr, "mergeStateStatus") == Some("DIRTY"),
+                status == Some("PENDING"),
+            ));
         }
         // Check only pending, non-conflicting heads. If the bulk read fails, keep
         // updating the others and report failures separately as before.
         let heads: Vec<_> = pending
             .iter()
-            .filter(|(_, _, dirty)| !dirty)
-            .map(|(_, h, _)| *h)
+            .filter(|(_, _, dirty, _)| !dirty)
+            .map(|(_, h, _, _)| *h)
             .collect();
         let current = if heads.len() > 1 {
             self.up_to_date(&target, &heads).ok()
         } else {
             None
         };
-        for (n, head, dirty) in pending {
+        for (n, head, dirty, running) in pending {
             if dirty {
                 println!("Left #{n} behind {branch}: it conflicts with {branch}, so GitHub cannot update it.");
                 continue;
@@ -966,6 +970,13 @@ impl Intake<'_> {
                 self.repo.ancestor(&target, head)?
             };
             if up_to_date {
+                continue;
+            }
+            if running && self.is_update_from(head, &target)? {
+                println!(
+                    "Left #{n} behind {branch}: its {} is already running on an update from {branch}. It is tested again in a batch if it goes green behind.",
+                    self.src.context
+                );
                 continue;
             }
             let path = format!("repos/{}/pulls/{n}/update-branch", self.src.repository);
@@ -983,6 +994,22 @@ impl Intake<'_> {
             }
         }
         Ok(())
+    }
+    /// Whether a head is itself an update from the branch: a merge with a parent already on the tip.
+    fn is_update_from(&self, head: &str, target: &str) -> Result<bool> {
+        let parents = self
+            .repo
+            .text(&["rev-list", "--parents", "-n", "1", head], None)?;
+        let parents: Vec<_> = parents.split_whitespace().skip(1).collect();
+        if parents.len() < 2 {
+            return Ok(false);
+        }
+        for parent in parents {
+            if self.repo.ancestor(parent, target)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
     /// A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business.

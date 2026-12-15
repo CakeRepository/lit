@@ -797,9 +797,10 @@ class IntakeCLI(unittest.TestCase):
 
     def advance_main(self):
         """Another change lands on main after the PRs branched off; the new tip."""
-        work = self.root / "elsewhere"
+        self.advances = getattr(self, "advances", 0) + 1
+        work = self.root / f"elsewhere-{self.advances}"
         git(self.root, "clone", "-q", str(self.remote), str(work))
-        (work / "elsewhere").write_text("a file no PR touches")
+        (work / "elsewhere").write_text(f"a file no PR touches, {self.advances}")
         git(work, "add", ".")
         git(work, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "elsewhere")
         git(work, "push", "-q", str(self.remote), "HEAD:main")
@@ -1107,6 +1108,39 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("tick", "--freshen")
         updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
         self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch"])
+
+    def updated_head_behind_main_again(self, status):
+        """#2's head merged main's first tip; main then moved a second time, so #2 is behind again."""
+        first = self.advance_main()
+        old = self.members[1][1]
+        tree = git(self.remote, "merge-tree", "--write-tree", old, first)
+        merged = git(self.remote, "commit-tree", tree, "-p", old, "-p", first, "-m", "update #2")
+        git(self.remote, "update-ref", "refs/pull/2/head", merged)
+        self.prs[2] = self.pr(2, merged)
+        self.advance_main()
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in (1, 2)])
+        for n in (1, 2):
+            contexts = self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"]
+            if n == 2 and status is None:
+                contexts.clear()
+            else:
+                contexts[0]["state"] = status
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1, 2])
+        for n in (1, 2):
+            self.rules.append(dict(method="PUT", path=f"/repos/{REPO}/pulls/{n}/update-branch", reply={}))
+        return self.parity("tick", "--freshen")
+
+    def test_freshen_does_not_restart_a_running_check_again_when_the_branch_moves_a_second_time(self):
+        side = self.updated_head_behind_main_again("PENDING")
+        updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
+        self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch"])
+
+    def test_freshen_still_updates_an_updated_head_whose_check_has_not_started(self):
+        side = self.updated_head_behind_main_again(None)
+        updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
+        self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch", f"/repos/{REPO}/pulls/2/update-branch"])
 
     def test_main_refusing_lit_s_push_sends_the_batch_through_the_queue(self):
         self.pinned_batch()
