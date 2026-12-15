@@ -48,8 +48,10 @@ inputs:
     description: >-
       "true" brings each labelled PR whose required check has not passed or failed yet, and that
       lacks the branch's tip, up to date with the branch first (GitHub's update-branch, as the
-      token's App), so its check runs on the tree a direct landing puts on the branch. The token
-      needs contents and pull-requests write. Off unless set. Needs a lit release that has it.
+      token's App), so its check runs on the tree a direct landing puts on the branch. A check
+      already running on such an update is left to finish: lit restarts a running check once per
+      pushed revision, and a PR that goes green behind the branch is tested again in a batch. The
+      token needs contents and pull-requests write. Off unless set. Needs a lit release that has it.
     default: ""
   max-batch:
     description: >-

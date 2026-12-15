@@ -1518,7 +1518,9 @@ class Intake:
     def bring_up_to_date(self, numbers):
         """Bring each labelled PR whose required check has not passed or failed at its head yet,
         and whose head lacks the branch's tip, up to date with the branch (GitHub's update-branch),
-        so the check starts over on the tree a direct landing would put on the branch."""
+        so the check starts over on the tree a direct landing would put on the branch. A check already
+        running on such an update is left to finish: lit restarts a running check once per pushed
+        revision, and a PR that goes green behind the branch is tested again in a batch."""
         refs = self.refs()
         target = refs.get(self.target)
         if not target:
@@ -1540,9 +1542,9 @@ class Intake:
                 or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
             ):
                 continue
-            pending.append((n, head, pr.get("mergeStateStatus") == "DIRTY"))
+            pending.append((n, head, pr.get("mergeStateStatus") == "DIRTY", (status or {}).get("state") == "PENDING"))
         # Keep the same fetch hints as the binary, checking ancestry individually here.
-        heads = [head for _, head, dirty in pending if not dirty]
+        heads = [head for _, head, dirty, _ in pending if not dirty]
         fetched = False
         if len(heads) > 1:
             try:
@@ -1550,7 +1552,7 @@ class Intake:
                 fetched = True
             except (RuntimeError, Ineligible, subprocess.CalledProcessError):
                 pass
-        for n, head, dirty in pending:
+        for n, head, dirty, running in pending:
             if dirty:
                 print(f"Left #{n} behind {self.branch}: it conflicts with {self.branch}, so GitHub cannot update it.", flush=True)
                 continue
@@ -1562,6 +1564,13 @@ class Intake:
                 continue
             if self.repo.run("merge-base", "--is-ancestor", target, head, check=False).returncode == 0:
                 continue
+            if running and self.is_update_from(head, target):
+                print(
+                    f"Left #{n} behind {self.branch}: its {self.context} is already running on an update from "
+                    f"{self.branch}. It is tested again in a batch if it goes green behind.",
+                    flush=True,
+                )
+                continue
             try:
                 github.rest("PUT", f"repos/{self.repository}/pulls/{n}/update-branch", body=dict(expected_head_sha=head))
             except github.GitHubError as error:
@@ -1572,6 +1581,14 @@ class Intake:
                 f"its {self.context} now runs on the tree that would land.",
                 flush=True,
             )
+
+    def is_update_from(self, head, target):
+        """Whether a head is itself an update from the branch: a merge with a parent already on the tip."""
+        parents = self.repo.out("rev-list", "--parents", "-n", "1", head).split()[1:]
+        return len(parents) > 1 and any(
+            self.repo.run("merge-base", "--is-ancestor", parent, target, check=False).returncode == 0
+            for parent in parents
+        )
 
     def tick(self, label):
         """One pass of the batcher: pin every ready labelled PR, then move the intake as far as
