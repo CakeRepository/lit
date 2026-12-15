@@ -260,6 +260,18 @@ A successful job can skip a conditional deployment step. To check a specific seq
 
 With `--step`, the report includes `required_steps` and the matching names, numbers and times under `first_observed.steps`. A missing, ambiguous, unsuccessful or out-of-order step disqualifies that run. Look for the first mismatch in `unconfirmed_runs`. An absent steps array, duplicate step numbers or inconsistent times for required steps are data errors. A step can report success without changing the target. Keep independent evidence of the deployment.
 
+If one destination needs several jobs, require them together. Two separate queries can find successes in different releases.
+
+```sh
+lit delivery owner/repo --pr 123 --workflow release.yml --source-clock \
+  --job "Deploy lab web" --step "Check health" \
+  --verify-job "Deploy lab API" --verify-step "Deploy lab API=Check health"
+```
+
+Repeat `--verify-job` for each additional job and `--verify-step JOB=STEP` in order within each job. Additional job names must be distinct from the primary job, each other and the preparation and gate jobs. They cannot contain `=`. Each must succeed exactly once on the same SHA in the same run attempt. Lit uses the existing jobs listing. It picks the attempt whose **last required job** finished earliest, breaking ties by run ID. Missing or skipped jobs or required steps leave that attempt unconfirmed.
+
+Read `first_observed.all_jobs.completed_at`, `merge_to_completion_seconds` and `after_primary_seconds` for the full set. This object also includes `additional_jobs` with job IDs and step evidence, `earliest_to_completion_seconds` and (when available) `open_to_completion_seconds` with `--source-clock`, and `trusted_green_to_completion_seconds` with `--context`. The ordinary timings, timeline, `--step`, artifact and environment checks still describe the primary job. Keep separate observations for separate destinations. Job metadata alone cannot prove external health.
+
 - Add `--source-clock` to estimate time from the earliest Git committer date among all commits on the PR. Use the source PR to measure a particular change. A batch includes all its branches. Under `source_clock`, `earliest_commits` lists every SHA tied for that date. Compare `earliest_to_head_seconds` with `earliest_to_job_completion_seconds` to see how much time a clock starting at the final head would omit. The latter stays null without a qualifying observation. The estimate includes later commits, branch updates and waits.
 - When GitHub supplies the PR creation time, `source_clock.pull_request` shows `opened_at`, `open_to_merge_seconds` and `open_to_job_completion_seconds`. The last field stays null until all requested evidence passes. This window includes draft time and survives force pushes on the same PR. If a PR opened two hours before the oldest remaining commit date, `seconds_before_earliest_commit` reports 7200. It is zero when the visible history reaches back to or before opening. A gap can also reflect clock skew or a change of scope.
 - This option reads the [PR commits listing](https://docs.github.com/en/rest/pulls/pulls#list-commits-on-a-pull-request) and needs 1 to 250 commits connected to the exact PR head. Lit rejects incomplete, duplicate, cyclic or disconnected histories, parents dated after their children, and a head dated after merge or requested trusted green. Git dates are editable. A rebase can erase earlier attempts and imported history can predate the work. Keep the original workstation timestamp separately when measuring a deployment target.
