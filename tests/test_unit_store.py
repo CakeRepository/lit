@@ -168,6 +168,21 @@ class UnitStoreTests(unittest.TestCase):
         self.assertEqual(sum(r["ran"] for r in warm), 0)
         self.assertEqual(sum(r["shard_reused"] for r in warm), 2)
 
+    def test_partial_audit_does_not_replace_the_whole_reuse_prediction(self):
+        self.run_units()
+        for name, seconds in (("tests/test_a.py", 40.5), ("tests/test_b.py", 1.25)):
+            path = unit_path(self.store / "unit", name)
+            record = json.loads(path.read_text())
+            record["units"][name]["seconds"] = seconds
+            path.write_text(json.dumps(record))
+
+        plan, _ = self.run_units(mode="plan")
+        self.assertEqual(plan["seconds_predicted_reusable"], 41.8)
+        row, ran = self.run_units(mode="enforce", audit_rate=0.5, rng=iter([0.9, 0.1]).__next__)
+        self.assertEqual(ran, ["b"])
+        self.assertEqual((row["predicted_reusable"], row["reused"], row["audited"]), (2, 1, 1))
+        self.assertEqual(row["seconds_predicted_reusable"], plan["seconds_predicted_reusable"])
+
     def test_enforce_runs_only_changed_new_and_audited_files(self):
         self.run_units()
         self.commit({"src/a.py": "bad\n", "tests/test_c.py": TEST.format(name="b")})

@@ -986,6 +986,62 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_cached_units_prediction_is_independent_of_audit_execution(self):
+        from concurrent_merge.unit_store import unit_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            for name in ("a.test", "b.test", "changed.test"):
+                (work / name).write_text("sleep 0.1\n")
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "seed three units")
+
+            def run(store, mode, *options):
+                result = lit(root, {}, "cached-units", "--store", store, "--job", "tests",
+                             "--workdir", "work", "--each", "sh {}", "--discover", "*.test",
+                             "--mode", mode, "--log", "output", "--receipt", "receipt.json", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return json.loads((root / "receipt.json").read_text())
+
+            self.assertEqual(run("initial", "shadow")["ran"], 3)
+            for name, seconds in (("a.test", 80), ("b.test", 7.5), ("changed.test", 900)):
+                path = unit_path(root / "initial" / "tests", name)
+                record = json.loads(path.read_text())
+                record["units"][name]["seconds"] = seconds
+                path.write_text(json.dumps(record))
+            (work / "changed.test").write_text("exit 0\n")
+            git(work, "commit", "-qam", "invalidate the most expensive unit")
+            plan = run("initial", "plan")
+            self.assertEqual(plan["seconds_predicted_reusable"], 87.5)
+            for store, mode, options in (
+                ("traced", "enforce", ()),
+                ("batch", "enforce", ("--batch", "true {}")),
+                ("retry", "enforce", ("--batch", "false {}")),
+                ("audit-left", "enforce", ("--shard", "1/2")),
+                ("audit-right", "enforce", ("--shard", "2/2")),
+                ("left", "shadow", ("--shard", "1/2")),
+                ("right", "shadow", ("--shard", "2/2")),
+            ):
+                with self.subTest(store=store):
+                    # Start each worker with exactly the same prediction inputs.
+                    shutil.copytree(root / "initial", root / store)
+                    row = run(store, mode, "--audit-rate", "1", *options)
+                    self.assertEqual(row["predicted_reusable"], 2)
+                    self.assertEqual(row["reused"], 0)
+                    if mode == "enforce" and "--shard" not in options:
+                        self.assertEqual((row["ran"], row["audited"]), (3, 2))
+                    self.assertEqual(row["seconds_predicted_reusable"], plan["seconds_predicted_reusable"])
+
+            # A full shadow run still scores the prediction against observed timings.
+            shadow = run("initial", "shadow")
+            measured = 0
+            for name in ("a.test", "b.test"):
+                path = unit_path(root / "initial" / "tests", name)
+                measured += json.loads(path.read_text())["units"][name]["seconds"]
+            self.assertEqual(shadow["seconds_predicted_reusable"], round(measured, 1))
+
     def test_check_shards_requires_a_retry_after_batch_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
