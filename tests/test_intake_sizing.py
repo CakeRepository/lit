@@ -112,6 +112,21 @@ class SizedIntakeTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in assemble.call_args_list], [[(3, f"{3:040x}")], suspects[0]])
         self.assertFalse(claim.call_args.kwargs.get("fresh"))
 
+    def test_only_a_displaced_revision_gets_a_retry(self):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        with (
+            patch.object(api, "fetch_commits"),
+            patch.object(intake, "manifest", return_value=[(3, "c"), (4, "d")]),
+            patch.object(intake, "verify_sources", return_value={}),
+            patch.object(api, "record", return_value="lock"),
+            patch.object(api, "push"),
+        ):
+            for lost, protected in (([3, "c"], True), ([3, "old"], False), ([8, "c"], False)):
+                with self.subTest(lost=lost):
+                    _, record = api.claim({api.target: "m"}, "b", "t", displaced=[lost])
+                    self.assertEqual(record.get("retry_after_overtake", False), protected)
+                    self.assertNotIn("displaced", record)
+
     def test_claim_marks_a_fresh_batch_and_its_close_marks_the_next_record(self):
         api = Intake("owner/repo", "main", "trusted", Mock())
         with (

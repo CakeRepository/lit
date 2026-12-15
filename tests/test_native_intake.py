@@ -891,7 +891,10 @@ class IntakeCLI(unittest.TestCase):
     def test_a_queued_batch_without_a_group_can_still_be_overtaken(self):
         self.check_proven_pr_overtakes(queued=True)
 
-    def check_proven_pr_overtakes(self, queued):
+    def test_a_proven_pr_can_pass_a_stalled_retry_after_the_hold_expires(self):
+        self.check_proven_pr_overtakes(queued=False, expired=True)
+
+    def check_proven_pr_overtakes(self, queued, expired=False):
         # #1 flies alone and is still checking. #2 was brought up to date with main and passed its
         # full suite there: its head is the exact tree that would land, so it need not wait.
         one, two = self.members
@@ -906,8 +909,12 @@ class IntakeCLI(unittest.TestCase):
         git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{first}", first)
         for n, head in self.members:
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
-        self.lock(dict(base=self.base, tip=first, members=[one], remaining=[], started=WHEN,
-                       direct="#1's full is PENDING"), parent=first)
+        active = dict(base=self.base, tip=first, members=[one], remaining=[], started=WHEN,
+                      direct="#1's full is PENDING")
+        if expired:
+            # Exactly one hour before the fixture clock (EPOCH).
+            active.update(retry_after_overtake=True, started="2023-11-14T21:13:20Z")
+        self.lock(active, parent=first)
         self.full_suite(2)
         # A check time after the clock keeps the timing line out of the compared output.
         self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
@@ -936,6 +943,30 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual((record["base"], record["tip"], record["members"]), (two[1], again, [one]))
         self.assertIn("/pulls/77", json.dumps([m for m in self.mutations(side) if m.get("method") == "PATCH"]))
+        self.assertIs(record["retry_after_overtake"], True)
+
+        # Start another coordinator with only the remote state. A new full pass on
+        # the new main must not cancel the same source's replacement wrapper.
+        git(self.remote, "fetch", "-q", "--prune", str(remote), "+refs/heads/*:refs/heads/*")
+        three = self.extra_pr(3, parent=two[1])
+        git(self.remote, "update-ref", "refs/heads/lit/ready/3", three[1])
+        self.full_suite(3)
+        self.pulls([3])
+        prior["reply"] = prior.pop("replies")[-1]
+        before = git(self.remote, "show-ref")
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        self.assertEqual(git(side / "intake-remote.git", "show-ref"), before)
+        self.assertEqual(self.mutations(side), [])
+
+        # The waiter withdraws. As soon as the retry passes, it can land and
+        # release its reservation without waiting for any timer.
+        git(self.remote, "update-ref", "-d", "refs/heads/lit/ready/3")
+        self.prs[79]["mergeStateStatus"] = "CLEAN"
+        self.prs[79]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "SUCCESS"
+        self.full_suite(79)
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), again)
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
     def test_a_proven_pr_aboard_a_batch_of_two_lands_alone_and_the_other_flies_again(self):
         # An exact landing never takes two PRs, so #2's proof on main's tip lands #2 now.
@@ -973,6 +1004,7 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), two[1])
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual((record["base"], record["tip"], record["members"]), (two[1], again, [one]))
+        self.assertIs(record["retry_after_overtake"], True)
 
     def test_a_proven_pr_lands_alone_before_a_new_batch_is_cut(self):
         one, two = self.members

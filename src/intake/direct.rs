@@ -267,6 +267,8 @@ impl Intake<'_> {
     /// a protected merge-queue group is not overtaken, nor one isolating a suspect group: ready
     /// PRs already fly beside that in the parallel lane. Only with `--direct-drift none`: there a
     /// batch of two never lands directly, while the file rule can land proven PRs together.
+    /// Give a displaced batch one uninterrupted retry. Bound the hold so a
+    /// stalled check cannot block all independent direct landings forever.
     /// True when it landed.
     pub(super) fn overtake(&mut self, refs: &Refs, lock: &str, row: &Value) -> Result<bool> {
         let Some(context) = self.direct.clone().filter(|_| self.exact) else {
@@ -278,6 +280,12 @@ impl Intake<'_> {
             || row.get("individual").is_some_and(Value::truthy)
             || row.get("originals").is_some()
         {
+            return Ok(false);
+        }
+        if row.get("retry_after_overtake").is_some_and(Value::truthy)
+            && (0..3600).contains(&seconds(row.field("started")?.string()?, &now()?)?)
+        {
+            println!("Batch {} is retrying after a direct landing. Waiting for its checks before another overtake.", short(row)?);
             return Ok(false);
         }
         let Some(target) = refs.get(&self.target).cloned() else {
@@ -343,6 +351,7 @@ impl Intake<'_> {
             let plan = object([
                 ("remove", rows(&[])),
                 ("pending", Value::Array(span(row, "remaining")?)),
+                ("overtaken", Value::Bool(true)),
             ]);
             let next = self.record(&with(row, "closing", plan)?, lock)?;
             edits.push((self.active.clone(), lock.to_owned(), next));

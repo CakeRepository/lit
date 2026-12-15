@@ -482,7 +482,7 @@ impl Intake<'_> {
         base: &str,
         tip: &str,
         remaining: Vec<Value>,
-        red: Option<&Value>,
+        previous: Option<&Value>,
         field: Option<(&str, Value)>,
     ) -> Result<Vec<Edit>> {
         let target = refs.get(&self.target).ok_or("Missing target branch")?;
@@ -498,8 +498,16 @@ impl Intake<'_> {
             ("started", Value::String(now()?)),
             ("source_green_at", green),
         ]);
-        if let Some(red) = red.filter(|r| r.truthy()) {
+        if let Some(red) = previous.and_then(|p| p.get("red")).filter(|r| r.truthy()) {
             row = with(&row, "red", red.clone())?;
+        }
+        // Spend the previous interruption on this claim only. A different
+        // revision, even on the same PR, has never lost a turn.
+        if let Some(displaced) = previous.and_then(|p| p.get("displaced")) {
+            let owed: BTreeSet<_> = members(displaced)?.into_iter().collect();
+            if m.iter().any(|member| owed.contains(member)) {
+                row = with(&row, "retry_after_overtake", Value::Bool(true))?;
+            }
         }
         if let Some((name, value)) = field {
             row = with(&row, name, value)?;
@@ -594,13 +602,28 @@ impl Intake<'_> {
             }
             edits.push((key, old.cloned().unwrap_or_default(), head.clone()));
         }
+        // A restart can occur between the atomic fast-forward, closing
+        // GitHub's wrapper, and the next claim. Keep only surviving pins.
+        let mut displaced = vec![];
+        if record
+            .get("closing")
+            .and_then(|p| p.get("overtaken"))
+            .is_some_and(Value::truthy)
+        {
+            displaced = members(record.field("members")?)?;
+            displaced.retain(|(n, h)| refs.get(&pin(*n)) == Some(h));
+        }
         let red = record.get("red").filter(|v| v.truthy());
-        let next = if !pending.is_empty()
+        let next = if !displaced.is_empty()
+            || !pending.is_empty()
             || (red.is_some()
                 && (self.limit == Limit::Auto || self.stack == Stack::Auto)
                 && !self.originals)
         {
             let mut row = object([("remaining", Value::Array(pending))]);
+            if !displaced.is_empty() {
+                row = with(&row, "displaced", rows(&displaced))?;
+            }
             if let Some(red) = red {
                 row = with(&row, "red", red.clone())?;
             }
