@@ -24,6 +24,8 @@ historical observation of the workflow, never a deployment authorization.
   --source-clock   Estimate elapsed time from the earliest committer date
                    among all commits listed for the PR (1 to 250). Includes
                    merged branches. Rewritten history can reset this estimate.
+                   Also show elapsed time from PR creation when available.
+                   This window includes draft time and survives branch updates.
                    This cannot establish when a local commit actually occurred.
   --prepare-job NAME
   --gate-job NAME  Measure overlap between two jobs in the delivery attempt.

@@ -43,11 +43,11 @@ pub(super) fn measure(
         .filter(|(_, date)| **date == oldest)
         .map(|(&sha, _)| Value::from(sha))
         .collect();
-    let until = |end: Option<Timestamp>| match end {
-        Some(t) => elapsed(oldest, t),
+    let until = |start, end: Option<Timestamp>| match end {
+        Some(t) => elapsed(start, t),
         None => Ok(Value::Null),
     };
-    Ok(object([
+    let mut clock = object([
         ("basis", "pr_committer_dates".into()),
         ("commit_count", count.into()),
         ("earliest_commits", Value::Array(earliest)),
@@ -55,10 +55,32 @@ pub(super) fn measure(
         ("head_sha", head.into()),
         ("head_committed_at", Value::String(latest.to_string())),
         ("earliest_to_head_seconds", elapsed(oldest, latest)?),
-        ("earliest_to_trusted_green_seconds", until(green)?),
+        ("earliest_to_trusted_green_seconds", until(oldest, green)?),
         ("earliest_to_merge_seconds", elapsed(oldest, merged)?),
-        ("earliest_to_job_completion_seconds", until(delivered)?),
-    ]))
+        (
+            "earliest_to_job_completion_seconds",
+            until(oldest, delivered)?,
+        ),
+    ]);
+    // The PR can be older than every commit left after a rewrite. Keep the
+    // server's window separate from editable Git dates, even for a draft.
+    // Older recordings can lack created_at. A supplied timestamp must be valid.
+    if let (Some(_), Value::Object(fields)) = (pr.get("created_at"), &mut clock) {
+        let opened = stamp(pr, "created_at")?;
+        fields.insert(
+            "pull_request".into(),
+            object([
+                ("opened_at", Value::String(opened.to_string())),
+                ("open_to_merge_seconds", elapsed(opened, merged)?),
+                ("open_to_job_completion_seconds", until(opened, delivered)?),
+                (
+                    "seconds_before_earliest_commit",
+                    elapsed(opened, oldest.max(opened))?,
+                ),
+            ]),
+        );
+    }
+    Ok(clock)
 }
 
 fn commit_times<'a>(head: &str, rows: &'a [Value]) -> Result<BTreeMap<&'a str, Timestamp>> {
