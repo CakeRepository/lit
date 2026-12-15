@@ -1627,6 +1627,89 @@ class DeliveryCLI(unittest.TestCase):
                           created_at="2025-12-31T23:59:00Z", state="success")
         self.paths[self.pages + "1"] = [self.green]
 
+    @staticmethod
+    def commit_row(sha, *parents, date="2025-12-31T23:55:00Z"):
+        return dict(sha=sha, parents=[dict(sha=p) for p in parents],
+                    commit=dict(committer=dict(date=date), author=dict(date="2001-01-01T00:00:00Z")))
+
+    def source_graph(self):
+        self.source_statuses()
+        self.pr["commits"] = 4
+        self.commit_pages = "pulls/3/commits?per_page=100&page="
+        a, b, c, head = [letter * 40 for letter in "abcd"]
+        # Both sides share an ancestor. The second parent ties its timestamp.
+        self.rows = [
+            self.commit_row(head, c, b, date="2025-12-31T23:58:00Z"),
+            self.commit_row(b, a),
+            self.commit_row(c, a, date="2025-12-31T23:56:00Z"),
+            self.commit_row(a, "e" * 40, date="2026-01-01T00:55:00+01:00"),
+        ]
+        self.paths[self.commit_pages + "1"] = self.rows
+
+    def test_source_clock_keeps_the_entire_visible_history_and_delivery_requirements(self):
+        self.source_graph()
+        options = ("--context", "Trusted source", "--timeline", *self.delivery_steps())
+        before = self.observe(0, *options)
+        self.assertFalse(any("/commits?" in path for _, path in self.api.calls))
+        report = self.observe(0, "--source-clock", *options)
+        clock = report.pop("source_clock")
+        self.assertEqual(before, report)
+        self.assertEqual(clock, dict(
+            basis="pr_committer_dates", commit_count=4, head_sha="d" * 40,
+            earliest_commits=["a" * 40, "b" * 40], earliest_committed_at="2025-12-31T23:55:00Z",
+            head_committed_at="2025-12-31T23:58:00Z", earliest_to_head_seconds=180,
+            earliest_to_trusted_green_seconds=240, earliest_to_merge_seconds=300,
+            earliest_to_job_completion_seconds=540))
+        self.rows.reverse()
+        self.assertEqual(self.observe(0, "--source-clock", *options)["source_clock"], clock)
+        for item, changes in [(self.artifact, dict(expired=True)), (self.apply, dict(conclusion="failure")),
+                              (self.status, dict(state="failure")), (self.green, dict(state="pending"))]:
+            with self.subTest(change=changes), patch.dict(item, changes):
+                partial = self.observe(1, "--source-clock", *options)["source_clock"]
+                self.assertIsNone(partial["earliest_to_job_completion_seconds"])
+                self.assertEqual(partial["earliest_to_merge_seconds"], 300)
+
+    def test_source_clock_rejects_unrelated_or_inconsistent_history(self):
+        self.source_graph()
+        head, b, c, a = self.rows
+        for row, changes in [
+            (self.pr, dict(commits=0)), (self.pr, dict(commits=3)), (self.pr, dict(commits=5)),
+            (self.pr, dict(commits=251)), (self.pr, dict(head=dict(sha="1" * 40))),
+            (a, dict(sha=b["sha"])), (a, dict(sha="bad")),
+            (a, dict(commit={})), (a, dict(parents=None)), (a, dict(parents=[dict(sha="bad")])),
+            (a, dict(parents=[dict(sha="0" * 40)])), (a, dict(parents=[dict(sha="e" * 64)])),
+            (head, dict(parents=[dict(sha=b["sha"])])),  # c disconnected
+            (a, dict(parents=[dict(sha=b["sha"])])),  # equal-date cycle
+            (a, dict(parents=[dict(sha=head["sha"])])),
+            (head, dict(parents=head["parents"] * 2)),
+            (b["commit"]["committer"], dict(date="2025-12-30T00:00:00Z")),
+            (head["commit"]["committer"], dict(date="2026-01-01T00:00:01Z")),
+            (head["commit"]["committer"], dict(date="bad")),
+        ]:
+            with self.subTest(change=changes), patch.dict(row, changes):
+                self.observe(2, "--source-clock")
+        with patch.dict(self.green, created_at="2025-12-31T23:57:59Z"):
+            self.observe(2, "--source-clock", "--context", "Trusted source")
+        self.observe(0, "--source-clock")
+
+    def test_source_clock_requires_complete_pages_and_counts_each_commit_once(self):
+        rows = [self.commit_row(f"{i:040x}", f"{i-1:040x}") for i in range(2, 252)]
+        pages = "pulls/3/commits?per_page=100&page="
+        self.pr.update(commits=250, head=dict(sha=rows[-1]["sha"]))
+        for page in range(3):
+            self.paths[pages + str(page + 1)] = rows[100*page:100*(page+1)]
+        clock = self.observe(0, "--source-clock")["source_clock"]
+        self.assertEqual(len(clock["earliest_commits"]), 250)
+        self.assertIsNone(clock["earliest_to_trusted_green_seconds"])
+        with patch.dict(self.paths, {pages+"2": rows[:100]}):
+            self.observe(2, "--source-clock")
+        with patch.dict(self.paths, {pages+"2": rows[100:199]}):
+            self.observe(2, "--source-clock")
+        self.pr.update(commits=100, head=dict(sha=rows[99]["sha"]))
+        self.observe(2, "--source-clock")  # Another page exists despite the stated count.
+        self.paths[pages+"2"] = []
+        self.assertEqual(self.observe(0, "--source-clock")["source_clock"]["commit_count"], 100)
+
     def test_measure_green_streak_on_source_across_pages(self):
         self.source_statuses()
         self.paths[self.pages + "1"] = [
