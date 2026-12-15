@@ -1736,6 +1736,52 @@ class DeliveryCLI(unittest.TestCase):
                 self.assertIsNone(partial["earliest_to_job_completion_seconds"])
                 self.assertEqual(partial["earliest_to_merge_seconds"], 300)
 
+    def test_source_clock_keeps_pr_age_when_the_entire_visible_history_changes(self):
+        self.source_graph()
+        options = ("--source-clock", "--context", "Trusted source", *self.delivery_steps())
+        original = self.observe(0, *options)["source_clock"]
+        calls = list(self.api.calls)
+        self.api.calls.clear()
+        self.pr["created_at"] = "2026-01-01T00:00:00+01:00"
+        clock = self.observe(0, *options)["source_clock"]
+        self.assertEqual(self.api.calls, calls)
+        window = clock.pop("pull_request")
+        self.assertEqual(clock, original)
+        self.assertEqual(window, dict(opened_at="2025-12-31T23:00:00Z",
+                                      open_to_merge_seconds=3600, open_to_job_completion_seconds=3840,
+                                      seconds_before_earliest_commit=3300))
+
+        # Replace all four commits, including the tip. A new visible history
+        # can make the Git estimate shorter without moving the PR's opening.
+        new_head = "f" * 40
+        self.pr.update(commits=1, head=dict(sha=new_head))
+        self.rows[:] = [self.commit_row(new_head, date="2025-12-31T23:59:30Z")]
+        changed = self.observe(0, "--source-clock")["source_clock"]
+        self.assertEqual(changed["earliest_to_job_completion_seconds"], 270)
+        self.assertEqual(changed["pull_request"], dict(window, seconds_before_earliest_commit=3570))
+
+    def test_source_clock_separates_pr_opening_from_green_and_delivery_evidence(self):
+        self.source_graph()
+        options = ("--source-clock", "--context", "Trusted source", *self.delivery_steps())
+        # An existing green commit may become a PR later.
+        self.pr["created_at"] = "2025-12-31T23:59:30Z"
+        clock = self.observe(0, *options)["source_clock"]
+        self.assertEqual(clock["earliest_to_trusted_green_seconds"], 240)
+        self.assertEqual(clock["pull_request"], dict(opened_at=self.pr["created_at"],
+                         open_to_merge_seconds=30, open_to_job_completion_seconds=270,
+                         seconds_before_earliest_commit=0))
+        for item, changes in [(self.artifact, dict(expired=True)), (self.apply, dict(conclusion="failure")),
+                              (self.status, dict(state="failure")), (self.green, dict(state="pending"))]:
+            with self.subTest(changes=changes), patch.dict(item, changes):
+                partial = self.observe(1, *options)["source_clock"]
+                self.assertIsNone(partial["pull_request"]["open_to_job_completion_seconds"])
+                self.assertEqual(partial["pull_request"]["open_to_merge_seconds"], 30)
+
+        for bad in (None, "bad-date", "2026-01-01T00:00:01Z"):
+            with self.subTest(opened=bad), patch.dict(self.pr, created_at=bad):
+                self.observe(2, "--source-clock")
+                self.assertNotIn("source_clock", self.observe(0))
+
     def test_source_clock_rejects_unrelated_or_inconsistent_history(self):
         self.source_graph()
         head, b, c, a = self.rows
