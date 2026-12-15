@@ -414,6 +414,11 @@ def cached_units(
                 book.record_batch(signer, **counts, now=now)
             book.save(audit_book)
     predicted = [n for n in names if decisions[n]["reuse"]]
+    # Only an unsharded shadow run measures the whole prediction. An audit
+    # sample or one worker's traces cannot stand in for the suite.
+    measured = mode == "shadow" and shards == 1 and all(
+        ran.get(n, {}).get("seconds") is not None for n in predicted
+    )
     row = dict(
         job=directory.name,
         mode=mode,
@@ -436,8 +441,7 @@ def cached_units(
             + (batched["seconds"] if batched else 0), 1,
         ),
         seconds_predicted_reusable=round(
-            sum(ran[n]["seconds"] or 0 for n in predicted if n in ran)
-            or sum(decisions[n]["prior_seconds"] for n in predicted),
+            sum(ran[n]["seconds"] if measured else decisions[n]["prior_seconds"] for n in predicted),
             1,
         ),
         first_reasons=_tally(decisions),

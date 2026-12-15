@@ -480,19 +480,20 @@ fn execute(config: &Settings) -> Result<Value> {
         .filter(|n| decisions[*n].reuse())
         .collect::<Vec<_>>();
     let mut predicted_seconds = Seconds::default();
-    let mut measured = false;
+    // Only an unsharded shadow run measures the whole prediction. An audit
+    // sample or one worker's traces cannot stand in for the suite.
+    let measured = config.mode == "shadow"
+        && config.shards == 1
+        && predicted.iter().all(|n| {
+            matches!(
+                ran.get(*n).and_then(|u| u.get("seconds")),
+                Some(Value::Number(_))
+            )
+        });
     for n in &predicted {
-        if let Some(s) = ran
-            .get(*n)
-            .and_then(|u| u.get("seconds"))
-            .filter(|s| s.truthy())
-        {
-            predicted_seconds.add(Some(s))?;
-            measured = true;
-        }
-    }
-    if !measured {
-        for n in &predicted {
+        if measured {
+            predicted_seconds.add(ran[*n].get("seconds"))?;
+        } else {
             predicted_seconds.add(Some(&decisions[*n].seconds()))?;
         }
     }
