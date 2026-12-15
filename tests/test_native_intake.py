@@ -1109,8 +1109,9 @@ class IntakeCLI(unittest.TestCase):
         updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
         self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch"])
 
-    def updated_head_behind_main_again(self, status):
-        """#2's head merged main's first tip; main then moved a second time, so #2 is behind again."""
+    def updated_head_behind_main_again(self, started):
+        """#2's head merged main's first tip; main then moved a second time, so #2 is behind again.
+        #1 is behind with its check running; #2's check is running too, or has not reported yet."""
         first = self.advance_main()
         old = self.members[1][1]
         tree = git(self.remote, "merge-tree", "--write-tree", old, first)
@@ -1122,10 +1123,10 @@ class IntakeCLI(unittest.TestCase):
                  [dict(number=n, pull_request={}) for n in (1, 2)])
         for n in (1, 2):
             contexts = self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"]
-            if n == 2 and status is None:
+            if n == 2 and not started:
                 contexts.clear()
             else:
-                contexts[0]["state"] = status
+                contexts[0]["state"] = "PENDING"
             self.prs[n]["mergeStateStatus"] = "BLOCKED"
         self.pulls([1, 2])
         for n in (1, 2):
@@ -1133,12 +1134,12 @@ class IntakeCLI(unittest.TestCase):
         return self.parity("tick", "--freshen")
 
     def test_freshen_does_not_restart_a_running_check_again_when_the_branch_moves_a_second_time(self):
-        side = self.updated_head_behind_main_again("PENDING")
+        side = self.updated_head_behind_main_again(started=True)
         updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
         self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch"])
 
     def test_freshen_still_updates_an_updated_head_whose_check_has_not_started(self):
-        side = self.updated_head_behind_main_again(None)
+        side = self.updated_head_behind_main_again(started=False)
         updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
         self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch", f"/repos/{REPO}/pulls/2/update-branch"])
 
