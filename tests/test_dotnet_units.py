@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from concurrent_merge import dotnet_units
 
@@ -208,6 +209,65 @@ class Records(unittest.TestCase):
         self.commit()
         self.assertEqual(run("plan")["reasons"], {"files": 3, "reusable": 2})
         self.assertEqual(run("enforce")["run"], ["Tests.ConfigTests", "Tests.DataTests", "Tests.ShapeTests"])
+
+    def test_interrupted_audit_cannot_restore_a_failed_class(self):
+        all_classes = set(self.run_units("sweep")["run"])
+        selected = set()
+
+        def interrupt(template, names, workdir, output_dir, tracked, content, log, jobs, done, slowest):
+            self.assertEqual(len(names), 2)
+            selected.update(names)
+            done(names[0], 0, {}, 1.0)
+            done(names[1], 1, {}, 1.0)
+            raise InterruptedError
+
+        draws = iter([0, 0, 1, 1, 1])
+        with patch.object(dotnet_units, "record_classes", interrupt), self.assertRaises(InterruptedError):
+            dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out" / "Tests.dll",
+                ["python3", "runner.py", "{filter}"], mode="refresh", audit_rate=0.5, rng=draws.__next__)
+        plan = self.run_units("plan")
+        self.assertEqual(plan["predicted_reusable"], len(all_classes - selected))
+        self.assertEqual(set(self.run_units("enforce")["run"]), selected)
+        self.assertEqual(set(self.run_units("refresh")["run"]), selected)
+        self.assertEqual(self.run_units("enforce")["ran"], 0)
+
+    def test_cannot_start_retests_if_withdrawing_passes_fails(self):
+        self.run_units("sweep")
+        with patch.object(dotnet_units, "write_json", side_effect=OSError("write failed")), \
+                patch.object(dotnet_units, "record_classes") as start, self.assertRaises(OSError):
+            self.run_units("sweep")
+        start.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("LIT_BIN"), "checks the native writer")
+    def test_native_writer_withdraws_passes_before_the_first_test(self):
+        from e2e_github import lit
+
+        self.run_units("sweep")
+        # Observe the record as the first process sees it, before a worker can report a result.
+        observer = self.root / "observe.py"
+        observer.write_text(
+            "import runpy\n"
+            "from pathlib import Path\n"
+            "root = Path(__file__).parent\n"
+            "snapshot = root / 'first.json'\n"
+            "if not snapshot.exists():\n"
+            "    snapshot.write_bytes((root / 'store/t/dotnet-record.json').read_bytes())\n"
+            "runpy.run_path('runner.py')\n")
+        for mode in ("refresh", "sweep"):
+            with self.subTest(mode=mode):
+                result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
+                             "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                             "--tests-dll", "repo/out/Tests.dll", "--run", "python3 ../observe.py {filter}",
+                             "--mode", mode, "--jobs", "1", "--audit-rate", "1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                first = self.root / "first.json"
+                self.assertEqual(json.loads(first.read_text())["classes"], {})
+                first.unlink()
+                self.assertEqual(self.run_units("plan")["predicted_reusable"], 5)
+        (self.work / "data/fixture.txt").write_text("changed")
+        self.commit()
+        self.assertEqual(self.run_units("enforce")["run"], ["Tests.DataTests"])
 
     def test_each_class_keeps_only_what_it_read(self):
         swept = self.run_units("sweep")
