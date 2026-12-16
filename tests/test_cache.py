@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from concurrent_merge import cache
 from concurrent_merge.cache import cached_run, report
 
 JOB = b"""import os, sys
@@ -109,6 +110,45 @@ class CachedRunTests(unittest.TestCase):
         self.assertFalse((self.store / "unit" / "footprints").exists())
         again = self.run_job(mode="enforce")
         self.assertEqual((again["decision"], again["exit_code"]), ("ran", 1))
+
+    def test_late_pass_cannot_restore_a_disproved_prediction(self):
+        self.run_job()
+        trace = cache.trace
+
+        def overlap(*args, **kwargs):
+            result = trace(*args, **kwargs)
+            # Another audit finishes after this command runs, before it publishes.
+            with patch.object(cache, "trace", return_value=dict(result, exit_code=7)):
+                failure = self.run_job(mode="enforce", audit_rate=1)
+                self.assertFalse(failure["sound"])
+            return result
+
+        with patch.object(cache, "trace", side_effect=overlap):
+            self.assertTrue(self.run_job()["sound"])
+        self.assertEqual(self.run_job(mode="enforce")["decision"], "ran")
+        self.assertEqual(self.run_job(mode="enforce")["decision"], "reused")
+
+    def test_invalidation_during_comparison_forces_execution(self):
+        self.run_job()
+        predict = cache.predict
+
+        def overlap(*args, **kwargs):
+            prediction = predict(*args, **kwargs)
+            cache._invalidate(cache._counter(self.store / "unit", self.command))
+            return prediction
+
+        with patch.object(cache, "predict", side_effect=overlap):
+            result = self.run_job(mode="enforce")
+        self.assertEqual(result["decision"], "ran")
+        self.assertIsNone(result["prior"])
+        self.assertEqual(self.runs(), 2)
+
+    def test_a_miss_does_not_invalidate_an_earlier_pass_for_different_inputs(self):
+        self.run_job()
+        self.commit({"src/app.py": "broken\n"})
+        self.assertEqual(self.run_job(mode="enforce")["exit_code"], 1)
+        self.commit({"src/app.py": "x = 1\n"})
+        self.assertEqual(self.run_job(mode="enforce")["decision"], "reused")
 
     def test_a_new_test_file_forces_a_run(self):
         self.run_job()

@@ -1790,6 +1790,72 @@ class FootprintRecordingCLI(unittest.TestCase):
             ledger = [json.loads(s) for s in (store / "suite/ledger.jsonl").read_text().splitlines()]
             self.assertEqual([v["decision"] for v in ledger], ["ran", "ran", "reused", "audited"])
 
+    def test_job_cache_retires_all_passes_for_the_disproved_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git(root, "init", "-q", "-b", "main", "repo")
+            (repo / "ci.sh").write_text('printf executed > ran\nexit "$LIT_FIXTURE_STATUS"\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "test an intentionally omitted input")
+
+            def run(mode="enforce", code=0, rate=0, args=("a b",)):
+                (repo / "ran").unlink(missing_ok=True)
+                result = lit(root, {"LIT_FIXTURE_STATUS": str(code)}, "cached-run", "--workdir", "repo",
+                             "--store", "store", "--job", "suite", "--mode", mode, "--audit-rate", str(rate),
+                             "--ignore-env", "LIT_FIXTURE_STATUS", "--receipt", "receipt.json", "--log",
+                             "test.log", "--test", "sh", "ci.sh", *args)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                row = json.loads((root / "receipt.json").read_text())
+                self.assertEqual(row["exit_code"], code)
+                self.assertEqual((repo / "ran").exists(), row["decision"] != "reused")
+                return row
+
+            self.assertEqual(run(args=("a", "b"))["decision"], "ran")
+            for mode in ("enforce", "shadow"):
+                with self.subTest(mode=mode):
+                    self.assertEqual(run("shadow")["decision"], "ran")
+                    self.assertTrue(run("shadow")["predicted_reuse"])
+                    self.assertEqual(run()["decision"], "reused")
+                    contradiction = run(mode, code=9, rate=1)
+                    self.assertFalse(contradiction["sound"])
+                    self.assertTrue(contradiction["predicted_reuse"])
+                    self.assertEqual(run(args=("a", "b"))["decision"], "reused")
+                    after = run(code=9)
+                    self.assertEqual((after["decision"], after["prior"]), ("ran", None))
+                    self.assertEqual(run()["decision"], "ran")
+                    self.assertEqual(run()["decision"], "reused")
+            counters = list((root / "store/suite/invalidations").iterdir())
+            self.assertEqual(len(counters), 1)
+            self.assertEqual(counters[0].stat().st_size, 2)
+            counters[0].write_bytes(b"")
+            result = lit(root, {"LIT_FIXTURE_STATUS": "9"}, "cached-run", "--workdir", "repo",
+                         "--store", "store", "--job", "suite", "--mode", "enforce", "--ignore-env",
+                         "LIT_FIXTURE_STATUS", "--test", "sh", "ci.sh", "a b")
+            self.assertEqual(result.returncode, 9)
+            self.assertIn("running the job without a footprint", result.stderr)
+
+    def test_failed_audit_is_not_retried_when_the_ledger_cannot_be_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git(root, "init", "-q", "-b", "main", "repo")
+            (repo / "ci.sh").write_text(
+                'if test "$FAULT" = yes; then test -f attempted && exit 0; touch attempted; exit 7; fi\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "second invocation would hide the first failure")
+            args = ["cached-run", "--workdir", "repo", "--store", "store", "--job", "suite",
+                    "--mode", "enforce", "--audit-rate", "1", "--ignore-env", "FAULT",
+                    "--receipt", "receipt.json", "--test", "sh", "ci.sh"]
+            self.assertEqual(lit(root, {"FAULT": "no"}, *args).returncode, 0)
+            ledger = root / "store/suite/ledger.jsonl"
+            ledger.rename(ledger.with_suffix(".saved"))
+            ledger.mkdir()
+            result = lit(root, {"FAULT": "yes"}, *args)
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+            self.assertIn("Retire this cache store", result.stderr)
+            self.assertFalse(json.loads((root / "receipt.json").read_text())["sound"])
+
     def test_real_processes_create_compatible_job_and_unit_records(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
