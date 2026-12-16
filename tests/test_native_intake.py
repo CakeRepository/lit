@@ -79,14 +79,14 @@ class IntakeCLI(unittest.TestCase):
             data[f"r{n}"] = dict(target=dict(oid=pr["headRefOid"]))
         self.gql(f"p{numbers[0]}:pullRequest", dict(repository=data))
 
-    def parity(self, *args, notes=False):
+    def parity(self, *args, notes=False, expected_exit=0):
         """Run both implementations over the fixture. Landing comments are opt-in (`notes`), so
         the other tests need no reply for them."""
         (self.root / "intake-api.json").write_text(json.dumps(self.rules))
         run = lit(self.root, {"LIT_GITHUB_API": "graphql"}, "parity", "--keep", "intake", REPO,
                   "--context", CONTEXT, "--repo-dir", "cache.git", *(["--flight-notes"] if notes else []), *args)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn("matches between Python and Rust (exit 0)", run.stdout)
+        self.assertIn(f"matches between Python and Rust (exit {expected_exit})", run.stdout)
         path = Path(run.stdout.split("both runs are in ")[1].splitlines()[0])
         self.addCleanup(shutil.rmtree, path, True)
         self.assertFalse((self.root / "cache.git").exists())
@@ -1142,6 +1142,71 @@ class IntakeCLI(unittest.TestCase):
         side = self.updated_head_behind_main_again(started=False)
         updates = [m["path"] for m in self.mutations(side) if m.get("method") == "PUT"]
         self.assertEqual(updates, [f"/repos/{REPO}/pulls/1/update-branch", f"/repos/{REPO}/pulls/2/update-branch"])
+
+    def lose_push_reply(self, *args, unreadable=False):
+        """Run the real atomic push on both parity remotes, then drop only its reply."""
+        with tempfile.TemporaryDirectory() as tmp:
+            wrapper, events = Path(tmp) / "git", Path(tmp) / "events"
+            wrapper.write_text(r"""#!/bin/sh
+case " $* " in
+  *" push --atomic "*)
+    test "$GIT_ALLOW_PROTOCOL" = file || exit 77
+    echo push >> "$PUSH_EVENTS"
+    case " $* " in
+      *:refs/heads/main" "*)
+        "$REAL_GIT" "$@" >/dev/null 2>&1 || exit 70
+        echo applied >> "$PUSH_EVENTS"
+        echo 'connection lost' >&2
+        exit 1 ;;
+    esac ;;
+  *" ls-remote --refs "*)
+    echo read >> "$PUSH_EVENTS"
+    if [ "$READ_FAULT" = yes ]; then exit 1; fi ;;
+esac
+exec "$REAL_GIT" "$@"
+""")
+            wrapper.chmod(0o755)
+            with patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                            REAL_GIT=shutil.which("git"), PUSH_EVENTS=str(events),
+                            READ_FAULT="yes" if unreadable else "no"):
+                side = self.parity("--direct-context", "full", *args, "drain", "--no-wait",
+                                   notes=True, expected_exit=1 if unreadable else 0)
+            self.assertEqual(events.read_text().splitlines(), ["push", "applied", "read"] * 2)
+            self.assertEqual(self.mutations(side), [])
+            return side
+
+    @unittest.skipUnless(os.name == "posix", "uses a shell wrapper around local Git")
+    def test_lost_batch_reply_does_not_write_a_refusal_or_repeat_landing_notes(self):
+        self.pinned_batch()
+        self.full_suite(1)
+        self.full_suite(2)
+        self.pulls([1, 2])
+        side = self.lose_push_reply()
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), self.tip)
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    @unittest.skipUnless(os.name == "posix", "uses a shell wrapper around local Git")
+    def test_lost_reply_and_failed_confirmation_stop_the_pass_without_replaying(self):
+        self.pinned_batch()
+        self.full_suite(1)
+        self.full_suite(2)
+        self.pulls([1, 2])
+        side = self.lose_push_reply(unreadable=True)
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), self.tip)
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    @unittest.skipUnless(os.name == "posix", "uses a shell wrapper around local Git")
+    def test_lost_singleton_reply_does_not_rebatch_the_already_landed_pr(self):
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.full_suite(1)
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[2]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([1, 2])
+        self.pulls([2])
+        side = self.lose_push_reply("--direct-drift", "none")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), self.members[0][1])
+        self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/2 {self.members[1][1]}")
 
     def test_main_refusing_lit_s_push_sends_the_batch_through_the_queue(self):
         self.pinned_batch()

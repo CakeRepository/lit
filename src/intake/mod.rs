@@ -28,6 +28,7 @@ type Result<T> = std::result::Result<T, Error>;
 const HELP: &str = include_str!("../help/intake.txt");
 #[derive(Debug)]
 enum Error {
+    UncertainPush,
     Hold(String),
     Resolution(u64),
     Operation(String),
@@ -46,6 +47,9 @@ impl From<&str> for Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::UncertainPush => f.write_str(
+                "Direct push outcome uncertain. Stopping before queue fallback. Re-read the intake on the next pass.",
+            ),
             Self::Hold(s) | Self::Operation(s) | Self::Usage(s) => f.write_str(s),
             Self::Resolution(_) => {
                 f.write_str("Source merge needs an author resolution or contains extra changes")

@@ -78,16 +78,20 @@ impl Intake<'_> {
             })
             .collect()
     }
-    pub(super) fn push(&self, edits: Vec<Edit>) -> Result<()> {
+    pub(super) fn push_args(&self, edits: &[Edit]) -> Vec<String> {
         // Whatever the push's outcome, the remote may have changed: read the refs again next time.
         self.refs_seen.borrow_mut().take();
         coordinator::PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut args = vec!["push".to_owned(), "--atomic".to_owned()];
-        for (r, old, _) in &edits {
+        for (r, old, _) in edits {
             args.push(format!("--force-with-lease={r}:{old}"));
         }
         args.push(self.url.clone());
-        args.extend(edits.into_iter().map(|(r, _, new)| format!("{new}:{r}")));
+        args.extend(edits.iter().map(|(r, _, new)| format!("{new}:{r}")));
+        args
+    }
+    pub(super) fn push(&self, edits: Vec<Edit>) -> Result<()> {
+        let args = self.push_args(&edits);
         self.repo
             .bytes(&args.iter().map(String::as_str).collect::<Vec<_>>(), None)?;
         Ok(())

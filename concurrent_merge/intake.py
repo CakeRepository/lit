@@ -309,6 +309,40 @@ def stack_depth_for(stack_depth, record):
     return 1 if stack_depth == 1 else 0
 
 
+class UncertainPush(Exception):
+    """Stop both lanes. The target may have moved even if the push returned an error."""
+
+    def __init__(self):
+        super().__init__("Direct push outcome uncertain. Stopping before queue fallback. "
+                         "Re-read the intake on the next pass.")
+
+
+class DirectPushRefused(RuntimeError):
+    """The server rejected the target and the old refs are still present."""
+
+
+def observed_direct_push(edits, target, report, observed):
+    """True for the full post-state, False for a confirmed branch refusal."""
+    change = next(((old, new) for ref, old, new in edits if ref == target), None)
+    if not change or not change[0] or change[0] == change[1] or not change[1] or not observed.endswith(b"\n"):
+        raise UncertainPush()
+
+    # Compare all lines, including duplicates. A deleted pin must be absent.
+    rows = sorted(observed.splitlines())
+
+    def matches(index):
+        return rows == sorted(f"{edit[index]}\t{edit[0]}".encode() for edit in edits if edit[index])
+
+    if matches(2):
+        return True
+    # Seeing the old refs alone doesn't rule out an update still in flight.
+    spec = f"\t{change[1]}:{target}\t".encode()
+    results = [line for line in report.splitlines() if spec in line]
+    if matches(1) and len(results) == 1 and results[0].startswith(b"!" + spec + b"[remote rejected]"):
+        return False
+    raise UncertainPush()
+
+
 def refusal(said):
     """The line of a refused push that says why: what the remote said, else git's rejection line."""
     said = said.removeprefix("git push:")
@@ -393,11 +427,30 @@ class Intake:
         )
         return {ref: oid for oid, ref in (line.split() for line in output.splitlines())}
 
-    def push(self, edits):
+    def push_args(self, edits):
         # Each (ref, expected old value, new value) is part of one CAS transaction.
         leases = [f"--force-with-lease={ref}:{old}" for ref, old, _ in edits]
         specs = [f"{new}:{ref}" for ref, _, new in edits]
-        self.repo.run("push", "--atomic", *leases, self.url, *specs)
+        return [*leases, self.url, *specs]
+
+    def push(self, edits):
+        self.repo.run("push", "--atomic", *self.push_args(edits))
+
+    def push_direct(self, edits):
+        """An observed result doesn't tell us who landed it. Don't post duplicate notes."""
+        try:
+            result = self.repo.run("push", "--atomic", "--porcelain", *self.push_args(edits),
+                                   check=False, env={"LC_ALL": "C"})
+            if result.returncode == 0:
+                return True
+            refs = self.repo.run("ls-remote", "--refs", "--exit-code", self.url,
+                                 *(ref for ref, _, _ in edits))
+        except (RuntimeError, OSError) as error:
+            raise UncertainPush() from error
+        if observed_direct_push(edits, self.target, result.stdout, refs.stdout):
+            print(f"Direct push unacknowledged. All intended updates on {self.branch} observed remotely.", flush=True)
+            return False
+        raise DirectPushRefused(result.stderr.decode(errors="replace").strip())
 
     def fetch_commits(self, heads):
         """Transfer missing immutable objects together. GitHub owns live readiness."""
@@ -1192,8 +1245,9 @@ class Intake:
             closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", []), overtaken=True))
             edits.append((self.active, lock, self.record(closing, lock)))
         try:
-            self.push(edits)
-        except RuntimeError as error:
+            if not self.push_direct(edits):
+                return True
+        except DirectPushRefused as error:
             print(f"#{n} did not land on its own: {branch} refused lit's push: {refusal(str(error))}", flush=True)
             return False
         end = now()
@@ -1215,8 +1269,9 @@ class Intake:
         members, short = record["members"], record["tip"][:12]
         edits = self.finish_edits(refs, lock, counted(record, 0, len(members)), members)
         try:
-            self.push([*edits, (self.target, record["base"], record["tip"])])
-        except RuntimeError as error:
+            if not self.push_direct([*edits, (self.target, record["base"], record["tip"])]):
+                return True
+        except DirectPushRefused as error:
             why = f"{self.branch} refused lit's push: {refusal(str(error))}"
             print(f"Batch {short} goes through the merge queue: {why}", flush=True)
             self.push([(self.active, lock, self.record(dict(record, refused=why), lock))])
@@ -1967,9 +2022,12 @@ def main(
             )
         )
         return
-    if args.action == "tick":
-        api.tick(args.label)
-        return
-    if args.action == "ready":
-        api.register(args.numbers)
-    api.drain(wait=not getattr(args, "no_wait", False))
+    try:
+        if args.action == "tick":
+            api.tick(args.label)
+            return
+        if args.action == "ready":
+            api.register(args.numbers)
+        api.drain(wait=not getattr(args, "no_wait", False))
+    except UncertainPush as error:
+        raise SystemExit(str(error)) from None
