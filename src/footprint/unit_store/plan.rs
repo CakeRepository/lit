@@ -1,5 +1,4 @@
 use super::*;
-pub(super) use crate::store::unit_path;
 pub(super) fn symbol_path(dir: &Path, oid: &str) -> Result<PathBuf> {
     if !crate::snapshot::valid_oid(oid) {
         return Err("Invalid symbol blob identity".into());
@@ -62,7 +61,7 @@ pub(super) struct Decision {
     pub signers: Vec<String>,
 }
 impl Decision {
-    fn miss(reason: &str) -> Self {
+    pub(super) fn miss(reason: &str) -> Self {
         Self {
             reasons: vec![object([("kind", reason.into())])],
             prior: None,
@@ -106,6 +105,7 @@ pub(super) fn from_store(
     names: &[String],
     work: &mut Workspace,
     settings: &Settings,
+    epochs: Option<&BTreeMap<String, u64>>,
 ) -> Result<BTreeMap<String, Decision>> {
     let mut decisions = BTreeMap::new();
     let current = crate::proof::index::Index::read(dir);
@@ -123,15 +123,23 @@ pub(super) fn from_store(
         names: settings.names_mode,
     };
     for name in names {
-        if !current.allows(name) {
-            decisions.insert(name.clone(), Decision::miss("new"));
+        let epoch = match epochs {
+            Some(starts) => starts[name],
+            None => crate::store::unit_generation(dir, name)?,
+        };
+        let reason = if epoch == 0 { "new" } else { "disproved" };
+        if !current.allows(name) || (epoch > 0 && !current.local()) {
+            decisions.insert(name.clone(), Decision::miss(reason));
             continue;
         }
-        let Some(bundle) = paths::read(&unit_path(dir, name)?).ok().filter(|b| {
-            b.get("kind") == Some(&"lit-unit-footprints".into())
-                && b.get("units").and_then(|u| u.get(name)).is_some()
-        }) else {
-            decisions.insert(name.clone(), Decision::miss("new"));
+        let Some(bundle) = paths::read(&crate::store::unit_record(dir, name, epoch)?)
+            .ok()
+            .filter(|b| {
+                b.get("kind") == Some(&"lit-unit-footprints".into())
+                    && b.get("units").and_then(|u| u.get(name)).is_some()
+            })
+        else {
+            decisions.insert(name.clone(), Decision::miss(reason));
             continue;
         };
         let args = invocation::expand(&settings.template, name, !settings.symbols.is_empty());

@@ -108,6 +108,10 @@ impl Index {
         self.0.as_ref().is_none_or(|index| index.contains_key(name))
     }
 
+    pub fn local(&self) -> bool {
+        self.0.is_none()
+    }
+
     pub fn signers(&self, name: &str) -> Vec<String> {
         self.0
             .as_ref()
@@ -144,6 +148,24 @@ impl Index {
     // A historical bundle can also mention a sibling with a current name.
     // Only the record at that name's own path was selected by take.
     pub fn includes(&self, dir: &Path, path: &Path, name: &str) -> bool {
+        let Ok(generation) = crate::store::unit_generation(dir, name) else {
+            return false;
+        };
+        if generation > 0 {
+            return self.local()
+                && crate::store::unit_record(dir, name, generation).is_ok_and(|p| p == path);
+        }
+        if let Some((prefix, _)) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.split_once(".recheck-"))
+        {
+            if crate::store::unit_path(dir, name)
+                .is_ok_and(|p| p.file_stem() == Some(prefix.as_ref()))
+            {
+                return false;
+            }
+        }
         self.0.is_none()
             || (self.allows(name) && crate::store::unit_path(dir, name).is_ok_and(|p| p == path))
     }
@@ -152,6 +174,28 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_paths_require_the_current_local_counter() {
+        use crate::store::{invalidate, unit_counter, unit_path, unit_record};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("job");
+        let view = Index::read(&dir);
+        let counter = unit_counter(&dir, "a").unwrap();
+        let original = unit_path(&dir, "a").unwrap();
+        let recovery = unit_record(&dir, "a", 1).unwrap();
+        assert!(view.includes(&dir, &original, "a"));
+        assert!(!view.includes(&dir, &recovery, "a"));
+        invalidate(&counter).unwrap();
+        assert!(!view.includes(&dir, &original, "a"));
+        assert!(view.includes(&dir, &recovery, "a"));
+        invalidate(&counter).unwrap();
+        assert!(!view.includes(&dir, &recovery, "a"));
+        std::fs::write(&counter, b"").unwrap();
+        assert!(!view.includes(&dir, &original, "a"));
+        assert!(!view.includes(&dir, &recovery, "a"));
+        assert!(view.includes(&dir, &unit_path(&dir, "b").unwrap(), "b"));
+    }
 
     #[test]
     fn only_the_published_jobs_and_their_own_unit_records_are_current() {

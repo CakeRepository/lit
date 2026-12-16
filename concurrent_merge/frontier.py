@@ -345,7 +345,10 @@ def from_store(store, job, runner=True, proofs=None):
     for cert in certs:
         f.record(cert.unit, cert=cert)
     if proofs is not None:
+        from .proof_index import generation
         for cert in _certificates(proofs, job, runner)[0]:
+            if generation(Path(store) / job, cert.unit):
+                continue
             cert.source = "proof"
             f.record(cert.unit, cert=cert)
     return f

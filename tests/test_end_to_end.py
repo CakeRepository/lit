@@ -1275,6 +1275,66 @@ class FootprintRecordingCLI(unittest.TestCase):
         return repo, command
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
+    def test_disproved_unit_needs_a_local_trace_before_reuse_or_proof_export(self):
+        import gzip
+        from concurrent_merge.frontier import from_store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, command = self.signed_workspace(root)
+            a, b = "a.test", "b.test"
+            (repo / a).write_text('test "$OUTCOME" = pass\n')
+            (repo / b).write_text("exit 0\n")
+            (repo / "batch").write_text('for file; do sh "$file" || exit 1; done\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "same input, contradictory audit")
+            commit = git(repo, "rev-parse", "HEAD")
+            scope = ["--repository", "o/r", "--image", "image"]
+            proof = ["--proof-store", "../taken"]
+
+            def units(store, mode, *options, fail=False, rate="0"):
+                with patch.dict(os.environ, OUTCOME="fail" if fail else "pass"):
+                    command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
+                            "--each", "sh {}", "--discover", "*.test", "--audit-rate", rate,
+                            "--ignore-env", "OUTCOME", "--receipt", "../receipt.json",
+                            "--log", "../test.log", *options, code=int(fail))
+                return json.loads((root / "receipt.json").read_text())
+
+            def pack(label):
+                command("proof", "pack", "--store", "../local", "--job", "tests", *scope,
+                        "--out", "../"+label)
+                payload = json.loads(gzip.decompress((root / label).read_bytes()))
+                return sorted(payload["jobs"]["tests"]["units"])
+
+            units("../local", "shadow")
+            self.assertEqual(pack("before.gz"), [a, b])
+            command("proof", "sign", "../before.gz", "--key", "../one")
+            command("proof", "push", "../before.gz", "--remote", "origin")
+            command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                    "--signers-at", "HEAD", "--into", "../taken")
+            self.assertEqual(units("../other", "plan", *proof)["reusable_by_proof"], 2)
+            for store, mode in (("../local", "enforce"), ("../other", "shadow")):
+                failed = units(store, mode, *proof, rate="1", fail=True)
+                self.assertEqual(failed["unsound"], [a])
+                planned = units(store, "plan", *proof)
+                self.assertEqual(planned["reusable"], [b])
+                self.assertEqual(planned["reusable_by_proof"], 0)
+                frontier = from_store(repo / store, "tests", proofs=root / "taken")
+                self.assertEqual(sorted(frontier.certs), [b])
+
+            self.assertEqual(pack("after.gz"), [b])
+            report = command("slowest-units", "--store", "../local", "--job", "tests")
+            self.assertEqual(json.loads(report)["units"], 1)
+            batched = units("../local", "enforce", *proof, "--batch", "sh batch {}")
+            self.assertEqual(batched["batch"]["files"], 1)
+            self.assertEqual(units("../local", "plan", *proof)["reusable"], [b])
+            traced = units("../local", "enforce", *proof)
+            self.assertEqual((traced["ran"], traced["reused"]), (1, 1))
+            self.assertEqual(units("../local", "plan")["reusable"], [a, b])
+            self.assertEqual(pack("recovered.gz"), [a, b])
+            self.assertEqual(units("../other", "plan", *proof)["reusable"], [b])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
     def test_proof_refresh_replaces_eligibility_and_audit_attribution(self):
         import gzip
         from concurrent_merge.frontier import from_store

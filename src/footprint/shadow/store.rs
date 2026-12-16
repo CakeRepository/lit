@@ -126,7 +126,8 @@ fn records(dir: &Path, proof: bool) -> Result<Vec<(String, Certificate)>> {
     Ok(certs)
 }
 pub(super) fn load(store: &Path, job: &str, proofs: Option<&Path>) -> Result<Frontier> {
-    let primary = records(&crate::store::job_dir(store, job)?, false)?;
+    let directory = crate::store::job_dir(store, job)?;
+    let primary = records(&directory, false)?;
     let base = primary.iter().flat_map(|(_, c)| c.inputs.clone()).collect();
     let mut f = Frontier::new(base);
     for (name, c) in primary {
@@ -134,7 +135,9 @@ pub(super) fn load(store: &Path, job: &str, proofs: Option<&Path>) -> Result<Fro
     }
     if let Some(proofs) = proofs {
         for (name, c) in records(&crate::store::job_dir(proofs, job)?, true)? {
-            f.record(name, c);
+            if crate::store::unit_generation(&directory, &name)? == 0 {
+                f.record(name, c);
+            }
         }
     }
     Ok(f)
