@@ -13,6 +13,7 @@ mod git;
 mod github;
 mod handback;
 mod intake;
+mod invocation;
 mod json;
 mod json_paths;
 mod land;

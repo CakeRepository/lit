@@ -139,8 +139,44 @@ def discover_units(entries, patterns, strip):
     )
 
 
-def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, scratch=(),
-         host=True, ignore_env=(), index=None):
+def unit_arguments(template, name, coverage):
+    """None marks only the directory argument generated for an active {lcov}."""
+    args = []
+    for part in template:
+        if part == "{lcov}":
+            if coverage:
+                args.extend(["--coverage", "--coverage-reporter=lcov", None])
+        else:
+            args.append(part.replace("{}", name))
+    return args
+
+
+def recorded_invocation(bundle, name):
+    """Compare the actual argument vector. Never infer generated arguments from spelling."""
+    each = bundle.get("each")
+    cwd = bundle.get("cwd")
+    if bundle.get("command", False) is not None or not isinstance(cwd, str) or not isinstance(each, dict):
+        return None
+    argv = each.get(name)
+    if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+        return None
+    argv = argv.copy()
+    slots = bundle.get("lcov_slots", [])
+    if not isinstance(slots, list):
+        return None
+    last = -1
+    for i in slots:
+        if (type(i) is not int or not 2 <= i < len(argv) or i <= last
+                or argv[i-2:i] != ["--coverage", "--coverage-reporter=lcov"]
+                or not argv[i].startswith("--coverage-dir=") or not argv[i][len("--coverage-dir="):]):
+            return None
+        argv[i] = None
+        last = i
+    return [cwd, argv]
+
+
+def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, template,
+         cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None):
     membership = index or Index(directory)
     listed = Listings(entries)
     decisions, kept, loaded = {}, {}, {}
@@ -148,6 +184,9 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         bundle = stored(directory, name) if membership.allows(name) else None
         if bundle is None:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="new")])
+            continue
+        if recorded_invocation(bundle, name) != [cwd, unit_arguments(template, name, symbols)]:
+            decisions[name] = dict(reuse=False, reasons=[dict(kind="invocation")])
             continue
         reasons, _ = compare(
             unit_manifest(bundle, name), commit, entries, host=host,
@@ -301,6 +340,7 @@ def cached_units(
     env = dict(os.environ)
     decisions = plan(
         directory, names, commit, entries, workdir,
+        template=template, cwd=cwd, symbols=symbols,
         allow_network=allow_network, listings=listings, env=env, host=host,
         scratch=keep_empty, ignore_env=ignore_env,
     )
@@ -313,6 +353,7 @@ def cached_units(
         current = Index(other_dir)
         found = plan(
             other_dir, waiting, commit, entries, workdir, index=current,
+            template=template, cwd=cwd, symbols=symbols,
             allow_network=allow_network, listings=listings, env=env, host=host,
             scratch=keep_empty, ignore_env=ignore_env,
         )
@@ -365,17 +406,16 @@ def cached_units(
     with tempfile.TemporaryDirectory(prefix="lit-coverage-") as scratch:
         coverage = {}
         each = {}
+        slots = []
         for i, n in enumerate(to_run):
-            argv = []
-            for part in template:
-                if part == "{lcov}":
-                    if symbols:
-                        report_dir = Path(scratch) / str(i)
-                        coverage[n] = str(report_dir / "lcov.info")
-                        argv += ["--coverage", "--coverage-reporter=lcov",
-                                 f"--coverage-dir={report_dir}"]
-                    continue
-                argv.append(part.replace("{}", n))
+            argv = unit_arguments(template, n, symbols)
+            if i == 0:
+                slots = [j for j, arg in enumerate(argv) if arg is None]
+            if slots:
+                report_dir = Path(scratch) / str(i)
+                coverage[n] = str(report_dir / "lcov.info")
+                for j in slots:
+                    argv[j] = f"--coverage-dir={report_dir}"
             each[n] = argv
         bundle = (
             trace_units(repo, commit, each=each, cwd=cwd, log=log,
@@ -383,6 +423,8 @@ def cached_units(
             if each else None
         )
         ran = bundle["units"] if bundle else {}
+        if slots:
+            bundle["lcov_slots"] = slots
         if symbols and ran:
             records, tables = symbol_tables.unit_records(
                 workdir, cwd, ran, coverage, symbols, bundle["tracked"]

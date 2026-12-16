@@ -19,6 +19,7 @@ use crate::{
     cache_report::Seconds,
     files,
     git::Repo,
+    invocation,
     json::{object, Value},
     json_paths as paths,
     store::job_dir,
@@ -294,26 +295,25 @@ fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[Strin
     let mut reports = BTreeMap::new();
     let mut each = Vec::new();
     let mut seen = BTreeMap::new();
+    let mut slots = Vec::new();
     for (i, name) in run.iter().enumerate() {
-        let mut argv = Vec::new();
-        for part in &config.template {
-            if part == "{lcov}" {
-                if !config.symbols.is_empty() {
+        let args = invocation::expand(&config.template, name, !config.symbols.is_empty());
+        if i == 0 {
+            slots = invocation::slots(&args);
+        }
+        let argv = args
+            .into_iter()
+            .map(|part| {
+                part.unwrap_or_else(|| {
                     let dir = tmp.path().join(i.to_string());
                     reports.insert(name.clone(), dir.join("lcov.info"));
-                    argv.extend([
-                        "--coverage".into(),
-                        "--coverage-reporter=lcov".into(),
-                        format!(
-                            "--coverage-dir={}",
-                            paths::path_key(dir.as_os_str().as_encoded_bytes())
-                        ),
-                    ]);
-                }
-            } else {
-                argv.push(part.replace("{}", name));
-            }
-        }
+                    format!(
+                        "--coverage-dir={}",
+                        paths::path_key(dir.as_os_str().as_encoded_bytes())
+                    )
+                })
+            })
+            .collect();
         let pair = (name.clone(), argv);
         if let Some(&index) = seen.get(name) {
             each[index] = pair;
@@ -331,6 +331,11 @@ fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[Strin
         true,
     )?
     .units(UnitSource::Each(&each), &config.cwd, &config.scratch)?;
+    if !slots.is_empty() {
+        if let Value::Object(fields) = &mut bundle {
+            fields.insert("lcov_slots".into(), Value::Array(slots));
+        }
+    }
     if !config.symbols.is_empty() {
         for (oid, table) in symbols::records(
             &config.root,

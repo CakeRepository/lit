@@ -62,9 +62,9 @@ pub(super) struct Decision {
     pub signers: Vec<String>,
 }
 impl Decision {
-    fn new() -> Self {
+    fn miss(reason: &str) -> Self {
         Self {
-            reasons: vec![object([("kind", "new".into())])],
+            reasons: vec![object([("kind", reason.into())])],
             prior: None,
             functions: vec![],
             proof: None,
@@ -124,16 +124,21 @@ pub(super) fn from_store(
     };
     for name in names {
         if !current.allows(name) {
-            decisions.insert(name.clone(), Decision::new());
+            decisions.insert(name.clone(), Decision::miss("new"));
             continue;
         }
         let Some(bundle) = paths::read(&unit_path(dir, name)?).ok().filter(|b| {
             b.get("kind") == Some(&"lit-unit-footprints".into())
                 && b.get("units").and_then(|u| u.get(name)).is_some()
         }) else {
-            decisions.insert(name.clone(), Decision::new());
+            decisions.insert(name.clone(), Decision::miss("new"));
             continue;
         };
+        let args = invocation::expand(&settings.template, name, !settings.symbols.is_empty());
+        if invocation::recorded(&bundle, name) != Some(invocation::identity(&settings.cwd, args)) {
+            decisions.insert(name.clone(), Decision::miss("invocation"));
+            continue;
+        }
         let unit = bundle.field("units")?.field(name)?;
         let view = unit_manifest(&bundle, unit)?;
         let mut reasons = compare::compare_unit(&view, &bundle, work, &opt)?;
