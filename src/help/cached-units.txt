@@ -26,8 +26,8 @@ options:
   --batch TEMPLATE      In enforce mode, run the files that must run as one
                         untraced command, where the part with {} repeats per
                         file; only if it fails, run them one by one traced
-  --batch-report {bun}  Read a failed batch's output as this runner's and
-                        trace only the files it names as failed
+  --batch-report {bun}  Check reported file totals and trace named failures
+                        when the report covers the batch
   --units-file UNITS_FILE
   --discover GLOB
   --strip STRIP

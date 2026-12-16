@@ -1591,6 +1591,54 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(result["failed"], ["other.test"])
             self.assertIn("src/lib.ts", result["failed_reads"]["other.test"]["tracked"])
 
+    def test_bun_batch_does_not_lose_the_second_file_after_a_passing_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "repo")
+            repo = root / "repo"
+            (repo / "a.test.ts").write_text("exit 0\n")
+            (repo / "ok.test.ts").write_text("exit 0\n")
+            for name in ("b.test.ts", "two words.test.ts"):
+                (repo / name).write_text("exit 1\n")
+            (repo / "batch").write_text(textwrap.dedent("""\
+                cat ../report
+                exit "$BATCH_STATUS"
+                """))
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "individual retry of a passes but b fails")
+            failure = "::group::a.test.ts:\n(fail) first\n::endgroup::\n"
+            short = "Ran 1 test across 1 file. [1.00ms]\n"
+            full = "Ran 2 tests across 2 files. [2.00ms]\n"
+            for label, second, report in (
+                ("early", "b.test.ts", failure + short),
+                ("multiple", "b.test.ts", failure + full + full),
+                ("suffix", "b.test.ts", failure + full + "aborted\n"),
+                ("space", "two words.test.ts", failure + "::group::two words.test.ts:\n"
+                 "(fail) second\n::endgroup::\n" + full),
+                ("missing", "b.test.ts", short),
+                ("pass", "ok.test.ts", full),
+            ):
+                with self.subTest(label=label):
+                    (root / "units").write_text(f"a.test.ts\n{second}\n")
+                    (root / "report").write_text(report)
+                    receipt = root / f"{label}.json"
+                    status = "0" if label in ("missing", "pass") else "1"
+                    result = lit(root, {"BATCH_STATUS": status}, "cached-units", "--workdir", "repo",
+                                 "--store", label, "--job", "tests", "--each", "sh {}", "--batch",
+                                 "sh batch {}", "--batch-report", "bun", "--units-file", "units",
+                                 "--mode", "enforce", "--log", "out", "--shard-run", label,
+                                 "--receipt", str(receipt))
+                    if label == "missing":
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("Bun batch summary", result.stderr)
+                        self.assertFalse(receipt.exists())
+                    else:
+                        passed = label == "pass"
+                        self.assertEqual(result.returncode, 0 if passed else 1, result.stdout + result.stderr)
+                        row = json.loads(receipt.read_text())
+                        self.assertEqual(row["batch"]["traced"], 0 if passed else 2)
+                        self.assertEqual(row["failed"], [] if passed else [second])
+
     def test_a_failed_bun_batch_traces_only_the_files_bun_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

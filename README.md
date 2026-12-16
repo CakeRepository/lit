@@ -322,6 +322,10 @@ When `{lcov}` generates coverage arguments, Lit records the positions of its tem
 
 Keep `--batch` equivalent to running the selected `--each` commands. Batch results do not write unit records. Changing only the batch command cannot change the meaning of a stored single-file pass. Use distinct jobs when a runner changes behavior outside the recorded arguments and inputs.
 
+For a single `bun test` invocation, add `--batch-report bun`. Bun can print a summary after stopping early. LIT compares the reported file total with the files sent to that process after reuse and sharding. On failure it traces only named failures if one final summary matches, every requested path fits the log format and the failure names belong to the batch. Otherwise it traces the whole batch, including when a path contains spaces. A zero exit with a conflicting file count or multiple summaries stops the job before LIT writes a passing receipt.
+
+This check relies on the runner's output. A silent success still uses the exit status. Equal file counts cannot verify individual case names, assertions or filters. Keep the test invocation and logs under trusted control.
+
 ### Sharing a cache across test workers
 
 Use `cached-units --shard 1/2` and `--shard 2/2` to split one job. Give all workers the same commit, job, mode, test set, pin list and shard count. Keep the store protected from the test commands. A worker can finish before another starts. For example, if the first worker passes A and C, their new cache entries must leave B and D with the second worker.

@@ -154,6 +154,16 @@ fn bun_header(line: &str) -> Option<&str> {
     let ext = ext.strip_prefix(['c', 'm']).unwrap_or(ext);
     matches!(ext, "js" | "jsx" | "ts" | "tsx").then_some(path.strip_prefix("./").unwrap_or(path))
 }
+
+/// Can a failure under this file's header be attributed to the same unit?
+/// A missed header can leave the previous file active.
+pub(crate) fn bun_recognizes(unit: &str) -> bool {
+    crate::json_paths::utf8(unit).is_ok_and(|name| {
+        !name.chars().any(char::is_control)
+            && bun_header(&format!("{name}:")) == Some(name.as_str())
+    })
+}
+
 /// Outside a terminal, bun prints a file's path, then a colon, only before that file's failures, so the files
 /// named that way are the ones that failed. Under GitHub Actions it prints every file's path that way, as a log
 /// group that ends with "::endgroup::", so a file counts only when a failure line follows its path

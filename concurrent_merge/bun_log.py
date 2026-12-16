@@ -17,6 +17,13 @@ HEADER = re.compile(r"^(?:::group::)?(\S[^\s:]*\.[cm]?[jt]sx?):$")
 FAILED = ("(fail)", "# Unhandled error", "error: ")
 
 
+def recognizes(name):
+    """Can a failure under this file's header be attributed to the same unit?"""
+    match = HEADER.fullmatch(name + ":")
+    return (match is not None and match[1].removeprefix("./") == name
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", name))
+
+
 def failed_files(text):
     current, failed = None, set()
     for line in text.splitlines():

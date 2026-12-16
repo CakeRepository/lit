@@ -300,10 +300,9 @@ def cached_units(
     record: records a merge group writes are not saved anyway, and main's
     refresh traces every file.
 
-    batch_report: how to read a failed batch's own output. "bun": bun names each
-    file before its failures, so only the files it names run again, traced, and
-    the rest count as passed. If the output does not end in bun's summary, or
-    names no file or a file outside the batch, every file runs traced as before.
+    batch_report: "bun" can narrow a failed batch's traced retry only when
+    its final summary accounts for the batch and its failures can be named.
+    Reject a successful batch whose reported file count contradicts the request.
 
     scratch: untracked directories of runtime data, such as a server's data
     folder, whose contents are never inputs (see footprint.trace_units).
@@ -396,13 +395,12 @@ def cached_units(
     named = None
     if batch and mode == "enforce" and to_run:
         batched = run_batch(batch, sorted(to_run), workdir / cwd, env, log)
-        if batched["exit_code"] == 0:
+        passed = batched["exit_code"] == 0
+        named = batch_failures(batch_report, batched.pop("output"), to_run, passed=passed)
+        if passed:
             to_run = []
-        else:
-            named = batch_failures(batch_report, batched.pop("output"), to_run)
-            if named:
-                to_run = sorted(named)
-        batched.pop("output", None)
+        elif named:
+            to_run = sorted(named)
     with tempfile.TemporaryDirectory(prefix="lit-coverage-") as scratch:
         coverage = {}
         each = {}
@@ -552,15 +550,30 @@ def run_batch(template, units, cwd, env, log):
                 output=output.decode("utf8", errors="replace"))
 
 
-BUN_SUMMARY = re.compile(r"(?m)^Ran \d+ tests? across \d+ files?\.")
+BUN_SUMMARY = re.compile(r"(?m)^Ran [0-9]+ tests? across ([0-9]+) files?\.(?: [^\n]*)?\r?$")
 
 
-def batch_failures(report, output, units):
-    """The files a failed batch's output names as failed, or None when it cannot be
-    trusted to name them all (see cached_units' batch_report)."""
-    if report != "bun" or not BUN_SUMMARY.search(output):
+def batch_failures(report, output, units, *, passed=False):
+    """Validate reported file totals and return a safe subset to retry, if any."""
+    if report != "bun":
         return None
-    from .bun_log import failed_files
+    # Bun can print a summary after an early stop, or exit zero after ignoring
+    # an absent file. Compare with this dispatch, not the whole job.
+    output = output.rstrip()
+    summaries = BUN_SUMMARY.finditer(output)
+    summary = next(summaries, None)
+    if summary is None:
+        return None
+    if summary[1] != str(len(units)) or next(summaries, None) is not None:
+        if passed:
+            raise ValueError("Bun batch summary does not match the requested files")
+        return None
+    if passed or summary.end() != len(output):
+        return None
+    from .bun_log import failed_files, recognizes
+    # A header the parser misses can attach a failure to the preceding file.
+    if not all(recognizes(name) for name in units):
+        return None
     named = failed_files(output)
     return named if named and named <= set(units) else None
 

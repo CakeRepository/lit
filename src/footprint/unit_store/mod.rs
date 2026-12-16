@@ -259,31 +259,45 @@ fn batch(config: &Settings, template: &[String], units: &[String]) -> Result<Bat
         seconds: Value::Number(format!("{:.3}", clock.elapsed().as_secs_f64())),
     })
 }
-/// The files a failed batch's output names as failed, or None when it cannot be trusted to name them all: no
-/// report kind, no bun summary line, no file named, or a file outside the batch (concurrent_merge.unit_store).
-fn batch_failures(
-    report: Option<&str>,
-    output: &str,
-    units: &[String],
-) -> Option<BTreeSet<String>> {
-    let summary = output.lines().any(|l| {
-        let w: Vec<&str> = l.split(' ').collect();
-        w.len() >= 6
-            && w[0] == "Ran"
-            && !w[1].is_empty()
-            && w[1].bytes().all(|b| b.is_ascii_digit())
-            && matches!(w[2], "test" | "tests")
-            && w[3] == "across"
-            && !w[4].is_empty()
-            && w[4].bytes().all(|b| b.is_ascii_digit())
-            && matches!(w[5], "file." | "files.")
-    });
-    if report != Some("bun") || !summary {
+fn bun_file_count(line: &str) -> Option<&str> {
+    let mut words = line.strip_prefix("Ran ")?.split(' ');
+    let digits = |s: &&str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    words.next().filter(digits)?;
+    let kind = words.next()?;
+    if !matches!(kind, "test" | "tests") || words.next()? != "across" {
         return None;
+    }
+    let count = words.next().filter(digits)?;
+    matches!(words.next()?, "file." | "files.").then_some(count)
+}
+
+/// A summary can describe a partial batch even on success. Only narrow a
+/// failed retry for a single final report covering this worker's dispatch.
+fn batch_failures(batch: &Batch, units: &[String]) -> Result<Option<BTreeSet<String>>> {
+    let output = batch.output.trim_end();
+    let mut summaries = output.lines().filter_map(bun_file_count);
+    let Some(count) = summaries.next() else {
+        return Ok(None);
+    };
+    if count != units.len().to_string() || summaries.next().is_some() {
+        if batch.code == 0 {
+            return Err("Bun batch summary does not match the requested files".into());
+        }
+        return Ok(None);
+    }
+    if batch.code == 0
+        || output
+            .lines()
+            .next_back()
+            .and_then(bun_file_count)
+            .is_none()
+        || !units.iter().all(|n| crate::reports::bun_recognizes(n))
+    {
+        return Ok(None);
     }
     let named = crate::reports::bun_failed(output);
     let all: BTreeSet<&String> = units.iter().collect();
-    (!named.is_empty() && named.iter().all(|n| all.contains(n))).then_some(named)
+    Ok((!named.is_empty() && named.iter().all(|n| all.contains(n))).then_some(named))
 }
 fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[String]) -> Result<Map> {
     if run.is_empty() {
@@ -424,14 +438,13 @@ fn execute(config: &Settings) -> Result<Value> {
         .map(|t| batch(config, t, &to_run))
         .transpose()?;
     let batch_ok = batched.as_ref().is_some_and(|b| b.code == 0);
+    let named = match (&batched, config.batch_report.as_deref()) {
+        (Some(b), Some("bun")) => batch_failures(b, &to_run)?,
+        _ => None,
+    };
     if batch_ok {
         to_run.clear();
-    }
-    let named = batched
-        .as_ref()
-        .filter(|b| b.code != 0)
-        .and_then(|b| batch_failures(config.batch_report.as_deref(), &b.output, &to_run));
-    if let Some(n) = &named {
+    } else if let Some(n) = &named {
         to_run = n.iter().cloned().collect();
     }
     let ran = record(config, &dir, &repo, &work.commit, &to_run)?;
