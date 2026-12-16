@@ -330,6 +330,10 @@ When `{lcov}` generates coverage arguments, Lit records the positions of its tem
 
 Keep `--batch` equivalent to running the selected `--each` commands. Batch results do not write unit records. Changing only the batch command cannot change the meaning of a stored single-file pass. Use distinct jobs when a runner changes behavior outside the recorded arguments and inputs.
 
+If a traced shadow run or audit fails a unit that LIT predicted would pass, the next plan reports `disproved` for that job and unit. Other units keep their evidence. A passing batch alone cannot restore reuse. Run `--each` without `--batch` or refresh in shadow mode to record a complete passing trace. Only a trace planned after the failure can restore local reuse and proof export. A late pass from an older run cannot overwrite that recovery.
+
+The local store keeps a counter under `invalidations/units/` and a separate record for each recovered generation. Supplemental proofs cannot establish that they observed this store's failure, so that name continues to require local evidence even after recovery. The counter does not revoke proofs already published to other stores. Keep counters and records together in a trusted store. Avoid partial restores, rollbacks and sharing a store with older readers. If a write fails, discard the affected cache before relying on it again.
+
 For a single `bun test` invocation, add `--batch-report bun`. Bun can print a summary after stopping early. LIT compares the reported file total with the files sent to that process after reuse and sharding. On failure it traces only named failures if one final summary matches, every requested path fits the log format and the failure names belong to the batch. Otherwise it traces the whole batch, including when a path contains spaces. A zero exit with a conflicting file count or multiple summaries stops the job before LIT writes a passing receipt.
 
 This check relies on the runner's output. A silent success still uses the exit status. Equal file counts cannot verify individual case names, assertions or filters. Keep the test invocation and logs under trusted control.

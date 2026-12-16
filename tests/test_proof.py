@@ -25,6 +25,27 @@ def record(commit=COMMIT, name="tests/test_a.py", exit_code=0, read=None, second
                                   tracked=sorted(tracked))})
 
 
+class ProofIndexTests(unittest.TestCase):
+    def test_recovery_requires_the_current_local_counter(self):
+        from concurrent_merge.proof_index import Index, invalidate, unit_path
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / "job"
+            index = Index(directory)
+            original, recovery = unit_path(directory, "a"), unit_path(directory, "a", 1)
+            self.assertTrue(index.allows("a", original))
+            self.assertFalse(index.allows("a", recovery))
+            invalidate(directory, "a")
+            self.assertFalse(index.allows("a", original))
+            self.assertTrue(index.allows("a", recovery))
+            invalidate(directory, "a")
+            self.assertFalse(index.allows("a", recovery))
+            (directory / "invalidations" / "units" / original.stem).write_bytes(b"")
+            self.assertFalse(index.allows("a", original))
+            self.assertFalse(index.allows("a", recovery))
+            self.assertTrue(index.allows("b", unit_path(directory, "b")))
+
+
 class AuditBatchTests(unittest.TestCase):
     def test_only_later_clean_batches_rebuild_the_streak(self):
         book = proof.Book()

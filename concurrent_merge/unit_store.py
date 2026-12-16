@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from .engine import Repo, write_json
-from .proof_index import Index, unit_path
+from .proof_index import Index, generation, invalidate, unit_path
 from .shards import allocation, shard_of, validate_run
 from . import footprint
 from . import symbols as symbol_tables
@@ -107,9 +107,11 @@ def slice_unit(bundle, name):
     )
 
 
-def stored(directory, name):
+def stored(directory, name, epoch=None):
+    if epoch is None:
+        epoch = generation(directory, name)
     try:
-        bundle = json.loads(unit_path(directory, name).read_text(encoding="utf8"))
+        bundle = json.loads(unit_path(directory, name, epoch).read_text(encoding="utf8"))
     except (OSError, ValueError):
         return None
     if bundle.get("kind") != "lit-unit-footprints" or name not in bundle.get("units", {}):
@@ -176,14 +178,16 @@ def recorded_invocation(bundle, name):
 
 
 def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, template,
-         cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None):
+         cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None, epochs=None):
     membership = index or Index(directory)
     listed = Listings(entries)
     decisions, kept, loaded = {}, {}, {}
     for name in names:
-        bundle = stored(directory, name) if membership.allows(name) else None
+        epoch = epochs[name] if epochs is not None else generation(directory, name)
+        local = not epoch or membership.rows is None
+        bundle = stored(directory, name, epoch) if local and membership.allows(name) else None
         if bundle is None:
-            decisions[name] = dict(reuse=False, reasons=[dict(kind="new")])
+            decisions[name] = dict(reuse=False, reasons=[dict(kind="disproved" if epoch else "new")])
             continue
         if recorded_invocation(bundle, name) != [cwd, unit_arguments(template, name, symbols)]:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="invocation")])
@@ -337,15 +341,17 @@ def cached_units(
     if shards > 1 or shard_run is not None:
         names = sorted(set(names))
     env = dict(os.environ)
+    epochs = {n: generation(directory, n) for n in names}
     decisions = plan(
         directory, names, commit, entries, workdir,
+        epochs=epochs,
         template=template, cwd=cwd, symbols=symbols,
         allow_network=allow_network, listings=listings, env=env, host=host,
         scratch=keep_empty, ignore_env=ignore_env,
     )
     vouched = {}
     for other in proofs:
-        waiting = [n for n in names if not decisions[n]["reuse"]]
+        waiting = [n for n in names if not epochs[n] and not decisions[n]["reuse"]]
         if not waiting:
             break
         other_dir = job_dir(other, job)
@@ -361,6 +367,10 @@ def cached_units(
                 decisions[n] = dict(found[n], proof=str(other))
                 if audit_book is not None:
                     vouched[n] = current.signers(n)
+    for n in names:
+        if decisions[n]["reuse"] and generation(directory, n) != epochs[n]:
+            decisions[n] = dict(reuse=False, reasons=[dict(kind="disproved")])
+            vouched.pop(n, None)
     book = None
     if audit_book is not None:
         from .proof import Book
@@ -421,6 +431,9 @@ def cached_units(
             if each else None
         )
         ran = bundle["units"] if bundle else {}
+        unsound = sorted(n for n in ran if decisions[n]["reuse"] and ran[n]["exit_code"] != 0)
+        for n in unsound:
+            invalidate(directory, n)
         if slots:
             bundle["lcov_slots"] = slots
         if symbols and ran:
@@ -434,10 +447,7 @@ def cached_units(
                     write_json(symbols_path(directory, oid), table)
     for name, unit in ran.items():
         if unit["exit_code"] == 0 and not unit["incomplete"]:
-            write_json(unit_path(directory, name), slice_unit(bundle, name))
-    unsound = sorted(
-        n for n in ran if decisions[n]["reuse"] and ran[n]["exit_code"] != 0
-    )
+            write_json(unit_path(directory, name, epochs[name]), slice_unit(bundle, name))
     failed = sorted(n for n, u in ran.items() if u["exit_code"] != 0)
     checked = {}
     if book is not None and mode == "enforce":

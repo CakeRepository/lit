@@ -299,7 +299,15 @@ fn batch_failures(batch: &Batch, units: &[String]) -> Result<Option<BTreeSet<Str
     let all: BTreeSet<&String> = units.iter().collect();
     Ok((!named.is_empty() && named.iter().all(|n| all.contains(n))).then_some(named))
 }
-fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[String]) -> Result<Map> {
+fn record(
+    config: &Settings,
+    dir: &Path,
+    repo: &Repo,
+    commit: &str,
+    run: &[String],
+    epochs: &BTreeMap<String, u64>,
+    decisions: &BTreeMap<String, plan::Decision>,
+) -> Result<Map> {
     if run.is_empty() {
         return Ok(Map::new());
     }
@@ -345,6 +353,11 @@ fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[Strin
         true,
     )?
     .units(UnitSource::Each(&each), &config.cwd, &config.scratch)?;
+    for (name, u) in bundle.field("units")?.object()? {
+        if decisions[name].reuse() && u.field("exit_code")? != &0u64.into() {
+            crate::store::invalidate(&crate::store::unit_counter(dir, name)?)?;
+        }
+    }
     if !slots.is_empty() {
         if let Value::Object(fields) = &mut bundle {
             fields.insert("lcov_slots".into(), Value::Array(slots));
@@ -366,7 +379,10 @@ fn record(config: &Settings, dir: &Path, repo: &Repo, commit: &str, run: &[Strin
     }
     for (name, u) in bundle.field("units")?.object()? {
         if u.field("exit_code")? == &0u64.into() && !u.field("incomplete")?.truthy() {
-            save(&plan::unit_path(dir, name)?, &plan::slice(&bundle, name)?)?;
+            save(
+                &crate::store::unit_record(dir, name, epochs[name])?,
+                &plan::slice(&bundle, name)?,
+            )?;
         }
     }
     let Value::Object(mut data) = bundle else {
@@ -393,23 +409,36 @@ fn execute(config: &Settings) -> Result<Value> {
         units = sort_names(units);
         units.dedup();
     }
-    let mut decisions = plan::from_store(&dir, &units, &mut work, config)?;
+    let epochs = units
+        .iter()
+        .map(|n| Ok((n.clone(), crate::store::unit_generation(&dir, n)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let mut decisions = plan::from_store(&dir, &units, &mut work, config, Some(&epochs))?;
     for other in &config.proofs {
         let waiting = units
             .iter()
-            .filter(|n| !decisions[*n].reuse())
+            .filter(|n| epochs[*n] == 0 && !decisions[*n].reuse())
             .cloned()
             .collect::<Vec<_>>();
         if waiting.is_empty() {
             break;
         }
-        for (name, mut d) in
-            plan::from_store(&job_dir(other, &config.job)?, &waiting, &mut work, config)?
-        {
+        for (name, mut d) in plan::from_store(
+            &job_dir(other, &config.job)?,
+            &waiting,
+            &mut work,
+            config,
+            None,
+        )? {
             if d.reuse() {
                 d.proof = Some(other.clone());
                 decisions.insert(name, d);
             }
+        }
+    }
+    for (name, decision) in &mut decisions {
+        if decision.reuse() && crate::store::unit_generation(&dir, name)? != epochs[name] {
+            *decision = plan::Decision::miss("disproved");
         }
     }
     let mut audits = audit::Audits::new(config, &units, &decisions, &work.commit)?;
@@ -447,7 +476,15 @@ fn execute(config: &Settings) -> Result<Value> {
     } else if let Some(n) = &named {
         to_run = n.iter().cloned().collect();
     }
-    let ran = record(config, &dir, &repo, &work.commit, &to_run)?;
+    let ran = record(
+        config,
+        &dir,
+        &repo,
+        &work.commit,
+        &to_run,
+        &epochs,
+        &decisions,
+    )?;
     let mut failed = Vec::new();
     let mut unsound = Vec::new();
     let mut reads = Map::new();

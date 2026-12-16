@@ -74,6 +74,40 @@ class UnitStoreTests(unittest.TestCase):
         self.assertEqual(second["unsound"], [])
         self.assertEqual(second["first_reasons"], {"changed": 1, "reusable": 1})
 
+    def test_disproved_unit_ignores_late_writer_and_preserves_a_newer_recovery(self):
+        from concurrent_merge import unit_store
+
+        a, b = "tests/test_a.py", "tests/test_b.py"
+        self.commit({a: 'import os\nraise SystemExit(int(os.environ["OUTCOME"]))\n'})
+        options = dict(ignore_env=["OUTCOME"])
+        trace = unit_store.trace_units
+
+        def overlap(*args, **kwargs):
+            pending = trace(*args, **kwargs)
+            # The older pass publishes last, after another trace has both
+            # refuted the original and recorded a fresh recovery.
+            with patch.object(unit_store, "trace_units", trace):
+                with patch.dict(os.environ, OUTCOME="7"):
+                    failed, _ = self.run_units(**options)
+                    self.assertEqual(failed["unsound"], [a])
+                    self.assertIsNone(unit_store.stored(self.store / "unit", a))
+                    plan, _ = self.run_units(mode="plan", **options)
+                    self.assertEqual(plan["reusable"], [b])
+                    self.assertEqual(plan["decisions"][a]["reasons"], [{"kind": "disproved"}])
+                recovery, _ = self.run_units(mode="enforce", **options)
+                self.assertEqual((recovery["ran"], recovery["reused"]), (1, 1))
+                recovered.append(unit_store.stored(self.store / "unit", a))
+            return pending
+
+        recovered = []
+        with patch.dict(os.environ, OUTCOME="0"):
+            self.run_units(**options)
+            with patch.object(unit_store, "trace_units", side_effect=overlap):
+                self.run_units(**options)
+            self.assertIsNotNone(recovered[0])
+            self.assertEqual(unit_store.stored(self.store / "unit", a), recovered[0])
+            self.assertEqual(self.run_units(mode="enforce", **options)[0]["reused"], 2)
+
     def test_shard_workers_ignore_only_their_declared_environment_differences(self):
         with patch.dict(os.environ, {"WORKER_NUMBER": "1", "TEST_CONFIG": "old"}):
             self.run_units()

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import stat
 
+from .cache import _generation, _invalidate
 from .engine import write_json
 
 
@@ -14,8 +15,23 @@ SIGNERS_INDEX = "proof-signers.json"
 _ABSENT = object()
 
 
-def unit_path(directory, name):
-    return directory / "units" / (sha256(name.encode("utf8")).hexdigest()[:32] + ".json")
+def _id(name):
+    return sha256(name.encode("utf8")).hexdigest()[:32]
+
+
+def unit_path(directory, name, generation=0):
+    # Proof imports always use the original path. Only a local trace can
+    # publish in the generation following a failed prediction.
+    suffix = f".recheck-{generation}" if generation else ""
+    return directory / "units" / (_id(name) + suffix + ".json")
+
+
+def generation(directory, name):
+    return _generation(directory / "invalidations" / "units" / _id(name))
+
+
+def invalidate(directory, name):
+    _invalidate(directory / "invalidations" / "units" / _id(name))
 
 
 def _optional(path):
@@ -88,6 +104,15 @@ class Index:
         return sorted(unit_path(self.directory, name) for name in self.rows)
 
     def allows(self, name, path=None):
+        if path is not None:
+            try:
+                epoch = generation(self.directory, name)
+            except (OSError, ValueError):
+                return False
+            if epoch:
+                return self.rows is None and path == unit_path(self.directory, name, epoch)
+            if ".recheck-" in path.name and path.name.startswith(_id(name) + ".recheck-"):
+                return False
         if self.rows is None:
             return True
         return name in self.rows and (path is None or path == unit_path(self.directory, name))

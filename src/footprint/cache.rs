@@ -13,7 +13,7 @@ use crate::{
     git::Repo,
     json::{object, Value},
     json_paths as paths, parity,
-    store::job_dir,
+    store::{generation, invalidate, job_dir},
 };
 use std::{
     fs,
@@ -49,28 +49,6 @@ fn records(directory: &Path) -> Result<Vec<PathBuf>> {
     }
     out.sort();
     Ok(out)
-}
-
-fn generation(counter: &Path) -> Result<u64> {
-    match fs::symlink_metadata(counter) {
-        Ok(info) if info.is_file() && info.len() > 0 => Ok(info.len()),
-        Ok(_) => Err("Invalid job cache counter".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(files::error(counter, e)),
-    }
-}
-
-/// One atomic append per contradiction, independent of wall time, concurrent
-/// writers and pruning of older passing records.
-fn invalidate(counter: &Path) -> Result<()> {
-    let dir = counter.parent().unwrap();
-    fs::create_dir_all(dir).map_err(|e| files::error(dir, e))?;
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(counter)
-        .and_then(|mut f| f.write_all(b"!"))
-        .map_err(|e| files::error(counter, e))
 }
 
 /// The normal cache error fallback runs the job untraced. Do not let a
