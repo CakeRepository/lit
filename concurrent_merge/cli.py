@@ -967,7 +967,7 @@ def main():
     )
     store_units.add_argument(
         "--batch-report", choices=["bun"],
-        help="Read a failed batch's output as this runner's and trace only the files it names as failed",
+        help="Check reported file totals and trace named failures when the report covers the batch",
     )
     store_units.add_argument("--units-file", type=Path)
     store_units.add_argument("--discover", action="append", metavar="GLOB")

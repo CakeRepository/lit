@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import json
 
-from concurrent_merge.unit_store import cached_units, slowest, unit_path
+from concurrent_merge.unit_store import batch_failures, cached_units, slowest, unit_path
 
 TEST = """import os, sys
 open(os.environ["LIT_TEST_MARKER"], "a").write("{name}\\n")
@@ -357,6 +357,39 @@ class BunLogTests(unittest.TestCase):
         log = "::group::src/one.test.ts:\n(pass) x [1ms]\n::endgroup::\n(fail) stray [1ms]\n" \
               "::group::src/two.test.ts:\n(fail) y [1ms]\n::endgroup::\n\nRan 2 tests across 2 files. [5.00ms]\n"
         self.assertEqual(failed_files(log), {"src/two.test.ts"})
+
+
+class BunBatchTests(unittest.TestCase):
+    units = ["a.test.ts", "b.test.ts"]
+    failure = "a.test.ts:\n(fail) first\n"
+    summary = "Ran 9 tests across 2 files. [1.00ms]\n"
+
+    def test_retry_needs_one_final_summary_for_the_dispatched_files(self):
+        for tail in ("", "Ran 1 test across 1 file.\n", "Ran 3 tests across 3 files.\n",
+                     self.summary * 2, self.summary + "aborted\n", "Ran 1 test across 2 files",
+                     "Ran 1 test across " + "9" * 5000 + " files.\n"):
+            with self.subTest(tail=tail[:60]):
+                self.assertIsNone(batch_failures("bun", self.failure + tail, self.units))
+        output = (self.failure + self.summary).replace("\n", "\r\n") + "\r\n"
+        self.assertEqual(batch_failures("bun", output, self.units), {"a.test.ts"})
+        self.assertIsNone(batch_failures(None, output, self.units))
+        self.assertEqual(batch_failures("bun", self.failure + "Ran 1 test across 1 file.", self.units[:1]),
+                         {"a.test.ts"})
+
+    def test_every_requested_name_must_survive_the_header_parser(self):
+        for other in ("dir with spaces/b.test.ts", "b:test.ts", "./b.test.ts", "other.py", "b\udcff.ts"):
+            with self.subTest(other=other):
+                text = self.failure + other + ":\n(fail) second\n" + self.summary
+                self.assertIsNone(batch_failures("bun", text, ["a.test.ts", other]))
+        self.assertEqual(batch_failures("bun", self.failure + self.summary, ["a.test.ts", "ui/é.test.mjs"]),
+                         {"a.test.ts"})
+
+    def test_success_cannot_contradict_the_dispatch(self):
+        for text in ("Ran 3 tests across 1 file.\n", self.summary * 2):
+            with self.assertRaisesRegex(ValueError, "Bun batch summary"):
+                batch_failures("bun", text, self.units, passed=True)
+        for text in ("", self.summary):
+            self.assertIsNone(batch_failures("bun", text, self.units, passed=True))
 
 
 class SlowestUnitsTests(unittest.TestCase):
