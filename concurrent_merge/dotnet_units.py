@@ -371,6 +371,10 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
 
         prior_seconds = {n: e.get("seconds", 0) for n, e in record.get("classes", {}).items()}
         slowest = sorted(prior_seconds, key=lambda n: -prior_seconds[n])
+        # A worker can fail and the run can stop before the first checkpoint.
+        # Withdraw the selected passes before any worker starts.
+        if any(n in prior_seconds for n in to_run):
+            save()
         seconds = record_classes(template, to_run, workdir, output_dir, tracked, content, log, jobs, done, slowest)
         save()
 

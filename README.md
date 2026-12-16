@@ -311,6 +311,12 @@ LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command
 
 An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
 
+### Interrupted .NET test runs
+
+In `dotnet-units`, a `refresh` withdraws the old passes for selected classes, including audits, before starting the first test. A `sweep` does this for every class. Each checkpoint restores only completed passes alongside the untouched classes. If the job stops after a failure, the next `enforce` runs the failed class and any other selected class without a saved pass. This can repeat some work after an interruption.
+
+Use a single writer per job in a trusted store with atomic file replacement. Keep the latest `dotnet-record.json` when resuming. Restoring an older snapshot can restore a withdrawn pass. The read-only `enforce` and `plan` modes leave the store's class records unchanged.
+
 ### One footprint per test file
 
 A large suite rarely reuses as a whole, because almost every change touches something one of its files reads. `trace-units` keeps a footprint for each test file instead, and `select` lists the files a candidate must run.

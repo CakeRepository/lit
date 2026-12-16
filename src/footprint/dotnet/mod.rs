@@ -268,6 +268,11 @@ fn run(argv: &[String]) -> Result<i32> {
             let time = |name: &str| duration(prior.get(name).and_then(|v| v.get("seconds")));
             time(b).total_cmp(&time(a))
         });
+        // A worker can fail and the run can stop before the first checkpoint.
+        // Withdraw the selected passes before any worker starts.
+        if order.iter().any(|name| prior.contains_key(name)) {
+            save_classes(&classes)?;
+        }
         elapsed = runner.record(&order, jobs, &mut log, |class| {
             if class.status == 0 {
                 let key = program.units[&class.name].field("key")?.clone();
