@@ -314,6 +314,14 @@ lit select units.json --workdir . --discover 'web/*.test.*' --strip web/ \
 
 With `--each`, every unit runs as its own command under its own trace, one after another. Alternatively, `--pattern REGEX --test COMMAND` traces one command and starts a unit at each process whose argument list matches the pattern, so any runner that starts one process per file works unchanged. A unit runs when it failed when recorded, when any input it read differs, or when a file matched by `--discover` has no footprint. Files that an earlier unit of the same recording wrote, such as bytecode or transpiler caches, are listed as shared state and are not treated as inputs. Running a selected subset still breaks any test that depends on what another file did first.
 
+### Changing the unit command
+
+`cached-units` checks the checkout-relative `--cwd` and the argument list that `--each` expands to for each file. Changing the executable, a test selector, an argument boundary or the working directory invalidates a previous pass even when the job name and source files stay the same. Shell quoting that produces identical arguments keeps the record eligible. An `invocation` miss reports no argument values. The same comparison applies to every `--proof-store`.
+
+When `{lcov}` generates coverage arguments, Lit records the positions of its temporary output directories in `lcov_slots`. Only these generated arguments may vary. Literal coverage flags still have to match. Existing plain records with matching commands and working directories remain usable. Older coverage records without slot information need a fresh trace. Refresh signed imports with the updated `proof take` before using them for quorum decisions.
+
+Keep `--batch` equivalent to running the selected `--each` commands. Batch results do not write unit records. Changing only the batch command cannot change the meaning of a stored single-file pass. Use distinct jobs when a runner changes behavior outside the recorded arguments and inputs.
+
 ### Sharing a cache across test workers
 
 Use `cached-units --shard 1/2` and `--shard 2/2` to split one job. Give all workers the same commit, job, mode, test set, pin list and shard count. Keep the store protected from the test commands. A worker can finish before another starts. For example, if the first worker passes A and C, their new cache entries must leave B and D with the second worker.
@@ -375,7 +383,7 @@ A proof counts only when an allowed signer in `.lit/allowed_signers` signed it, 
 
 Trust is earned rather than granted by the key. Two things make one machine's word count for less until it has a record:
 
-- **Agreement:** `take --quorum 2` uses a file's record only when at least two different signers report it alike: the same repository inputs with the same contents, the same directories listed, the same missing files and a pass. Timing and the machine itself are left out of the comparison. Signers that report a file differently leave it to run.
+- **Agreement** requires `take --quorum 2` to find at least two different signers reporting the same invocation, the same repository inputs with the same contents, the same directories listed, the same missing files and a pass. Timing and the machine itself are left out of the comparison. Conflicting groups that each reach quorum leave the file to run.
 - **Audits** use the highest of `--audit-rate` and the shares for a file's signers when you run `cached-units --audit-book book.json`. A new signer's share is 100%. Every 20 clean audits halve it, down to 5%. Lit updates each signer once per invocation. If any of that signer's audited files fails, Lit counts every failure and resets the share to 100%. Passes in the same invocation still appear in the receipt. Only later clean runs rebuild the streak. `take --audit-book` skips proofs made before the reset.
 
 For each directory a test listed, `cached-units` records a digest in the unit and the ordered child names in the bundle. Verification checks that the names reproduce the digest before admitting the proof. Agreement compares the child names for each observed directory, including when an older record lists the directory paths as an array. A change to the listing can still require the test to run on the receiving machine.

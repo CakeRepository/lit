@@ -986,6 +986,84 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_cached_unit_invocation_changes_must_run_even_on_a_warm_store(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "second").mkdir(parents=True)
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "a.test").write_text('test "$#" = 1 && test "$1" = "two words"\n')
+            (repo / "second/a.test").write_text("exit 1\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "distinct selectors and working directories")
+            (root / "units").write_text("a.test\n")
+
+            def run(each, *options, store="store", code=0, mode="enforce", audit="0"):
+                proc = lit(root, {}, "cached-units", "--workdir", "repo", "--job", "tests",
+                           "--each", each, "--store", store, "--units-file", "units", "--mode", mode,
+                           "--audit-rate", audit, "--log", "unit.log", "--receipt", "result.json", *options)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                return json.loads((root / "result.json").read_text())
+
+            original = "sh {} 'two words'"
+            self.assertEqual(run(original)["ran"], 1)
+            self.assertEqual(run('sh   {} "two words"')["reused"], 1)
+            self.assertEqual(run(original, "--proof-store", "store", store="fresh")["reused"], 1)
+            audited = run(original, audit="1")
+            self.assertEqual((audited["audited"], audited["ran"], audited["reused"]), (1, 1, 0))
+            for each, opts in [("sh {} two words", []), (original, ["--cwd", "second"]),
+                               ("sh {} another-value", []), ("sh {} 'two words' ''", [])]:
+                with self.subTest(each=each, options=opts):
+                    plan = run(each, *opts, mode="plan")
+                    self.assertEqual(plan["first_reasons"], {"invocation": 1})
+                    self.assertEqual(plan["ran"], 0)
+                    self.assertNotIn("another-value", json.dumps(plan))
+                    for store in ("store", "fresh"):
+                        result = run(each, *opts, "--proof-store", "store", store=store, code=1)
+                        self.assertEqual(result["failed"], ["a.test"])
+                        self.assertEqual((result["ran"], result["reused"]), (1, 0))
+            self.assertEqual(run(original)["reused"], 1)
+            batched = run("sh {} changed", "--batch", "sh {} changed", code=1)
+            self.assertEqual(batched["failed"], ["a.test"])
+            self.assertTrue(batched["batch"]["traced_after"])
+
+    def test_cached_unit_invocation_requires_evidence_for_generated_coverage_positions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "a.test").write_text("exit 0\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "unit coverage arguments")
+
+            def run(each="sh {} {lcov}", mode="plan"):
+                proc = lit(root, {}, "cached-units", "--workdir", "repo", "--job", "tests",
+                           "--each", each, "--store", "store", "--discover", "*.test", "--mode", mode,
+                           "--symbols", "*.ts", "--log", "unit.log", "--receipt", "result.json")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                return json.loads((root / "result.json").read_text())
+
+            self.assertEqual(run(mode="shadow")["ran"], 1)
+            self.assertEqual(run()["reusable"], ["a.test"])
+            record, = (root / "store/tests/units").glob("*.json")
+            original = json.loads(record.read_text())
+            self.assertEqual(original["lcov_slots"], [4])
+            self.assertEqual(run("sh {} --coverage --coverage-reporter=lcov --coverage-dir=literal")["reusable"], [])
+            self.assertEqual(run("sh {}")["reusable"], [])
+            for delta in ({"each": None}, {"cwd": None}, {"command": ["other"]}, {"lcov_slots": [2]},
+                          {"lcov_slots": [4, 4]}, {"lcov_slots": [True]}, {"lcov_slots": [-1]},
+                          {"lcov_slots": [99]}, {"each": {"a.test": ["sh", "a.test", "--coverage",
+                                                                    "--coverage-reporter=lcov", "--other"]}}):
+                with self.subTest(changed=list(delta)):
+                    record.write_text(json.dumps(dict(original, **delta)))
+                    self.assertEqual(run()["first_reasons"], {"invocation": 1})
+            del original["lcov_slots"]
+            record.write_text(json.dumps(original))
+            self.assertEqual(run()["reusable"], [])
+            self.assertEqual(run(mode="enforce")["ran"], 1)
+            self.assertEqual(run()["reusable"], ["a.test"])
+
     def test_cached_units_prediction_is_independent_of_audit_execution(self):
         from concurrent_merge.unit_store import unit_path
 
@@ -1308,6 +1386,34 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(plan["reusable_by_proof"], 1)
             self.assertEqual(plan["reusable"], ["read.test"])
 
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed invocation round trip")
+    def test_signed_quorum_requires_the_same_invocation_despite_matching_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, command = self.signed_workspace(root)
+            (repo / "a.test").write_text("exit 0\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "same observations under different commands")
+            commit = git(repo, "rev-parse", "HEAD")
+            scope = ["--repository", "o/r", "--image", "image"]
+            for who in ("one", "two"):
+                store = "../store-" + who
+                for job, selector in (("same", "one"), ("different", who)):
+                    command("cached-units", "--store", store, "--job", job, "--each", "sh {} " + selector,
+                            "--discover", "*.test", "--mode", "shadow", "--log", "../test.log")
+                archive = "../" + who + ".json.gz"
+                command("proof", "pack", "--store", store, "--job", "same", "--job", "different",
+                        *scope, "--out", archive)
+                command("proof", "sign", archive, "--key", "../" + who)
+                command("proof", "push", archive, "--remote", "origin")
+            command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                    "--signers-at", "HEAD", "--quorum", "2", "--into", "../taken")
+            for job, expected in (("same", ["a.test"]), ("different", [])):
+                command("cached-units", "--store", "../local", "--job", job, "--each", "sh {} one",
+                        "--discover", "*.test", "--mode", "plan", "--proof-store", "../taken",
+                        "--receipt", "../receipt.json")
+                self.assertEqual(json.loads((root / "receipt.json").read_text())["reusable"], expected)
+
     @unittest.skipUnless(shutil.which("ssh-keygen"), "signed coverage round trip")
     def test_quorum_coverage_respects_both_executions_after_a_function_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1328,7 +1434,7 @@ class FootprintRecordingCLI(unittest.TestCase):
                   case "$arg" in --coverage-dir=*) cover=${arg#*=};; *.test) unit=$arg;; esac
                 done
                 cat "$unit" src/lib.ts >/dev/null
-                case "$1-$unit" in one-b.test|two-a.test) a=0; b=1;; *) a=1; b=0;; esac
+                case "$GITHUB_JOB-$unit" in one-b.test|two-a.test) a=0; b=1;; *) a=1; b=0;; esac
                 if [ -n "${cover:-}" ]; then
                   mkdir -p "$cover"
                   printf 'SF:src/lib.ts\\nDA:2,%s\\nDA:5,%s\\nDA:8,0\\nend_of_record\\n' "$a" "$b" > "$cover/lcov.info"
@@ -1340,10 +1446,13 @@ class FootprintRecordingCLI(unittest.TestCase):
             commit = git(repo, "rev-parse", "HEAD")
 
             def units(store, who, mode, *options, code=0):
-                command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
-                        "--each", "sh worker " + who + " {lcov} {}", "--discover", "*.test",
-                        "--symbols", "src/*.ts", "--receipt", "../receipt.json", "--log", "../test.log",
-                        *options, code=code)
+                # Keep one invocation across signers. Simulate the two execution
+                # paths using the run metadata that already differs between jobs.
+                with patch.dict(os.environ, GITHUB_JOB=who):
+                    command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
+                            "--each", "sh worker {lcov} {}", "--discover", "*.test",
+                            "--symbols", "src/*.ts", "--receipt", "../receipt.json", "--log", "../test.log",
+                            *options, code=code)
                 return json.loads((root / "receipt.json").read_text())
 
             scope = ["--repository", "o/r", "--image", "image"]

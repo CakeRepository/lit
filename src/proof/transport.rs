@@ -230,6 +230,10 @@ fn agreement(bundle: &Value, name: &str) -> Result<String> {
     }
     absent.sort_by(|a, b| paths::compare(a, b));
     let reads = object([
+        (
+            "invocation",
+            crate::invocation::recorded(bundle, name).unwrap_or(Value::Null),
+        ),
         ("tracked", inputs("tracked", "tracked")?),
         ("listings", inputs("listings", "listing_children")?),
         (
