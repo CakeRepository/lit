@@ -7,6 +7,58 @@ use super::*;
 use crate::merge::path_changes;
 use guard::{approved, pin};
 
+enum DirectPush {
+    Acknowledged,
+    Observed,
+    Refused(String),
+}
+
+/// Compare the complete advertisement for the edited refs, including deletions.
+/// Keep duplicates and unexpected lines so neither can be mistaken for a match.
+fn reconcile(
+    edits: &[Edit],
+    target: &str,
+    report: &[u8],
+    observed: &str,
+    why: &str,
+) -> Result<DirectPush> {
+    let (_, old, new) = edits
+        .iter()
+        .find(|(r, _, _)| r == target)
+        .ok_or(Error::UncertainPush)?;
+    if old.is_empty() || old == new || new.is_empty() || !observed.ends_with('\n') {
+        return Err(Error::UncertainPush);
+    }
+    let mut rows: Vec<_> = observed.lines().collect();
+    rows.sort_unstable();
+    let matches = |after: bool| {
+        let mut expected = Vec::new();
+        for (name, before, next) in edits {
+            let oid = if after { next } else { before };
+            if !oid.is_empty() {
+                expected.push(format!("{oid}\t{name}"));
+            }
+        }
+        expected.sort_unstable();
+        rows == expected
+    };
+    if matches(true) {
+        return Ok(DirectPush::Observed);
+    }
+    // The old refs alone could be a read before an in-flight update.
+    let spec = format!("\t{new}:{target}\t");
+    let rejected = format!("!{spec}[remote rejected]");
+    let report = String::from_utf8_lossy(report);
+    let mut results = report.lines().filter(|line| line.contains(&spec));
+    if matches(false)
+        && results.next().is_some_and(|l| l.starts_with(&rejected))
+        && results.next().is_none()
+    {
+        return Ok(DirectPush::Refused(refusal(why)));
+    }
+    Err(Error::UncertainPush)
+}
+
 // Ask for queue state on the final wrapper lookup itself. The group can be
 // assigned while we check a waiting source, without any local write or pause.
 const GROUP_QUERY: &str = r#"query GroupGuard($owner:String!,$name:String!,$base:String!,$head:String!){
@@ -47,6 +99,40 @@ pub(super) fn overlap(branch: &str, members: &[Footprint], extra: &[String]) -> 
 }
 
 impl Intake<'_> {
+    /// A lost reply to a direct push could turn into another submission.
+    /// A normal successful push needs no extra network round trip.
+    fn push_direct(&self, edits: &[Edit]) -> Result<DirectPush> {
+        let mut args = self.push_args(edits);
+        args.insert(2, "--porcelain".into());
+        let result = self
+            .repo
+            .output_env(&args, None, &[("LC_ALL", "C")])
+            .map_err(|_| Error::UncertainPush)?;
+        if result.status.success() {
+            return Ok(DirectPush::Acknowledged);
+        }
+        let mut read = vec!["ls-remote", "--refs", "--exit-code", self.url.as_str()];
+        read.extend(edits.iter().map(|(name, _, _)| name.as_str()));
+        let observed = self
+            .repo
+            .bytes(&read, None)
+            .map_err(|_| Error::UncertainPush)?;
+        let outcome = reconcile(
+            edits,
+            &self.target,
+            &result.stdout,
+            std::str::from_utf8(&observed).map_err(|_| Error::UncertainPush)?,
+            &String::from_utf8_lossy(&result.stderr),
+        )?;
+        if matches!(outcome, DirectPush::Observed) {
+            println!(
+                "Direct push unacknowledged. All intended updates on {} observed remotely.",
+                self.src.branch
+            );
+        }
+        Ok(outcome)
+    }
+
     /// The number of `record`'s batch PR while it holds a protected merge-queue group. Reads
     /// only; a record with no batch PR yet, or one that cannot be read, holds none.
     pub(super) fn holds_group(&self, record: &Value) -> Option<u64> {
@@ -356,12 +442,13 @@ impl Intake<'_> {
             let next = self.record(&with(row, "closing", plan)?, lock)?;
             edits.push((self.active.clone(), lock.to_owned(), next));
         }
-        if let Err(e) = self.push(edits) {
-            println!(
-                "#{n} did not land on its own: {branch} refused lit's push: {}",
-                refusal(&e.to_string())
-            );
-            return Ok(false);
+        match self.push_direct(&edits)? {
+            DirectPush::Acknowledged => {}
+            DirectPush::Observed => return Ok(true),
+            DirectPush::Refused(reason) => {
+                println!("#{n} did not land on its own: {branch} refused lit's push: {reason}");
+                return Ok(false);
+            }
         }
         let end = now().ok();
         let ahead = flight
@@ -403,15 +490,15 @@ impl Intake<'_> {
         let landed = split::counted(row, 0, m.len())?;
         let mut edits = self.finish_edits(refs, lock, &landed, m, remaining.to_vec(), &[])?;
         edits.push((self.target.clone(), base.into(), tip.into()));
-        if let Err(e) = self.push(edits) {
-            let why = format!(
-                "{} refused lit's push: {}",
-                self.src.branch,
-                refusal(&e.to_string())
-            );
-            println!("Batch {} goes through the merge queue: {why}", short(row)?);
-            self.change_record(lock, &with(row, "refused", Value::String(why))?)?;
-            return Ok(true);
+        match self.push_direct(&edits)? {
+            DirectPush::Acknowledged => {}
+            DirectPush::Observed => return Ok(true),
+            DirectPush::Refused(reason) => {
+                let why = format!("{} refused lit's push: {reason}", self.src.branch);
+                println!("Batch {} goes through the merge queue: {why}", short(row)?);
+                self.change_record(lock, &with(row, "refused", Value::String(why))?)?;
+                return Ok(true);
+            }
         }
         let end = now().ok();
         log_round(row, end.as_deref(), true);
@@ -456,6 +543,44 @@ mod tests {
     use super::*;
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn reconcile_requires_all_edits_and_a_definite_outcome() {
+        let edits = [
+            ("pin".into(), "head".into(), "".into()),
+            ("active".into(), "lock".into(), "next".into()),
+            ("main".into(), "base".into(), "tip".into()),
+        ];
+        let check =
+            |rows: &str, report: &str| reconcile(&edits, "main", report.as_bytes(), rows, "");
+        let after = "tip\tmain\nnext\tactive\n";
+        let before = "lock\tactive\nbase\tmain\nhead\tpin\n";
+        let refused = "!\ttip:main\t[remote rejected] (protected branch)\n";
+        assert!(matches!(check(after, ""), Ok(DirectPush::Observed)));
+        assert!(matches!(check(before, refused), Ok(DirectPush::Refused(_))));
+        for invalid in [
+            "",
+            after.trim_end(),
+            &format!("{after}head\tpin\n"),
+            &after.repeat(2),
+            "tip\tmain\n",
+            "tip\tmain\nlock\tactive\n",
+            "later\tmain\nnext\tactive\n",
+        ] {
+            assert!(matches!(check(invalid, refused), Err(Error::UncertainPush)));
+        }
+        for uncertain in [
+            "",
+            &refused.repeat(2),
+            "!\ttip:other\t[remote rejected]\n",
+            "!\ttip:main\t[remote failure] (remote failed to report status)\n",
+        ] {
+            assert!(matches!(
+                check(before, uncertain),
+                Err(Error::UncertainPush)
+            ));
+        }
     }
     #[test]
     fn a_refusal_names_what_the_remote_said() {

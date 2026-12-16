@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from concurrent_merge.intake import Intake
+from concurrent_merge.intake import Intake, UncertainPush
 from concurrent_merge.engine import Repo
 from concurrent_merge.intake_audit import attempts, queue_visits, source_latency
 from concurrent_merge.intake_guard import (
@@ -19,6 +19,50 @@ from concurrent_merge.intake_guard import (
 
 
 class IntakeTests(unittest.TestCase):
+    def test_direct_push_requires_the_whole_result_or_a_confirmed_rejection(self):
+        from concurrent_merge.intake import observed_direct_push
+
+        edits = [("pin", "head", ""), ("active", "lock", "next"), ("main", "base", "tip")]
+        after = b"tip\tmain\nnext\tactive\n"
+        before = b"lock\tactive\nbase\tmain\nhead\tpin\n"
+        refused = b"!\ttip:main\t[remote rejected] (protected branch)\n"
+
+        def check(rows, report=b""):
+            return observed_direct_push(edits, "main", report, rows)
+
+        self.assertTrue(check(after))
+        self.assertFalse(check(before, refused))
+        for rows in [b"", after.rstrip(), after + b"head\tpin\n", after * 2, b"tip\tmain\n",
+                     b"tip\tmain\nlock\tactive\n", b"later\tmain\nnext\tactive\n"]:
+            with self.subTest(rows=rows), self.assertRaises(UncertainPush):
+                check(rows, refused)
+        for report in [b"", refused * 2, b"!\ttip:other\t[remote rejected]\n",
+                       b"!\ttip:main\t[remote failure] (remote failed to report status)\n"]:
+            with self.subTest(report=report), self.assertRaises(UncertainPush):
+                check(before, report)
+
+    def test_failed_direct_read_stops_before_another_write(self):
+        repo = Mock()
+        api = Intake("owner/repo", "main", "trusted", repo)
+        repo.run.reset_mock()
+        repo.run.side_effect = [Mock(returncode=1, stdout=b"", stderr=b"connection lost"),
+                                RuntimeError("read failed")]
+        with self.assertRaisesRegex(UncertainPush, "Direct push outcome uncertain"):
+            api.land({}, "lock", dict(base="base", tip="tip", members=[[1, "head"]], remaining=[]))
+        self.assertEqual([call.args[0] for call in repo.run.call_args_list], ["push", "ls-remote"])
+
+    def test_uncertain_parallel_push_stops_the_primary_lane_too(self):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        refs = {api.active: "lock", "refs/heads/lit/parallel/main": "other"}
+        with (patch.object(api, "refs", return_value=refs) as read,
+              patch.object(api, "state", return_value={"tip": "tip"}),
+              patch.object(api, "advance_parallel", side_effect=UncertainPush()),
+              patch.object(api, "advance") as advance):
+            with self.assertRaises(UncertainPush):
+                api.drain(wait=False)
+            read.assert_called_once()
+            advance.assert_not_called()
+
     def test_a_retry_optional_job_or_replaced_group_cannot_trigger_an_early_split(self):
         from concurrent_merge.intake_guard import failed_queue_check
         red = dict(name="suite", isRequired=True, status="COMPLETED", conclusion="FAILURE",

@@ -1347,6 +1347,8 @@ impl Intake<'_> {
                 match self.advance_parallel(&refs, &parallel, other, lock, &row) {
                     Ok(true) => continue,
                     Ok(false) => (),
+                    // The primary may share the very target that moved.
+                    Err(e @ Error::UncertainPush) => return Err(e),
                     Err(e) => {
                         println!("Parallel lane held: {e}");
                         if wait && tip.is_none() && span(&row, "remaining")?.is_empty() {
