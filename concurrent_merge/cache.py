@@ -10,11 +10,14 @@ store can forge its own reuse.
 """
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import random
 import re
+import stat
+import sys
 
 from .engine import Repo, write_json
 from . import footprint
@@ -29,14 +32,53 @@ def job_dir(store, job):
     return Path(store) / job
 
 
-def footprints(directory, command, limit):
+def _counter(directory, command):
+    # argv cannot contain NUL. Preserve argument boundaries even for empty arguments.
+    key = hashlib.sha256(b"\0".join(map(os.fsencode, command))).hexdigest()
+    return directory / "invalidations" / key
+
+
+def _generation(counter):
+    try:
+        info = counter.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        raise ValueError("Invalid job cache counter")
+    return info.st_size
+
+
+def _invalidate(counter):
+    # One atomic append per contradiction. No read-modify-write race, clock
+    # ordering assumption or scan through the history of passing records.
+    counter.parent.mkdir(parents=True, exist_ok=True)
+    with counter.open("ab", buffering=0) as f:
+        if f.write(b"!") != 1:
+            raise OSError("Could not advance job cache counter")
+
+
+def _publish(result, write, *args):
+    try:
+        write(*args)
+    except OSError as exc:
+        if result is None or result["exit_code"] == 0:
+            raise
+        # A cache error must never turn a real failure into a second, untraced run.
+        print(f"lit: {exc}. Retire this cache store before reuse.", file=sys.stderr)
+
+
+def footprints(directory, command, limit, *, generation=None):
+    if generation is None:
+        generation = _generation(_counter(directory, command))
     found = []
     for path in sorted((directory / "footprints").glob("*.json"), reverse=True):
         try:
             manifest = load(path)
         except (ValueError, OSError, json.JSONDecodeError):
             continue
-        if manifest["command"] == list(command) and manifest["exit_code"] == 0:
+        recorded = manifest.get("cache_generation", 0)
+        if (type(recorded) is int and recorded == generation
+                and manifest["command"] == list(command) and manifest["exit_code"] == 0):
             found.append((path, manifest))
         if len(found) >= limit:
             break
@@ -101,23 +143,28 @@ def cached_run(
         footprint.DIGESTS.update(json.loads(digests.read_text(encoding="utf8")))
     except (OSError, ValueError):
         pass
+    result = None
     try:
-        return run_once(
+        result = run_once(
             repo, workdir, commit, directory, command, started, mode, ignore_env,
             allow_network, audit_rate, log, limit, keep, rng,
         )
+        return result
     finally:
         cache = dict(list(footprint.DIGESTS.items())[-200000:])
-        write_json(digests, cache)
+        _publish(result, write_json, digests, cache)
 
 
 def run_once(
     repo, workdir, commit, directory, command, started, mode, ignore_env,
     allow_network, audit_rate, log, limit, keep, rng,
 ):
-    prior_path, prior, checked = match(
-        repo, workdir, commit, footprints(directory, command, limit), allow_network
-    )
+    counter = _counter(directory, command)
+    generation = _generation(counter)
+    candidates = footprints(directory, command, limit, generation=generation)
+    prior_path, prior, checked = match(repo, workdir, commit, candidates, allow_network)
+    if prior is not None and _generation(counter) != generation:
+        prior_path, prior = None, None
     row = dict(
         job=directory.name,
         mode=mode,
@@ -138,6 +185,10 @@ def run_once(
         repo, commit, command, log=log, ignore_env=ignore_env, workdir=workdir
     )
     if manifest["exit_code"] == 0 and not manifest["incomplete"]:
+        # A run already in flight when another worker disproved a prediction
+        # cannot re-establish it, even if its result is published later.
+        if generation:
+            manifest["cache_generation"] = generation
         stamp = started.strftime("%Y%m%dT%H%M%S%fZ")
         write_json(directory / "footprints" / f"{stamp}-{commit[:12]}.json", manifest)
         prune(directory, keep)
@@ -153,7 +204,9 @@ def run_once(
         network=bool(manifest["network"]),
         reads_git_metadata=manifest["reads_git_metadata"],
     )
-    append(directory / "ledger.jsonl", result)
+    if not sound:
+        _publish(result, _invalidate, counter)
+    _publish(result, append, directory / "ledger.jsonl", result)
     return result
 
 

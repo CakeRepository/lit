@@ -50,6 +50,41 @@ fn records(directory: &Path) -> Result<Vec<PathBuf>> {
     out.sort();
     Ok(out)
 }
+
+fn generation(counter: &Path) -> Result<u64> {
+    match fs::symlink_metadata(counter) {
+        Ok(info) if info.is_file() && info.len() > 0 => Ok(info.len()),
+        Ok(_) => Err("Invalid job cache counter".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(files::error(counter, e)),
+    }
+}
+
+/// One atomic append per contradiction, independent of wall time, concurrent
+/// writers and pruning of older passing records.
+fn invalidate(counter: &Path) -> Result<()> {
+    let dir = counter.parent().unwrap();
+    fs::create_dir_all(dir).map_err(|e| files::error(dir, e))?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(counter)
+        .and_then(|mut f| f.write_all(b"!"))
+        .map_err(|e| files::error(counter, e))
+}
+
+/// The normal cache error fallback runs the job untraced. Do not let a
+/// publication error after a known failure replace its verdict with a retry.
+fn published(result: &Value, write: Result<()>) -> Result<()> {
+    if let Err(e) = write {
+        if result.field("exit_code")? == &0u64.into() {
+            return Err(e);
+        }
+        eprintln!("lit: {e}. Retire this cache store before reuse.");
+    }
+    Ok(())
+}
+
 fn audited(rate: f64) -> Result<bool> {
     if !(0.0..1.0).contains(&rate) {
         return Ok(rate >= 1.0);
@@ -95,8 +130,10 @@ impl Job<'_> {
         let digest_file = self.store.join("digests.json");
         digests::load(&digest_file);
         let result = self.run(&repo, &commit, &directory, clock);
-        digests::flush(&digest_file)?;
-        result
+        let flushed = digests::flush(&digest_file);
+        let result = result?;
+        published(&result, flushed)?;
+        Ok(result)
     }
     fn run(
         &self,
@@ -107,6 +144,11 @@ impl Job<'_> {
     ) -> Result<Value> {
         let folder = directory.join("footprints");
         let cmd = array(self.test.iter().map(String::as_str));
+        // Hash the ordered argv bytes separated by NUL, as in the Python cache.
+        let counter = directory
+            .join("invalidations")
+            .join(paths::listing_digest(&self.test)?);
+        let start = generation(&counter)?;
         let mut prior = None;
         let mut checked = 0u64;
         let options = Options {
@@ -122,6 +164,8 @@ impl Job<'_> {
                 || v.get("version") != Some(&1u64.into())
                 || v.get("command") != Some(&cmd)
                 || v.get("exit_code") != Some(&0u64.into())
+                || v.get("cache_generation")
+                    .map_or(start != 0, |g| g != &start.into())
             {
                 continue;
             }
@@ -136,6 +180,9 @@ impl Job<'_> {
             if checked >= 50 {
                 break;
             }
+        }
+        if prior.is_some() && generation(&counter)? != start {
+            prior = None;
         }
         let row = object([
             ("job", self.job.into()),
@@ -172,7 +219,7 @@ impl Job<'_> {
                 return Ok(Value::Object(row));
             }
         }
-        let manifest = Recording::new(
+        let mut manifest = Recording::new(
             repo,
             commit,
             Some(repo.path()),
@@ -181,8 +228,14 @@ impl Job<'_> {
             false,
         )?
         .job(&self.test)?;
-        let code = manifest.field("exit_code")?;
-        if code == &0u64.into() && !manifest.field("incomplete")?.truthy() {
+        let passed = manifest.field("exit_code")? == &0u64.into();
+        if passed && !manifest.field("incomplete")?.truthy() {
+            // A late-finishing pass belongs to the generation in which it began.
+            if let Value::Object(fields) = &mut manifest {
+                if start != 0 {
+                    fields.insert("cache_generation".into(), start.into());
+                }
+            }
             let stamp = format!("{clock:.6}").replace(['-', ':', '.'], "");
             save(
                 &folder.join(format!("{stamp}-{}.json", &commit[..12])),
@@ -202,10 +255,7 @@ impl Job<'_> {
             [
                 ("decision", if audit { "audited" } else { "ran" }.into()),
                 ("predicted_reuse", Value::Bool(prior.is_some())),
-                (
-                    "sound",
-                    Value::Bool(prior.is_none() || code == &0u64.into()),
-                ),
+                ("sound", Value::Bool(prior.is_none() || passed)),
                 ("network", Value::Bool(manifest.field("network")?.truthy())),
             ]
             .map(|(k, v)| (k.into(), v)),
@@ -214,7 +264,10 @@ impl Job<'_> {
             row.insert(field.into(), manifest.field(field)?.clone());
         }
         let result = Value::Object(row);
-        append(&ledger, &result)?;
+        if prior.is_some() && !passed {
+            published(&result, invalidate(&counter))?;
+        }
+        published(&result, append(&ledger, &result))?;
         Ok(result)
     }
 }

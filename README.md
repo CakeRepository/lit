@@ -301,6 +301,14 @@ lit reuse portal.footprint.json --repo batch.git --candidate NEXT_SHA [NEXT_SHA 
 
 A footprint is an observation of one execution under Linux `strace`. It does not confine the job, and a later run can read data the earlier one did not. A prediction alone cannot authorize a protected GitHub status; the required checks still run.
 
+### When a job disproves a cached pass
+
+If a shadow run or an enforce audit fails after `cached-run` predicted success, LIT retires every earlier pass for that job and argument list. Falling back to an older matching pass could repeat the same mistake. The next use must run the command. A fresh complete pass can establish reuse again. A failure on changed inputs that did not match a prediction leaves the other passes alone.
+
+LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command. Each contradiction appends one byte. A pass belongs to the count observed before the job started, so a concurrent pass that finishes late cannot reinstate an earlier result. Existing records start at zero. Keep the counters and footprints together on a trusted local filesystem with atomic append. Use one compatible LIT version across the store and start a fresh store on downgrade or partial restore. Older versions ignore counters.
+
+An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
+
 ### One footprint per test file
 
 A large suite rarely reuses as a whole, because almost every change touches something one of its files reads. `trace-units` keeps a footprint for each test file instead, and `select` lists the files a candidate must run.
