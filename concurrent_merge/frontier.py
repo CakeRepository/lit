@@ -363,15 +363,15 @@ def _certificates(store, job, runner):
     current = Index(directory)
     tables, base = {}, {}
     certs = []
-    for path in current.paths():
+    for record_path in current.paths():
         try:
-            bundle = json.loads(path.read_text(encoding="utf8"))
+            bundle = json.loads(record_path.read_text(encoding="utf8"))
         except (OSError, ValueError):
             continue
         if bundle.get("kind") != "lit-unit-footprints":
             continue
         for name, unit in bundle["units"].items():
-            if not current.allows(name, path) or unit.get("exit_code", 0) != 0 or unit.get("incomplete"):
+            if not current.allows(name, record_path) or unit.get("exit_code", 0) != 0 or unit.get("incomplete"):
                 continue
             ran = unit.get("symbols") or {}
             inputs = {}
