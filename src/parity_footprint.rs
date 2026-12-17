@@ -19,6 +19,7 @@ const PATH_FLAGS: &[&str] = &[
     "--units-file",
     "--pin-file",
     "--audit-book",
+    "--preserve-audits-from",
     "--proof-store",
 ];
 fn resolved(path: &Path) -> Result<PathBuf> {

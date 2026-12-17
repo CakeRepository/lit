@@ -277,12 +277,48 @@ def record_classes(template, names, workdir, output_dir, tracked, content, log, 
     return round(time.monotonic() - started, 1)
 
 
+def _read_record(path):
+    # Bind the exact bytes we parsed, even if the path is replaced during the run.
+    try:
+        raw = path.read_bytes()
+        record = json.loads(raw.decode("utf8"))
+        if isinstance(record, dict) and record.get("version") == RECORD_VERSION:
+            return record, sha256(raw).hexdigest()
+    except (OSError, ValueError):
+        pass
+    return {}, None
+
+
+def _decisions(record, mapped, globals_key, now_types, moved_inputs):
+    old = record.get("classes", {}) if record.get("globals") == globals_key else {}
+    old_types = record.get("types", {})
+    changed_types = {t for t, h in now_types.items() if old_types.get(t) != h}
+    decisions = {}
+    for name, unit in mapped["units"].items():
+        prior = old.get(name)
+        if prior is None:
+            reason = dict(kind="globals" if record.get("classes", {}).get(name) else "new")
+        elif prior["key"] != unit["key"]:
+            reached = [mapped["type_names"][i] for i in unit["types"]]
+            reason = dict(kind="code", types=sorted(t for t in reached if t in changed_types)[:5])
+        else:
+            moved = moved_inputs(prior.get("files", {}))
+            reason = dict(kind="files", files=sorted(moved)[:5]) if moved else dict(kind="reusable")
+        decisions[name] = reason
+    return old, decisions
+
+
 def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce", audit_rate=0.0, log=None,
-                     receipt=None, listing=None, rng=None, jobs=None):
+                     receipt=None, listing=None, rng=None, jobs=None, preserve_audits_from=None):
     if mode not in MODES:
         raise ValueError("mode is enforce, refresh, sweep or plan")
     if "{filter}" not in template:
         raise ValueError("The test command needs {filter} where lit puts --filter and the classes to run")
+    if preserve_audits_from is not None:
+        if mode != "enforce" or not 0 < audit_rate <= 1:
+            raise ValueError("--preserve-audits-from requires enforce mode and 0 < --audit-rate <= 1")
+        if rng is not None:
+            raise ValueError("--preserve-audits-from requires commit-seeded sampling")
     workdir = Path(workdir).resolve()
     tests_dll = Path(tests_dll).resolve()
     output_dir = tests_dll.parent
@@ -293,12 +329,11 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
     started = datetime.now(timezone.utc)
     directory = Path(store) / job
     record_path = directory / "dotnet-record.json"
-    try:
-        record = json.loads(record_path.read_text(encoding="utf8"))
-        if record.get("version") != RECORD_VERSION:
-            record = {}
-    except (OSError, ValueError):
-        record = {}
+    record, record_digest = _read_record(record_path)
+    if preserve_audits_from is not None:
+        previous, parent_digest = _read_record(Path(preserve_audits_from))
+        if not parent_digest or record.get("audit_parent") != dict(job=job, sha256=parent_digest):
+            raise ValueError("Expected the exact previous .NET record for this job")
 
     dll = tool(store, log)
     own, packages = own_assemblies(output_dir, tests_dll)
@@ -310,10 +345,7 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
     globals_key = text_sha(json.dumps(dict(packages=packages, external=external, runtime=runtime_identity()),
                                       sort_keys=True))
 
-    old = record.get("classes", {}) if record.get("globals") == globals_key else {}
-    old_types = record.get("types", {})
     now_types = dict(zip(mapped["type_names"], mapped["type_hashes"]))
-    changed_types = {t for t, h in now_types.items() if old_types.get(t) != h}
     now_inputs = {}
 
     def moved_inputs(files):
@@ -325,20 +357,25 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
                 moved.append(key)
         return moved
 
-    decisions = {}
-    for name, unit in units.items():
-        prior = old.get(name)
-        if prior is None:
-            reason = dict(kind="globals" if record.get("classes", {}).get(name) else "new")
-        elif prior["key"] != unit["key"]:
-            reached = [mapped["type_names"][i] for i in unit["types"]]
-            reason = dict(kind="code", types=sorted(t for t in reached if t in changed_types)[:5])
-        else:
-            moved = moved_inputs(prior.get("files", {}))
-            reason = dict(kind="files", files=sorted(moved)[:5]) if moved else dict(kind="reusable")
-        decisions[name] = reason
+    old, decisions = _decisions(record, mapped, globals_key, now_types, moved_inputs)
     reusable = [n for n, d in decisions.items() if d["kind"] == "reusable"]
     audited = {n for n in reusable if rng() < audit_rate} if mode in ("enforce", "refresh") else set()
+    if preserve_audits_from is not None:
+        # Replay the previous sample from draw zero. A withdrawn audit is already mandatory.
+        _, earlier = _decisions(previous, mapped, globals_key, now_types, moved_inputs)
+        # Every newly covered class needs a passing entry from this refresh.
+        # A carried-over entry cannot change eligibility on an identical build.
+        producer = record.get("commit")
+        gained = sorted(n for n in reusable if earlier[n]["kind"] != "reusable")
+        if (not isinstance(producer, str) or not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", producer)
+                or any(old[n].get("commit") != producer for n in gained)):
+            raise ValueError("Newly reusable .NET classes must come from the current record's commit")
+        draw = random.Random(commit).random
+        prior_audits = {n for n, d in earlier.items() if d["kind"] == "reusable" and draw() < audit_rate}
+        handoff = dict(previous_sha256=parent_digest, current_sha256=record_digest,
+                       producer_commit=producer, newly_reusable=gained,
+                       previous_audits=sorted(prior_audits), current_audits=sorted(audited))
+        audited.update(prior_audits.intersection(reusable))
     if mode == "sweep":
         to_run = sorted(units)
     elif mode == "plan":
@@ -354,9 +391,11 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
     elif to_run:
         classes = {n: e for n, e in old.items() if n in units and n not in to_run and e["key"] == units[n]["key"]}
 
-        def save():
+        def save(final=False):
+            # Checkpoints must never advertise a completed handoff.
+            link = dict(audit_parent=dict(job=job, sha256=record_digest)) if final and record_digest else {}
             write_json(record_path, dict(version=RECORD_VERSION, commit=commit, globals=globals_key,
-                                         classes=classes, types=now_types))
+                                         classes=classes, types=now_types, **link))
 
         def done(name, code, inputs, took):
             nonlocal exit_code
@@ -376,7 +415,7 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
         if any(n in prior_seconds for n in to_run):
             save()
         seconds = record_classes(template, to_run, workdir, output_dir, tracked, content, log, jobs, done, slowest)
-        save()
+        save(final=True)
 
     reasons = {}
     for d in decisions.values():
@@ -391,6 +430,8 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
         dynamic=sorted(n for n, u in units.items() if u.get("dynamic")),
         recorded=len(recorded), failed=sorted(failed),
     )
+    if preserve_audits_from is not None:
+        row["audit_handoff"] = handoff
     if receipt:
         write_json(Path(receipt), row)
     if listing:

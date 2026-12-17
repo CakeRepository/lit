@@ -4,8 +4,10 @@ Builds two tiny projects with the .NET SDK (skipped where there is none). The "t
 FactAttribute, which is all the map looks for, so no package restore is needed."""
 
 from pathlib import Path
+from hashlib import sha256
 import json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
@@ -186,11 +188,13 @@ class Records(unittest.TestCase):
     def test_native_store_parity_and_reuse_after_a_data_change(self):
         from e2e_github import lit
 
-        def run(mode, rate="0", fail=""):
+        def run(mode, rate="0", fail="", previous=None):
             args = ["dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
                     "--tests-dll", "repo/out/Tests.dll", "--run", "python3 runner.py {filter}",
                     "--mode", mode, "--audit-rate", rate, "--jobs", "2", "--log", "test.log",
                     "--receipt", "receipt.json", "--list", "classes.txt"]
+            if previous:
+                args.extend(["--preserve-audits-from", previous])
             env = {"FAKE_FAIL": fail, "DOTNET_NOLOGO": "true", "PYTHONDONTWRITEBYTECODE": "1"}
             pair = lit(self.root, env, "parity", *args)
             self.assertEqual(pair.returncode, 0, pair.stdout + pair.stderr)
@@ -202,7 +206,12 @@ class Records(unittest.TestCase):
 
         self.assertEqual(run("sweep")["recorded"], 5)
         self.assertEqual(run("enforce")["reused"], 5)
+        shutil.copyfile(self.store / "t/dotnet-record.json", self.root / "prior.json")
         self.assertEqual(run("refresh", "1", "Tests.DataTests")["failed"], ["Tests.DataTests"])
+        paired = run("enforce", "1", "Tests.DataTests", "prior.json")
+        self.assertEqual((paired["ran"], paired["audited"], paired["reasons"]["new"]), (5, 4, 1))
+        self.assertIn("Tests.DataTests", paired["audit_handoff"]["previous_audits"])
+        self.assertNotIn("Tests.DataTests", paired["audit_handoff"]["current_audits"])
         self.assertEqual(run("refresh")["run"], ["Tests.DataTests"])
         (self.work / "data/fixture.txt").write_text("changed")
         (self.work / "data/optional.txt").write_text("now present")
@@ -210,8 +219,68 @@ class Records(unittest.TestCase):
         self.assertEqual(run("plan")["reasons"], {"files": 3, "reusable": 2})
         self.assertEqual(run("enforce")["run"], ["Tests.ConfigTests", "Tests.DataTests", "Tests.ShapeTests"])
 
+    def test_preserve_audits_replays_both_samples_on_one_build(self):
+        # Move ConfigTests from the smaller of the first two draws to the larger.
+        # The rate is identical in every selection, regardless of the fixture commit.
+        commit = subprocess.check_output(["git", "-C", self.work, "rev-parse", "HEAD"], text=True).strip()
+        draw = random.Random(commit).random
+        a, b = draw(), draw()
+        rate = max(a, b)
+        prior = self.root / "prior.json"
+        record = self.store / "t/dotnet-record.json"
+
+        def select(previous=None):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out" / "Tests.dll",
+                ["python3", "runner.py", "{filter}"], audit_rate=rate, preserve_audits_from=previous)
+
+        with patch.dict(os.environ, FAKE_FAIL="Tests.AddTests" if a < b else ""):
+            first = self.run_units("sweep")
+        old = select()
+        prior.write_bytes(record.read_bytes())
+        with patch.dict(os.environ, FAKE_FAIL="" if a < b else "Tests.AddTests"):
+            last = self.run_units("sweep")
+        before = record.read_bytes()
+        with patch.dict(os.environ, FAKE_FAIL="Tests.ConfigTests"):
+            current = select()
+            paired = select(prior)
+        earlier_audits = set(old["run"]) - set(first["failed"])
+        current_audits = set(current["run"]) - set(last["failed"])
+        self.assertIn("Tests.ConfigTests", earlier_audits - current_audits)
+        self.assertEqual((current["exit_code"], paired["exit_code"]), (0, 1))
+        self.assertEqual(paired["run"], sorted(set(current["run"]) | earlier_audits))
+        self.assertEqual(paired["reasons"], current["reasons"])
+        self.assertEqual(paired["audited"], paired["ran"] - len(last["failed"]))
+        self.assertEqual(paired["audit_handoff"], dict(
+            previous_sha256=sha256(prior.read_bytes()).hexdigest(), current_sha256=sha256(before).hexdigest(),
+            producer_commit=commit, newly_reusable=first["failed"],
+            previous_audits=sorted(earlier_audits), current_audits=sorted(current_audits)))
+        self.assertEqual(record.read_bytes(), before)
+
+        # Even a semantically identical file with different bytes is not this input.
+        prior.write_bytes(prior.read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "exact previous"):
+            select(prior)
+
+    def test_newly_covered_class_needs_a_pass_from_the_refresh(self):
+        with patch.dict(os.environ, FAKE_FAIL="Tests.DataTests"):
+            self.assertEqual(self.run_units("sweep")["failed"], ["Tests.DataTests"])
+        prior = self.root / "prior.json"
+        record = self.store / "t/dotnet-record.json"
+        prior.write_bytes(record.read_bytes())
+        self.assertEqual(self.run_units("refresh")["recorded"], 1)
+        mixed = json.loads(record.read_bytes())
+        mixed["classes"]["Tests.DataTests"]["commit"] = "a" * 40
+        record.write_text(json.dumps(mixed))
+        with self.assertRaisesRegex(ValueError, "Newly reusable"):
+            dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out" / "Tests.dll",
+                ["python3", "runner.py", "{filter}"], audit_rate=0.02, preserve_audits_from=prior)
+
     def test_interrupted_audit_cannot_restore_a_failed_class(self):
         all_classes = set(self.run_units("sweep")["run"])
+        prior = self.root / "prior.json"
+        prior.write_bytes((self.store / "t/dotnet-record.json").read_bytes())
         selected = set()
 
         def interrupt(template, names, workdir, output_dir, tracked, content, log, jobs, done, slowest):
@@ -228,6 +297,10 @@ class Records(unittest.TestCase):
                 ["python3", "runner.py", "{filter}"], mode="refresh", audit_rate=0.5, rng=draws.__next__)
         plan = self.run_units("plan")
         self.assertEqual(plan["predicted_reusable"], len(all_classes - selected))
+        with self.assertRaisesRegex(ValueError, "exact previous"):
+            dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out" / "Tests.dll",
+                ["python3", "runner.py", "{filter}"], audit_rate=1, preserve_audits_from=prior)
         self.assertEqual(set(self.run_units("enforce")["run"]), selected)
         self.assertEqual(set(self.run_units("refresh")["run"]), selected)
         self.assertEqual(self.run_units("enforce")["ran"], 0)
@@ -305,6 +378,13 @@ class Records(unittest.TestCase):
 
 
 class Inputs(unittest.TestCase):
+    def test_preserving_audits_requires_enforcement_and_a_finite_positive_rate(self):
+        for mode, rate in [("refresh", 1), ("sweep", 1), ("plan", 1), ("enforce", 0),
+                           ("enforce", float("nan")), ("enforce", float("inf")), ("enforce", 1.1)]:
+            with self.subTest(mode=mode, rate=rate), self.assertRaisesRegex(ValueError, "requires enforce"):
+                dotnet_units.run_dotnet_units("store", "job", ".", "test.dll", ["runner", "{filter}"],
+                                              mode=mode, audit_rate=rate, preserve_audits_from="prior.json")
+
     def test_filter_names_whole_classes(self):
         self.assertEqual(dotnet_units.class_filter(["N.B", "N.A"]),
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
