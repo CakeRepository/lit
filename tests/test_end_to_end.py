@@ -1651,6 +1651,28 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(result["failed"], ["other.test"])
             self.assertIn("src/lib.ts", result["failed_reads"]["other.test"]["tracked"])
 
+    def test_retry_receipt_keeps_failures_beyond_the_ledger_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "repo")
+            repo = root / "repo"
+            failed = [f"{i:03}.test" for i in range(201)]
+            for name in failed:
+                (repo / name).write_text("exit 1\n")
+            (repo / "pass.test").write_text("exit 0\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "one more failure than the history sample")
+            result = lit(root, {}, "cached-units", "--workdir", "repo", "--store", "store",
+                         "--job", "suite", "--each", "sh {}", "--discover", "*.test",
+                         "--mode", "enforce", "--log", "run.log", "--receipt", "receipt.json")
+            self.assertEqual(result.returncode, 1, result.stderr)
+            receipt = json.loads((root / "receipt.json").read_text())
+            self.assertEqual(receipt["failed"], failed)
+            self.assertEqual(sorted(receipt["failed_reads"]), failed)
+            self.assertEqual(json.loads(result.stdout)["failed"], len(failed))
+            history = json.loads((root / "store/suite/ledger.jsonl").read_text())
+            self.assertEqual(history["failed"], failed[:200])
+
     def test_bun_batch_does_not_lose_the_second_file_after_a_passing_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

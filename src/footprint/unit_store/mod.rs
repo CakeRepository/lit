@@ -639,6 +639,8 @@ fn execute(config: &Settings) -> Result<Value> {
         result.insert("shard_executed".into(), names(executed));
         result.insert("shard_skipped".into(), names(&skipped));
     }
+    // A retry consumes the full failure set. Only history samples names.
+    result.insert("failed".into(), names(&failed));
     result.insert("reusable".into(), names(predicted));
     result.insert("failed_reads".into(), Value::Object(reads));
     // Files that passed but saved no record, and why: the next run cannot reuse them.

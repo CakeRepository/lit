@@ -537,6 +537,8 @@ def cached_units(
         row.update(shard_run=shard_run, shard_executed=sorted(executed), shard_skipped=skipped)
     return dict(
         row,
+        # A retry consumes the full failure set. Only history samples names.
+        failed=failed,
         reusable=predicted,
         failed_reads=failed_reads,
         unrecorded=unrecorded,
