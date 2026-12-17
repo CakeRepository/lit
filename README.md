@@ -371,6 +371,8 @@ Run every shard with the same LIT version and a shared store that supports atomi
 
 For a coverage check, sum `ran + shard_reused` across all workers and compare with the number of distinct tests discovered. Each worker counts reuse only for the tests it owns in `shard_reused`. The existing `reused` field describes the worker's view of the whole suite and can include records another worker just wrote.
 
+For retries, use the `failed` array in the `cached-units --receipt` file. It contains every unit that failed after tracing, including failures beyond the first 200. The CLI summary counts all failures. The historical `ledger.jsonl` samples at most 200 failed names per entry. Never use that sample as a retry list.
+
 Each `cached-units` receipt estimates the work behind all `predicted_reusable` units, including those selected for audit. In plan mode, enforce mode and sharded shadow runs, `seconds_predicted_reusable` sums their previously recorded durations. A single-worker shadow run uses the current measurements when available because it runs the whole suite. Read this estimate once per suite view. Summing it across workers would count the same units repeatedly. Use `seconds_ran` for work performed on one worker and job timestamps for elapsed time.
 
 Repeated runs with the same assignment inputs keep the original split, even when durations change. A new commit gets a new plan. A damaged plan stops the run. Keep plans in place while workers are active. To recover or rebalance, start all workers together with a fresh store or clear the job's `shards/` directory while idle. Single-worker runs and `--mode plan` do not publish assignments.
