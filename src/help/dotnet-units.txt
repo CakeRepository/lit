@@ -3,8 +3,8 @@ usage: concurrent-merge dotnet-units [-h] --store STORE --job JOB
                                      --run TEMPLATE
                                      [--mode {enforce,refresh,sweep,plan}]
                                      [--jobs JOBS] [--audit-rate AUDIT_RATE]
-                                     [--log LOG] [--receipt RECEIPT]
-                                     [--list LIST]
+                                     [--preserve-audits-from FILE] [--log LOG]
+                                     [--receipt RECEIPT] [--list LIST]
 
 options:
   -h, --help            show this help message and exit
@@ -20,6 +20,9 @@ options:
   --mode {enforce,refresh,sweep,plan}
   --jobs JOBS           classes recorded at once (refresh, sweep)
   --audit-rate AUDIT_RATE
+  --preserve-audits-from FILE
+                        Also run the audits selected by the previous dotnet-
+                        record.json (enforce only)
   --log LOG
   --receipt RECEIPT
   --list LIST           Write the classes that had to run here

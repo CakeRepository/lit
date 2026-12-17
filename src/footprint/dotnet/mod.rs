@@ -52,14 +52,45 @@ fn count(n: usize) -> Value {
     (n as u64).into()
 }
 
+fn read_record(path: &Path) -> Option<(Value, String)> {
+    // Hash the same bytes as the decision, even if the file is replaced later.
+    let raw = fs::read(path).ok()?;
+    let record = paths::parse(&raw).ok()?;
+    (record.get("version") == Some(&2u64.into())).then(|| (record, sha256::hex(&raw)))
+}
+
+fn audit_parent(job: &str, digest: &str) -> Value {
+    object([("job", job.into()), ("sha256", digest.into())])
+}
+
+fn sample(decisions: &Map, commit: &str, rate: f64) -> BTreeSet<String> {
+    let mut rng = Sampler::from_commit(commit);
+    // The IL helper emits class names in .NET ordinal (UTF-16) order.
+    let mut candidates: Vec<_> = decisions
+        .iter()
+        .filter(|(_, d)| d.get("kind") == Some(&"reusable".into()))
+        .map(|(n, _)| n)
+        .collect();
+    candidates.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+    candidates
+        .into_iter()
+        .filter(|_| rng.sample() < rate)
+        .cloned()
+        .collect()
+}
+
 fn decisions(
     program: &map::Program,
-    old: &Map,
     record: &Value,
     inputs: &inputs::Inputs,
-) -> Result<Map> {
+    digests: &mut Map,
+) -> Result<(Map, Map)> {
+    let old = if record.get("globals") == Some(&program.globals) {
+        index(record.get("classes"))?
+    } else {
+        Map::new()
+    };
     let mut reasons = Map::new();
-    let mut digests = Map::new();
     for (name, unit) in &program.units {
         let reason = if let Some(prior) = old.get(name) {
             if prior.field("key")? != unit.field("key")? {
@@ -106,7 +137,7 @@ fn decisions(
         };
         reasons.insert(name.clone(), reason);
     }
-    Ok(reasons)
+    Ok((old, reasons))
 }
 fn duration(v: Option<&Value>) -> f64 {
     match v {
@@ -127,6 +158,7 @@ fn run(argv: &[String]) -> Result<i32> {
             "--mode",
             "--jobs",
             "--audit-rate",
+            "--preserve-audits-from",
             "--log",
             "--receipt",
             "--list",
@@ -171,6 +203,12 @@ fn run(argv: &[String]) -> Result<i32> {
             "argument --audit-rate: invalid float value: '{rate}'"
         ))
     })?;
+    let preserve = a.optional("--preserve-audits-from");
+    if preserve.is_some() && !(mode == "enforce" && rate > 0. && rate <= 1.) {
+        return Err(
+            "--preserve-audits-from requires enforce mode and 0 < --audit-rate <= 1".into(),
+        );
+    }
     let mut log = a
         .optional("--log")
         .map(|p| {
@@ -184,25 +222,68 @@ fn run(argv: &[String]) -> Result<i32> {
     let repo = Repo::new(Path::new(a.optional("--workdir").unwrap_or(".")))?;
     let tests = tests.canonicalize().map_err(|e| files::error(tests, e))?;
     let commit = repo.text(&["rev-parse", "HEAD"], None)?;
-    let mut rng = Sampler::from_commit(&commit);
     let started = cache::iso(cache::now()?);
     let record_path = store::job_dir(store, job)?.join("dotnet-record.json");
-    let record = paths::read(&record_path)
-        .ok()
-        .filter(|v| v.get("version") == Some(&2u64.into()))
-        .unwrap_or(Value::Null);
-    let program = map::load(store, &tests, &mut log)?;
-    let old = if record.get("globals") == Some(&program.globals) {
-        index(record.get("classes"))?
+    let (record, digest) = read_record(&record_path).unwrap_or((Value::Null, String::new()));
+    let previous = if let Some(path) = preserve {
+        let pair = read_record(Path::new(path))
+            .filter(|(_, sha)| record.get("audit_parent") == Some(&audit_parent(job, sha)))
+            .ok_or("Expected the exact previous .NET record for this job")?;
+        Some(pair)
     } else {
-        Map::new()
+        None
     };
+    let program = map::load(store, &tests, &mut log)?;
     let inputs = inputs::Inputs::new(
         &repo,
         tests.parent().ok_or("Missing test output folder")?,
         &program.content,
     )?;
-    let decisions = decisions(&program, &old, &record, &inputs)?;
+    let mut digests = Map::new();
+    let (old, current) = decisions(&program, &record, &inputs, &mut digests)?;
+    let mut audits = if matches!(mode, "enforce" | "refresh") {
+        sample(&current, &commit, rate)
+    } else {
+        BTreeSet::new()
+    };
+    let mut handoff = None;
+    if let Some((prior, parent_digest)) = previous {
+        let (_, earlier) = decisions(&program, &prior, &inputs, &mut digests)?;
+        // Carried-over entries cannot change eligibility on an identical build.
+        let gained: Vec<_> = current
+            .iter()
+            .filter(|(name, decision)| {
+                decision.get("kind") == Some(&"reusable".into())
+                    && earlier[*name].get("kind") != Some(&"reusable".into())
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let producer = record.get("commit");
+        if !producer
+            .and_then(|s| s.string().ok())
+            .is_some_and(crate::snapshot::valid_oid)
+            || gained.iter().any(|n| old[n].get("commit") != producer)
+        {
+            return Err(
+                "Newly reusable .NET classes must come from the current record's commit".into(),
+            );
+        }
+        let prior_audits = sample(&earlier, &commit, rate);
+        handoff = Some(object([
+            ("previous_sha256", Value::String(parent_digest)),
+            ("current_sha256", digest.as_str().into()),
+            ("producer_commit", record.field("commit")?.clone()),
+            ("newly_reusable", names(gained)),
+            ("previous_audits", names(prior_audits.iter().cloned())),
+            ("current_audits", names(audits.iter().cloned())),
+        ]));
+        // A withdrawn audit is already mandatory. Count only rechecked hits as audits.
+        audits.extend(
+            prior_audits
+                .into_iter()
+                .filter(|n| current[n].get("kind") == Some(&"reusable".into())),
+        );
+    }
     let runner = runner::Runner {
         template: &template,
         root: repo.path(),
@@ -210,20 +291,9 @@ fn run(argv: &[String]) -> Result<i32> {
     };
     let mut to_run = Vec::new();
     let mut reusable = 0;
-    // The IL helper emits class names in .NET ordinal (UTF-16) order.
-    let mut candidates: Vec<_> = decisions
-        .iter()
-        .filter(|(_, d)| d.get("kind") == Some(&"reusable".into()))
-        .map(|(n, _)| n)
-        .collect();
-    candidates.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-    let audits: BTreeSet<_> = candidates
-        .into_iter()
-        .filter(|_| matches!(mode, "enforce" | "refresh") && rng.sample() < rate)
-        .collect();
     let mut reasons = BTreeMap::<String, u64>::new();
     let mut why = Map::new();
-    for (name, decision) in &decisions {
+    for (name, decision) in &current {
         let kind = decision.field("kind")?.string()?;
         *reasons.entry(kind.into()).or_default() += 1;
         let reuse = kind == "reusable";
@@ -250,17 +320,19 @@ fn run(argv: &[String]) -> Result<i32> {
                 classes.insert(name, prior);
             }
         }
-        let save_classes = |classes: &Map| {
-            save(
-                &record_path,
-                &object([
-                    ("classes", Value::Object(classes.clone())),
-                    ("commit", commit.as_str().into()),
-                    ("globals", program.globals.clone()),
-                    ("types", Value::Object(program.types.clone())),
-                    ("version", 2u64.into()),
-                ]),
-            )
+        let save_classes = |classes: &Map, complete: bool| {
+            let mut snapshot = Map::from([
+                ("classes".into(), Value::Object(classes.clone())),
+                ("commit".into(), commit.as_str().into()),
+                ("globals".into(), program.globals.clone()),
+                ("types".into(), Value::Object(program.types.clone())),
+                ("version".into(), 2u64.into()),
+            ]);
+            // Checkpoints must never advertise a completed handoff.
+            if complete && !digest.is_empty() {
+                snapshot.insert("audit_parent".into(), audit_parent(job, &digest));
+            }
+            save(&record_path, &Value::Object(snapshot))
         };
         let mut order = to_run.clone();
         let prior = index(record.get("classes"))?;
@@ -271,7 +343,7 @@ fn run(argv: &[String]) -> Result<i32> {
         // A worker can fail and the run can stop before the first checkpoint.
         // Withdraw the selected passes before any worker starts.
         if order.iter().any(|name| prior.contains_key(name)) {
-            save_classes(&classes)?;
+            save_classes(&classes, false)?;
         }
         elapsed = runner.record(&order, jobs, &mut log, |class| {
             if class.status == 0 {
@@ -293,11 +365,11 @@ fn run(argv: &[String]) -> Result<i32> {
                 }
             }
             if recorded % 10 == 0 {
-                save_classes(&classes)?;
+                save_classes(&classes, false)?;
             }
             Ok(())
         })?;
-        save_classes(&classes)?;
+        save_classes(&classes, true)?;
     } else if !to_run.is_empty() {
         (code, elapsed) = runner.run(
             &to_run,
@@ -319,6 +391,9 @@ fn run(argv: &[String]) -> Result<i32> {
     ]);
     if let Some(path) = a.optional("--receipt") {
         let mut row = brief.object()?.clone();
+        if let Some(handoff) = handoff {
+            row.insert("audit_handoff".into(), handoff);
+        }
         row.extend(
             object([
                 ("job", job.into()),

@@ -317,6 +317,21 @@ In `dotnet-units`, a `refresh` withdraws the old passes for selected classes, in
 
 Use a single writer per job in a trusted store with atomic file replacement. Keep the latest `dotnet-record.json` when resuming. Restoring an older snapshot can restore a withdrawn pass. The read-only `enforce` and `plan` modes leave the store's class records unchanged.
 
+### Keep .NET audits when a newer record arrives
+
+A refresh can change which classes a commit samples. For example, adding one reusable class at the start of the list shifts every later random draw by one position. To use updated records while keeping both sets of audits, keep a byte-for-byte copy of the previous job's `dotnet-record.json` outside the checkout. After a trusted refresh, point `--store` at the current store and pass the previous file separately.
+
+```sh
+lit dotnet-units --mode enforce --store "$current" --job agent-tests \
+  --tests-dll out/Tests.dll --run 'dotnet test out/Tests.dll {filter}' \
+  --audit-rate 0.02 --preserve-audits-from "$previous/agent-tests/dotnet-record.json" \
+  --receipt selection.json
+```
+
+LIT evaluates both records on the same build, commit and inputs at the specified rate. It runs all classes required by the current store plus every class either sample picked. A failed or missing class stays mandatory even if its older record passed. Each newly reusable class must have a passing entry from the current record's commit. The receipt's `audit_handoff` lists those classes, the producer commit, both file hashes and both complete samples. `audited` counts distinct rechecked classes that would otherwise have been reused.
+
+Only a final `refresh` or `sweep` write with a previous record includes the job and SHA-256 of its input. Partial checkpoints have no link. The option requires a matching direct predecessor and an audit rate above zero and at most one. Missing or mismatched evidence stops the command. If no update arrived, use the original store normally. A digest links the files but cannot authenticate the writer or prove freshness. Use independently trusted snapshots, keep the build fixed, and never take a store from the code being tested.
+
 ### One footprint per test file
 
 A large suite rarely reuses as a whole, because almost every change touches something one of its files reads. `trace-units` keeps a footprint for each test file instead, and `select` lists the files a candidate must run.

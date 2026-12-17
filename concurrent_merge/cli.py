@@ -1036,6 +1036,8 @@ def main():
     dotnet_units.add_argument("--mode", choices=("enforce", "refresh", "sweep", "plan"), default="enforce")
     dotnet_units.add_argument("--jobs", type=int, help="classes recorded at once (refresh, sweep)")
     dotnet_units.add_argument("--audit-rate", type=float, default=0.0)
+    dotnet_units.add_argument("--preserve-audits-from", type=Path, metavar="FILE",
+                              help="Also run the audits selected by the previous dotnet-record.json (enforce only)")
     dotnet_units.add_argument("--log", type=Path)
     dotnet_units.add_argument("--receipt", type=Path)
     dotnet_units.add_argument("--list", type=Path, help="Write the classes that had to run here")
@@ -1286,7 +1288,7 @@ def main():
                 row = run_dotnet_units(
                     args.store, args.job, args.workdir, args.tests_dll, shlex.split(args.run),
                     mode=args.mode, audit_rate=args.audit_rate, log=log, receipt=args.receipt, listing=args.list,
-                    jobs=args.jobs,
+                    jobs=args.jobs, preserve_audits_from=args.preserve_audits_from,
                 )
             finally:
                 if log:
