@@ -183,7 +183,9 @@ pub(super) fn from_store(
             loaded.extend(untracked.keys().cloned());
         }
         for r in reasons {
-            if r.get("kind") == Some(&"changed".into()) {
+            if r.get("kind") == Some(&"changed".into())
+                && unit.get("symbol_coverage") == Some(&symbols::COVERAGE.into())
+            {
                 let p = r.field("path")?.string()?;
                 if let (Some(ran), Some(entry)) = (
                     unit.get("symbols").and_then(|s| s.get(p)),

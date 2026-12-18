@@ -259,71 +259,60 @@ pub(super) fn digests(t: &Value) -> Result<Value> {
     }
     Ok(Value::Object(out))
 }
-type Hits = BTreeMap<i64, i64>;
-fn lcov(text: &str, cwd: &str) -> BTreeMap<String, Hits> {
+pub(super) const COVERAGE: &str = "inclusive-v1";
+type Hits = BTreeMap<i64, bool>;
+
+// Join aliases before deciding whether a line ran. A partial report cannot
+// establish that any function was unobserved.
+fn lcov(text: &str, cwd: &str, prefix: &str) -> Option<BTreeMap<String, Hits>> {
     let mut files = BTreeMap::new();
     let mut current = None;
     for line in text.lines() {
         if let Some(src) = line.strip_prefix("SF:") {
-            let src = src.trim();
-            let p = if src.starts_with('/') {
-                normal(src)
+            if current.is_some() || src.is_empty() || src.trim() != src {
+                return None;
+            }
+            let path = if src.starts_with('/') {
+                let key = paths::path_key(normal(src).as_bytes());
+                key.strip_prefix(prefix)?.to_owned()
             } else {
-                normal(&format!("{cwd}/{src}"))
+                paths::path_key(normal(&format!("{cwd}/{src}")).as_bytes())
             };
-            current = Some(
-                files
-                    .entry(paths::path_key(p.as_bytes()))
-                    .or_insert_with(Hits::new),
-            );
+            current = Some(files.entry(path).or_insert_with(Hits::new));
         } else if line == "end_of_record" {
-            current = None;
-        } else if let (Some(file), Some(data)) = (current.as_mut(), line.strip_prefix("DA:")) {
+            current.take()?;
+        } else if let Some(data) = line.strip_prefix("DA:") {
             let mut parts = data.split(',');
-            if let (Some(n), Some(hits)) = (
-                parts.next().and_then(|s| s.trim().parse().ok()),
-                parts.next().and_then(|s| s.trim().parse::<i64>().ok()),
-            ) {
-                let sum = file.entry(n).or_default();
-                *sum = sum.saturating_add(hits);
+            let mut number = || {
+                let s = parts.next()?;
+                if s.len() > 19 || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                s.parse::<i64>().ok()
+            };
+            let n = number()?;
+            if n == 0 {
+                return None;
             }
+            *current.as_mut()?.entry(n).or_default() |= number()? > 0;
         }
     }
-    files
+    current.is_none().then_some(files)
 }
-fn executed(t: &Value, hits: &Hits) -> Result<Value> {
-    let symbols = t.field("symbols")?.object()?;
-    let range = |s: &Value| -> Result<(i64, i64)> {
-        Ok((
-            s.field("start")?.number()? as i64,
-            s.field("end")?.number()? as i64,
-        ))
-    };
-    let mut ran = BTreeSet::from([String::new()]);
-    for (name, s) in symbols.iter().filter(|(n, _)| !n.is_empty()) {
-        let (start, end) = range(s)?;
-        let prefix = format!("{name}/");
-        let nested = symbols
-            .iter()
-            .filter(|(n, _)| n.strip_prefix(&prefix).is_some_and(|s| !s.contains('/')))
-            .map(|(_, s)| range(s))
-            .collect::<Result<Vec<_>>>()?;
-        let mut interior = false;
-        let mut observed = false;
-        let mut any = false;
-        for (&line, &hits) in hits.range(start..=end) {
-            any |= hits != 0;
-            if line > start && line < end && !nested.iter().any(|(a, b)| (*a..=*b).contains(&line))
-            {
-                interior = true;
-                observed |= hits != 0;
-            }
-        }
-        if if interior { observed } else { any } {
-            ran.insert(name.clone());
+
+fn dependencies(t: &Value, hits: &Hits) -> Result<Value> {
+    let mut required = BTreeSet::from([String::new()]);
+    for (name, span) in t.field("symbols")?.object()? {
+        let start = span.field("start")?.number()? as i64;
+        let end = span.field("end")?.number()? as i64;
+        // LCOV has no columns. A hit on a shared line can belong to any
+        // enclosing function, including one returning on its first line.
+        let mut lines = hits.range(start..=end);
+        if lines.next().is_none_or(|(_, hit)| *hit) || lines.any(|(_, hit)| *hit) {
+            required.insert(name.clone());
         }
     }
-    Ok(arr(ran))
+    Ok(arr(required))
 }
 pub fn records(
     root: &Path,
@@ -357,16 +346,19 @@ pub fn records(
         if !report.is_file() {
             continue;
         }
-        let data = std::fs::read(report).map_err(|e| e.to_string())?;
-        let hits = lcov(&String::from_utf8_lossy(&data), cwd)
-            .into_iter()
-            .map(|(path, hits)| (path.strip_prefix(&prefix).unwrap_or(&path).to_owned(), hits))
-            .collect::<BTreeMap<_, _>>();
+        let Ok(data) = std::fs::read_to_string(report) else {
+            continue;
+        };
+        let Some(hits) = lcov(&data, cwd, &prefix) else {
+            continue;
+        };
         let mut symbols = Map::new();
         for path in strings(unit.field("tracked")?)? {
             if needed.contains(path) {
                 if let (Some(lines), Some(t)) = (hits.get(path), tables.table(root, path)) {
-                    symbols.insert(path.into(), executed(t, lines)?);
+                    if !lines.is_empty() {
+                        symbols.insert(path.into(), dependencies(t, lines)?);
+                    }
                 }
             }
         }
@@ -395,7 +387,56 @@ pub fn records(
     for (n, s) in kept {
         if let Some(Value::Object(u)) = units.get_mut(&n) {
             u.insert("symbols".into(), s);
+            u.insert("symbol_coverage".into(), COVERAGE.into());
         }
     }
     Ok(versions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_boundaries_and_missing_lines_stay_dependencies() {
+        let table = paths::parse(
+            br#"{"symbols":{
+            "p":{"start":1,"end":8},"p/a":{"start":2,"end":4},
+            "p/b":{"start":4,"end":6},"missing":{"start":10,"end":12},
+            "cold":{"start":14,"end":16}}}"#,
+        )
+        .unwrap();
+        let hits = Hits::from([
+            (1, false),
+            (3, false),
+            (4, true),
+            (5, false),
+            (7, false),
+            (15, false),
+        ]);
+        assert_eq!(
+            dependencies(&table, &hits).unwrap(),
+            paths::parse(br#"["","missing","p","p/a","p/b"]"#).unwrap()
+        );
+    }
+
+    #[test]
+    fn lcov_combines_aliases_and_rejects_incomplete_reports() {
+        let a = "SF:../lib.ts\nDA:1,1,checksum\nend_of_record\n";
+        let b = "SF:/repo/lib.ts\nDA:1,0\nDA:2,1\nend_of_record\n";
+        for text in [format!("{a}{b}"), format!("{b}{a}")] {
+            let files = lcov(&text, "web", "repo/").unwrap();
+            assert_eq!(files["lib.ts"], Hits::from([(1, true), (2, true)]));
+        }
+        for suffix in [
+            "SF:lib.ts\nDA:1,1\n",
+            "DA:1,0\n",
+            "SF:a\nSF:b\nend_of_record\n",
+            "SF:a\nDA:0,1\nend_of_record\n",
+            "SF:a\nDA:2,-1\nend_of_record\n",
+            "SF:a\nDA:2,9223372036854775808\nend_of_record\n",
+        ] {
+            assert!(lcov(&format!("{a}{suffix}"), "web", "repo/").is_none());
+        }
+    }
 }

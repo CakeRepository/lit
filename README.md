@@ -429,6 +429,10 @@ Trust is earned rather than granted by the key. Two things make one machine's wo
 
 For each directory a test listed, `cached-units` records a digest in the unit and the ordered child names in the bundle. Verification checks that the names reproduce the digest before admitting the proof. Agreement compares the child names for each observed directory, including when an older record lists the directory paths as an array. A change to the listing can still require the test to run on the receiving machine.
 
+With `cached-units --symbols`, a covered line can belong to several functions. For example, `function check(ok) { if (ok) return 1` can finish before any interior line runs. LIT keeps every function whose span includes a hit, including its first and last lines. A function with no instrumented lines also stays a dependency. A report with an unfinished record or invalid line count leaves the whole-file check in place.
+
+New records identify this rule with `symbol_coverage: inclusive-v1` on each test. Older records still work for unchanged files. After a file changes, its older records need a passing trace before function-level reuse resumes. For shared proofs, update writers, importers and readers together. A mixture of coverage formats requires the whole-file check.
+
 Two passing executions can read the same file and exercise different functions. For each agreed test, `proof take` keeps the functions observed by **any** contributing record on a path covered by **every** record. If one run used `left` and another used `right`, changing either function requires a rerun. Editing a third, unused function can still allow reuse. Missing coverage or a missing table leaves the whole-file check in place for that path. Conflicting tables for the same blob in a job disable function-level reuse for that blob. These rules apply to the imported store. The original signed archives stay unchanged.
 
 When several units use function tables from the same signed job, `proof take` writes that collection once, at the last selected unit from that job. Each file still needs its own agreement. A job with no selected units contributes no tables.

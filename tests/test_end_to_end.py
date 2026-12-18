@@ -1579,6 +1579,48 @@ class FootprintRecordingCLI(unittest.TestCase):
                     self.assertIsNotNone(signers["shared"]["reset"])
                     self.assertEqual(signers["independent"], dict(clean=1, failed=0, reset=None))
 
+    def test_unit_cache_return_before_the_first_interior_line(self):
+        # Use the lines reported by Bun for check(true). Exercise the CLI
+        # even on workers that don't have a JavaScript runtime installed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            source = repo / "lib.ts"
+            original = ("export function check(ok: boolean) { if (ok) return 1\n  return 0\n}\n"
+                        "export function cold() {\n  return 2\n}\n")
+            source.write_text(original)
+            (repo / "a.test").write_text(textwrap.dedent("""\
+                set -eu
+                for arg in "$@"; do
+                  case "$arg" in --coverage-dir=*) cover=${arg#*=};; esac
+                done
+                mkdir -p "$cover"
+                printf 'SF:lib.ts\\nDA:1,1\\nDA:2,0\\nDA:4,0\\nDA:5,0\\nend_of_record\\n' > "$cover/lcov.info"
+                grep -q 'if (ok) return 1' lib.ts
+                """))
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "hit on declaration")
+            (root / "units").write_text("a.test\n")
+
+            def run(mode, code=0):
+                proc = lit(root, {}, "cached-units", "--workdir", "repo", "--job", "tests",
+                           "--each", "sh {} {lcov}", "--store", "store", "--units-file", "units",
+                           "--symbols", "*.ts", "--mode", mode, "--audit-rate", "0",
+                           "--log", "run.log", "--receipt", "receipt.json")
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                return json.loads((root / "receipt.json").read_text())
+
+            self.assertEqual(run("shadow")["ran"], 1)
+            source.write_text(original.replace("return 2", "return 3"))
+            git(repo, "commit", "-qam", "cold function")
+            self.assertEqual(run("plan")["reusable"], ["a.test"])
+            source.write_text(original.replace("return 1", "return 7"))
+            git(repo, "commit", "-qam", "change opening line")
+            self.assertEqual(run("plan")["reusable"], [])
+            self.assertEqual(run("enforce", code=1)["failed"], ["a.test"])
+
     def test_unit_cache_function_coverage_shards_batch_and_signed_audits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

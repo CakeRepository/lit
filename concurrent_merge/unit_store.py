@@ -25,7 +25,7 @@ import time
 from .engine import Repo, write_json
 from .proof_index import Index, generation, invalidate, unit_path
 from .shards import allocation, shard_of, validate_run
-from . import footprint
+from . import footprint, line_coverage
 from . import symbols as symbol_tables
 from .footprint import (
     Listings,
@@ -200,10 +200,12 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         reasons += environment_changes(bundle, env, ignore_env)
         if sorted(bundle.get("scratch") or ()) != sorted(scratch):
             reasons.append(dict(kind="scratch", before=bundle.get("scratch") or [], now=sorted(scratch)))
+        # Never infer inclusive coverage from a newer blob table in a shared store.
+        unit = bundle["units"][name]
         kept[name] = {
             path: (bundle["tracked"][path][1], ran)
-            for path, ran in (bundle["units"][name].get("symbols") or {}).items()
-            if path in bundle["tracked"]
+            for path, ran in (unit.get("symbols") or {}).items()
+            if unit.get("symbol_coverage") == line_coverage.FORMAT and path in bundle["tracked"]
         }
         loaded[name] = set(bundle["tracked"]) | set(bundle.get("untracked") or ())
         decisions[name] = dict(
@@ -437,11 +439,12 @@ def cached_units(
         if slots:
             bundle["lcov_slots"] = slots
         if symbols and ran:
-            records, tables = symbol_tables.unit_records(
+            records, tables = line_coverage.unit_records(
                 workdir, cwd, ran, coverage, symbols, bundle["tracked"]
             )
             for name, kept in records.items():
                 ran[name]["symbols"] = kept
+                ran[name]["symbol_coverage"] = line_coverage.FORMAT
             for oid, table in tables.items():
                 if not symbols_path(directory, oid).exists():
                     write_json(symbols_path(directory, oid), table)
