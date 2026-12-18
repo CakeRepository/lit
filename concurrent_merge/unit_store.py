@@ -205,7 +205,8 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         kept[name] = {
             path: (bundle["tracked"][path][1], ran)
             for path, ran in (unit.get("symbols") or {}).items()
-            if unit.get("symbol_coverage") == line_coverage.FORMAT and path in bundle["tracked"]
+            if unit.get("symbol_coverage") == line_coverage.FORMAT
+            and "" in ran and line_coverage.BINDINGS in ran and path in bundle["tracked"]
         }
         loaded[name] = set(bundle["tracked"]) | set(bundle.get("untracked") or ())
         decisions[name] = dict(
@@ -221,6 +222,7 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
     })
     current = symbol_tables.declarations(workdir, wanted) if wanted else {}
     parsed = dict(current)
+    current = {p: line_coverage.with_bindings(t) for p, t in current.items()}
     exists = lambda path: (entries.get(path) or (None, None))[1] == "blob"
     versions = {}
     for name, d in decisions.items():
@@ -232,7 +234,9 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
             if record and record[0] not in versions:
                 versions[record[0]] = stored_symbols(directory, record[0])
             modules = symbol_tables.Modules(workdir, exists, loaded[name], parsed).ask(r["path"]) if record else None
-            if record and symbol_tables.unaffected(versions[record[0]], record[1], current.get(r["path"]), modules):
+            previous = versions[record[0]] if record else None
+            if (previous and all(name in previous for name in record[1])
+                    and symbol_tables.unaffected(previous, record[1], current.get(r["path"]), modules)):
                 d.setdefault("unchanged_functions", []).append(r["path"])
                 continue
             reasons.append(r)

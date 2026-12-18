@@ -6,12 +6,42 @@ ambiguity in the test record. The caller must stamp the unit, not the shared
 blob table, because two runs of the same file can use different collectors.
 """
 from bisect import bisect_left, bisect_right
+from hashlib import sha256
 from pathlib import Path
 import posixpath
 
 from . import symbols
 
-FORMAT = "inclusive-v1"
+# Like " imports", this key cannot be the name of a JS declaration. Keep
+# it separate from the code digests so shadow and proof readers see the
+# dependency even if no body of the module ran.
+BINDINGS = " bindings"
+FORMAT = "bindings-v2"
+
+
+def binding_digest(table):
+    """Hash the two ordered sets with unambiguous UTF-8 byte lengths."""
+    digest = sha256()
+    for names in (table["symbols"], table["exports"]):
+        for name in sorted(names):
+            raw = name.encode("utf8")
+            digest.update(len(raw).to_bytes(8, "big"))
+            digest.update(raw)
+        digest.update(b"\xff")
+    digest.update(bytes([table["star"]]))
+    return digest.hexdigest()
+
+
+def digests(table):
+    return {**symbols.digests(table), BINDINGS: binding_digest(table)}
+
+
+def with_bindings(table):
+    """Add the mandatory dependency when comparing a changed file."""
+    if not table or table["star"]:
+        return None
+    stamp = {"digest": binding_digest(table)}
+    return {**table, "symbols": {**table["symbols"], BINDINGS: stamp}}
 
 
 def dependencies(table, hits):
@@ -74,10 +104,10 @@ def unit_records(workdir, cwd, units, coverage, patterns, tracked):
         except (OSError, UnicodeError):
             continue
         kept = {
-            p: dependencies(tables[p], hits[p]) for p in unit["tracked"]
-            if tables.get(p) and hits.get(p)
+            p: sorted([BINDINGS, *dependencies(tables[p], hits[p])]) for p in unit["tracked"]
+            if tables.get(p) and not tables[p]["star"] and hits.get(p)
         }
         if kept:
             out[name] = kept
-    versions = {tracked[p][1]: symbols.digests(t) for p, t in tables.items() if t and p in tracked}
+    versions = {tracked[p][1]: digests(t) for p, t in tables.items() if t and p in tracked}
     return out, versions

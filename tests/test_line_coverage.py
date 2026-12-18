@@ -1,4 +1,5 @@
 """A callable can return before its first interior line runs."""
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,24 @@ from concurrent_merge.unit_store import cached_units
 
 
 class BoundaryTests(unittest.TestCase):
+    def run_unit(self, repo, store, name, mode, code=0):
+        root = repo.parent
+        template = ["bun", "test", "{lcov}", "./{}"]
+        if not os.environ.get("LIT_BIN"):
+            result = cached_units(repo, "test", store, template, names=[name], allow_network=True,
+                                  mode=mode, symbols=["*.ts"], audit_rate=0, log=str(root / "run.log"))
+            self.assertEqual(result["exit_code"], code)
+            return result
+        receipt = root / "result.json"
+        done = subprocess.run(
+            [os.environ["LIT_BIN"], "cached-units", "--store", str(store), "--job", "test",
+             "--each", " ".join(template), "--discover", "*.test.ts", "--mode", mode,
+             "--symbols", "*.ts", "--allow-network", "--audit-rate", "0",
+             "--receipt", str(receipt), "--log", str(root / "run.log")],
+            cwd=repo, capture_output=True, text=True)
+        self.assertEqual(done.returncode, code, done.stdout + done.stderr)
+        return json.loads(receipt.read_text())
+
     def test_shared_boundaries_and_missing_lines_stay_dependencies(self):
         spans = {"outer": (1, 8), "outer/return": (2, 4), "outer/throw": (4, 6),
                  "absent": (10, 12), "cold": (14, 16)}
@@ -19,6 +38,50 @@ class BoundaryTests(unittest.TestCase):
         hits = {1: 0, 3: 0, 4: 1, 5: 0, 7: 0, 15: 0}
         self.assertEqual(line_coverage.dependencies(table, hits),
                          ["", "absent", "outer", "outer/return", "outer/throw"])
+
+    @unittest.skipUnless(shutil.which("strace") and shutil.which("bun"), "needs strace and Bun")
+    def test_unchanged_call_can_resolve_to_a_new_function(self):
+        if int(Path("/proc/self/status").read_text().split("TracerPid:")[1].split()[0]):
+            self.skipTest("needs no outer tracer")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@localhost", *args],
+                               cwd=repo, capture_output=True, check=True)
+
+            git("init", "-q", "-b", "main")
+            source = repo / "lib.ts"
+            original = ("function rate(n: number) {\n  return n + 1\n}\n"
+                        "export function total() {\n  return rate(8)\n}\n"
+                        "export function cold() {\n  return 0\n}\n")
+            source.write_text(original)
+            name = "check.test.ts"
+            (repo / name).write_text(
+                'import {test, expect} from "bun:test"\nimport * as api from "./lib"\n'
+                'test("total", () => expect(api.total()).toBe(9))\n'
+                'test("names", () => expect(Object.keys(api).sort()).toEqual(["cold", "total"]))\n')
+            git("add", ".")
+            git("commit", "-qm", "original")
+            store = root / "store"
+            run = partial(self.run_unit, repo, store, name)
+
+            self.assertEqual(run("shadow")["failed"], [])
+            cases = {
+                "added": original + "export function extra() {\n  return 2\n}\n",
+                "removed": original[:original.index("export function cold")],
+                "hidden": original.replace("export function cold", "function cold"),
+                "captured": original.replace("  return rate(8)",
+                                             "  function rate(n: number) {\n    return n + 2\n  }\n  return rate(8)"),
+            }
+            for label, text in cases.items():
+                with self.subTest(label=label):
+                    source.write_text(text)
+                    git("commit", "-qam", label)
+                    self.assertEqual(run("plan")["reusable"], [])
+            self.assertEqual(run("enforce", code=1)["failed"], [name])
 
     def test_lcov_aliases_accumulate_and_partial_input_defers_to_whole_file(self):
         def read(text):
@@ -34,6 +97,15 @@ class BoundaryTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(read(first + bad), {})
 
+    def test_binding_digest_matches_rust_for_unicode_and_nested_names(self):
+        table = dict(symbols={"": {}, "cost": {}, "a/b": {}, "café": {}},
+                     exports=["cost", "café"], star=False)
+        expected = "3d1bc00bc6e80060c32db52fdfdfc11d04387b9d256f2e4e3758dd097f73d11b"
+        self.assertEqual(line_coverage.binding_digest(table), expected)
+        self.assertEqual(line_coverage.binding_digest(dict(table, exports=["café", "cost"])), expected)
+        self.assertNotEqual(line_coverage.binding_digest(dict(table, exports=["cost"])), expected)
+        self.assertIsNone(line_coverage.with_bindings(dict(table, star=True)))
+
     def test_quorum_cannot_upgrade_an_older_observation(self):
         def read(version):
             unit = {"symbols": {"lib.ts": [""]}}
@@ -43,7 +115,7 @@ class BoundaryTests(unittest.TestCase):
                                    "test", {"1": {"": "digest"}})
 
         new = line_coverage.FORMAT
-        for a, b in ((new, None), (None, new), (new, "unknown")):
+        for a, b in ((new, None), (None, new), (new, "unknown"), (new, "inclusive-v1")):
             kept = read(a)
             self.assertIn("lib.ts", kept)
             proof._combine_coverage(kept, read(b))
@@ -74,23 +146,7 @@ class BoundaryTests(unittest.TestCase):
             git("add", ".")
             git("commit", "-qm", "original")
             store = root / "store"
-            template = ["bun", "test", "{lcov}", "./{}"]
-
-            def run(mode, code=0):
-                if not os.environ.get("LIT_BIN"):
-                    result = cached_units(repo, "test", store, template, names=[name], allow_network=True,
-                                          mode=mode, symbols=["*.ts"], audit_rate=0, log=str(root / "run.log"))
-                    self.assertEqual(result["exit_code"], code)
-                    return result
-                receipt = root / "result.json"
-                done = subprocess.run(
-                    [os.environ["LIT_BIN"], "cached-units", "--store", str(store), "--job", "test",
-                     "--each", " ".join(template), "--discover", "*.test.ts", "--mode", mode,
-                     "--symbols", "*.ts", "--allow-network", "--audit-rate", "0",
-                     "--receipt", str(receipt), "--log", str(root / "run.log")],
-                    cwd=repo, capture_output=True, text=True)
-                self.assertEqual(done.returncode, code, done.stdout + done.stderr)
-                return json.loads(receipt.read_text())
+            run = partial(self.run_unit, repo, store, name)
 
             self.assertEqual(run("shadow")["ran"], 1)
             source.write_text(original.replace("return 5", "return 6"))
@@ -98,6 +154,17 @@ class BoundaryTests(unittest.TestCase):
             self.assertEqual(run("plan")["reusable"], [name])
             record = proof.unit_path(store / "test", name)
             saved = record.read_bytes()
+            # A new blob table alone cannot promote a legacy observation.
+            for mode in ("old-collector", "missing-binding"):
+                older = json.loads(saved)
+                unit = older["units"][name]
+                if mode == "old-collector":
+                    unit["symbol_coverage"] = "inclusive-v1"
+                else:
+                    unit["symbols"]["lib.ts"].remove(line_coverage.BINDINGS)
+                record.write_text(json.dumps(older))
+                self.assertEqual(run("plan")["reusable"], [], mode)
+            record.write_bytes(saved)
             source.write_text(original.replace("return 1", "return 7"))
             git("commit", "-qam", "observed opening line")
             self.assertEqual(run("plan")["reusable"], [])
