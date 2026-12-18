@@ -10,8 +10,9 @@ could have reached (line_coverage.py).
 
 A later version of the file still lets the test be skipped when no symbol that
 ran in the test (the file's top-level code always counts as run) changed or
-was removed. Added functions never block a skip: an unchanged test can only
-reach new code through code that did change. A file that cannot be read with
+was removed, and its declarations and exports still match. A new local
+function can capture an unchanged call. The coverage collector supplies a
+mandatory binding digest for this check. A file that cannot be read with
 certainty, or that has no coverage for the test, falls back to the whole-file
 rule.
 
@@ -132,7 +133,9 @@ def _bindings(imports):
 
 
 def unaffected(recorded, ran, current, modules=None):
-    """True when a unit that ran only `ran` of the version digested in `recorded` cannot see `current`.
+    """Compare the supplied symbol dependencies, including the file's own code.
+
+    For cached units, line_coverage supplies the binding dependency too.
 
     modules(source, kind, names) answers for a source the file starts loading
     (kind "added", with the names now imported from it) or stops loading

@@ -42,7 +42,7 @@ from pathlib import PurePosixPath
 
 from . import js_symbols
 from .frontier import from_store, runner_inputs
-from .symbols import digests
+from .line_coverage import digests
 
 UNREADABLE = "unreadable:"  # prefix of a digest no certificate holds
 MERGED = "merged:"

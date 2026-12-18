@@ -1526,6 +1526,11 @@ class FootprintRecordingCLI(unittest.TestCase):
             command("proof", "take", "--remote", "origin", *scope, "--commit", commit,
                     "--signers-at", "HEAD", "--quorum", "2", "--into", "../taken")
             proof = ["--proof-store", "../taken", "--audit-book", "../book.json"]
+            # The quorum never called unused(), but every signer observed
+            # its presence in the export namespace.
+            source.write_text(initial.replace("export function unused", "function unused"))
+            git(repo, "commit", "-qam", "hide an uncalled export")
+            self.assertEqual(units("../local", "one", "plan", *proof)["reusable"], [])
             for edit, expected in ((3, ["a.test", "b.test", "same.test"]), (1, []), (2, ["same.test"])):
                 source.write_text(initial.replace(f"return {edit}", f"return -{edit}"))
                 git(repo, "commit", "-qam", f"change function {edit}")

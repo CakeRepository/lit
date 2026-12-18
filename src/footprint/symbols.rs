@@ -16,6 +16,7 @@ use std::{
 };
 type Map = BTreeMap<String, Value>;
 const IMPORTS: &str = " imports";
+const BINDINGS: &str = " bindings";
 const EXT: &[&str] = &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 fn textset(v: &Value) -> Result<BTreeSet<String>> {
     Ok(strings(v)?.into_iter().map(str::to_owned).collect())
@@ -97,7 +98,13 @@ impl Tables {
                 let bytes = fs::read(root.join(workspace::path(path).ok()?)).ok()?;
                 let suffix = &path[path.rfind('.')?..];
                 let v = readers::symbols::table(&bytes, suffix)?;
-                paths::parse(json::pretty(&v).as_bytes()).ok()
+                let mut table = paths::parse(json::pretty(&v).as_bytes()).ok()?;
+                let stamp = binding_digest(&table).ok()?;
+                let Value::Object(fields) = &mut table else {
+                    return None;
+                };
+                fields.insert(BINDINGS.into(), stamp);
+                Some(table)
             })
             .as_ref()
     }
@@ -165,9 +172,17 @@ impl Tables {
         let symbols = current.field("symbols")?.object()?;
         let before = recorded.get(IMPORTS);
         let mut ran = textset(ran)?;
-        ran.insert(String::new());
+        if !ran.remove(BINDINGS)
+            || !ran.contains("")
+            || current.field("star")?.truthy()
+            || recorded.get(BINDINGS) != Some(current.field(BINDINGS)?)
+        {
+            return Ok(false);
+        }
         for n in &ran {
-            let Some(old) = recorded.get(n) else { continue };
+            let Some(old) = recorded.get(n) else {
+                return Ok(false);
+            };
             let now = if n.is_empty() && before.is_none() {
                 current
                     .get("legacy")
@@ -247,6 +262,25 @@ fn bindings(t: &Value) -> Result<Map> {
         .map(|(k, v)| Ok((k.clone(), v.field("bindings")?.clone())))
         .collect()
 }
+// Named declarations can capture existing calls, and module consumers can
+// observe export names without invoking their implementations. Match the
+// length-prefixed UTF-8 representation in line_coverage.py.
+fn binding_digest(t: &Value) -> Result<Value> {
+    let mut digest = crate::sha256::Sha256::new();
+    let symbols = t.field("symbols")?.object()?;
+    let mut exports = strings(t.field("exports")?)?;
+    exports.sort_unstable();
+    let names = symbols.keys().map(String::as_str).collect::<Vec<_>>();
+    for group in [names, exports] {
+        for name in group {
+            digest.update(&(name.len() as u64).to_be_bytes());
+            digest.update(name.as_bytes());
+        }
+        digest.update(&[0xff]);
+    }
+    digest.update(&[u8::from(t.field("star")?.truthy())]);
+    Ok(Value::String(digest.hex()))
+}
 pub(super) fn digests(t: &Value) -> Result<Value> {
     let mut out: Map = t
         .field("symbols")?
@@ -257,9 +291,10 @@ pub(super) fn digests(t: &Value) -> Result<Value> {
     if t.get("imports").is_some() {
         out.insert(IMPORTS.into(), Value::Object(bindings(t)?));
     }
+    out.insert(BINDINGS.into(), binding_digest(t)?);
     Ok(Value::Object(out))
 }
-pub(super) const COVERAGE: &str = "inclusive-v1";
+pub(super) const COVERAGE: &str = "bindings-v2";
 type Hits = BTreeMap<i64, bool>;
 
 // Join aliases before deciding whether a line ran. A partial report cannot
@@ -356,8 +391,10 @@ pub fn records(
         for path in strings(unit.field("tracked")?)? {
             if needed.contains(path) {
                 if let (Some(lines), Some(t)) = (hits.get(path), tables.table(root, path)) {
-                    if !lines.is_empty() {
-                        symbols.insert(path.into(), dependencies(t, lines)?);
+                    if !lines.is_empty() && !t.field("star")?.truthy() {
+                        let mut required = textset(&dependencies(t, lines)?)?;
+                        required.insert(BINDINGS.into());
+                        symbols.insert(path.into(), arr(required));
                     }
                 }
             }
@@ -396,6 +433,19 @@ pub fn records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_digest_matches_python_for_unicode_and_nested_names() {
+        let t = paths::parse(
+            r#"{"symbols":{"":{},"cost":{},"a/b":{},"café":{}},"exports":["cost","café"],"star":false}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            binding_digest(&t).unwrap().string().unwrap(),
+            "3d1bc00bc6e80060c32db52fdfdfc11d04387b9d256f2e4e3758dd097f73d11b"
+        );
+    }
 
     #[test]
     fn shared_boundaries_and_missing_lines_stay_dependencies() {
