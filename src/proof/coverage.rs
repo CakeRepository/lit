@@ -28,7 +28,10 @@ impl Tables {
 }
 
 #[derive(Default)]
-pub(super) struct Coverage(BTreeMap<String, (String, BTreeSet<String>)>);
+pub(super) struct Coverage {
+    paths: BTreeMap<String, (String, BTreeSet<String>)>,
+    version: Option<Value>,
+}
 
 impl Coverage {
     pub fn read(bundle: &Value, name: &str, tables: Option<&Value>) -> Self {
@@ -45,14 +48,27 @@ impl Coverage {
                 paths.insert(path.clone(), evidence);
             }
         }
-        Self(paths)
+        Self {
+            paths,
+            version: bundle
+                .get("units")
+                .and_then(|u| u.get(name))
+                .and_then(|unit| unit.get("symbol_coverage"))
+                .cloned(),
+        }
     }
 
     /// Intersect the paths with evidence and union the functions they require.
     /// A missing observation leaves the normal whole-file check in force.
     pub fn combine(&mut self, mut other: Self) {
-        self.0.retain(|path, (oid, names)| {
-            let Some((next, ran)) = other.0.remove(path) else {
+        // An older observation can miss a function that returned on its
+        // opening line. A newer witness cannot repair that earlier run.
+        if self.version != other.version {
+            self.paths.clear();
+            return;
+        }
+        self.paths.retain(|path, (oid, names)| {
+            let Some((next, ran)) = other.paths.remove(path) else {
                 return false;
             };
             if *oid != next {
@@ -72,7 +88,7 @@ impl Coverage {
             return;
         };
         let mut combined = Map::new();
-        for (path, (oid, names)) in self.0 {
+        for (path, (oid, names)) in self.paths {
             if tables.fingerprints.get(&oid).is_some_and(Option::is_some) {
                 let mut names: Vec<_> = names.into_iter().collect();
                 names.sort_by(|a, b| paths::compare(a, b));
@@ -117,6 +133,22 @@ fn evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mixed_quorum_cannot_upgrade_an_older_observation() {
+        let old = paths::parse(
+            br#"{"tracked":{"a":["100644","1"]},"units":{"t":{"symbols":{"a":["x"]}}}}"#,
+        )
+        .unwrap();
+        let new = paths::parse(br#"{"tracked":{"a":["100644","1"]},"units":{"t":{"symbol_coverage":"inclusive-v1","symbols":{"a":["x"]}}}}"#).unwrap();
+        let tables = paths::parse(br#"{"1":{"x":"x"}}"#).unwrap();
+        for (first, second) in [(&new, &old), (&old, &new)] {
+            let mut coverage = Coverage::read(first, "t", Some(&tables));
+            assert!(coverage.paths.contains_key("a"));
+            coverage.combine(Coverage::read(second, "t", Some(&tables)));
+            assert!(coverage.paths.is_empty());
+        }
+    }
 
     #[test]
     fn all_observations_constrain_reuse_even_if_a_table_conflict_arrives_later() {

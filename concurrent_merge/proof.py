@@ -421,15 +421,16 @@ def _coverage(bundle, name, tables):
         table = tables.get(oid)
         if (isinstance(table, dict) and isinstance(names, list) and names
                 and all(isinstance(n, str) and isinstance(table.get(n), str) for n in names)):
-            paths[path] = (oid, set(names))
+            paths[path] = (oid, set(names), bundle["units"][name].get("symbol_coverage"))
     return paths
 
 
 def _combine_coverage(kept, incoming):
     # A path must have evidence in every record. A change to any function
     # observed in any of those records requires a rerun.
-    for path, (oid, names) in list(kept.items()):
-        if path not in incoming or incoming[path][0] != oid:
+    # A legacy witness may have missed a hit on the first or last line.
+    for path, (oid, names, version) in list(kept.items()):
+        if path not in incoming or incoming[path][0] != oid or incoming[path][2] != version:
             del kept[path]
         else:
             names.update(incoming[path][1])
@@ -442,7 +443,7 @@ def _agreed_bundle(slot, name, seen):
         return bundle
     unit = unit.copy()
     unit.pop("symbols")
-    combined = {p: sorted(names) for p, (oid, names) in slot["coverage"].items() if seen.get(oid) is not None}
+    combined = {p: sorted(names) for p, (oid, names, _) in slot["coverage"].items() if seen.get(oid) is not None}
     if combined:
         unit["symbols"] = combined
     return dict(bundle, units={**bundle["units"], name: unit})

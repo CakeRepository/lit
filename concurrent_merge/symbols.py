@@ -5,8 +5,8 @@ usually runs only a few of its functions. For files recorded with symbols, lit
 keeps per file version a digest of each function's own code (js_symbols.py, on
 lit's own JavaScript and TypeScript tokenizer: the code of the functions inside
 a function is cut out where its extent is certain, as are comments; the file's
-top-level code is the symbol ""), and per test the functions that ran (from the
-test's own line coverage).
+top-level code is the symbol ""), and per test all functions the line coverage
+could have reached (line_coverage.py).
 
 A later version of the file still lets the test be skipped when no symbol that
 ran in the test (the file's top-level code always counts as run) changed or
@@ -90,7 +90,10 @@ def _normal(path):
 
 
 def executed(table, hits):
-    """Names of the table's symbols that ran, given {line: hits} for that file.
+    """Historical attribution for diagnostics, given {line: hits} for a file.
+
+    For reuse decisions use line_coverage.dependencies instead. A hit on a
+    boundary can mean an early return even when no interior line ran.
 
     A function ran when one of its own lines strictly inside it ran (lines
     inside a function nested in it belong to that one). One with no such
@@ -249,25 +252,6 @@ class Modules:
 
 
 def unit_records(workdir, cwd, units, coverage, patterns, tracked):
-    """({unit: {path: [symbols that ran]}}, {oid: digests}) for passing units, from each unit's lcov report."""
-    workdir = Path(workdir)
-    root = _normal(cwd or "")
-    needed = sorted({p for u in units.values() for p in u["tracked"] if wanted(p, patterns)})
-    tables = declarations(workdir, needed)
-    prefix = str(workdir).lstrip("/") + "/"
-    out = {}
-    for name, unit in units.items():
-        report = coverage.get(name)
-        if unit["exit_code"] != 0 or not report or not Path(report).is_file():
-            continue
-        hits = {}
-        for path, lines in lcov_hits(Path(report).read_text(encoding="utf8", errors="replace"), root).items():
-            hits[path[len(prefix):] if path.startswith(prefix) else path] = lines
-        kept = {
-            p: executed(tables[p], hits[p]) for p in unit["tracked"]
-            if tables.get(p) and p in hits
-        }
-        if kept:
-            out[name] = kept
-    versions = {tracked[p][1]: digests(t) for p, t in tables.items() if t and p in tracked}
-    return out, versions
+    """Compatibility entry point for the shared, parser-independent collector."""
+    from .line_coverage import unit_records as collect
+    return collect(workdir, cwd, units, coverage, patterns, tracked)
