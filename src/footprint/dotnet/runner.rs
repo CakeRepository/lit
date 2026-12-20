@@ -84,7 +84,11 @@ impl Runner<'_> {
         let mut log = fs::File::create(&log_path).map_err(io)?;
         let (status, elapsed) =
             self.run(&[name.to_owned()], false, Some(&mut log), Some(&trace))?;
-        let files = self.inputs.observed(&trace)?;
+        let files = if status == 0 {
+            self.inputs.observed(&trace)?
+        } else {
+            Map::new()
+        };
         let log = if status == 0 {
             Vec::new()
         } else {

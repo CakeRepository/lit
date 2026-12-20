@@ -72,11 +72,15 @@ impl<'a> Inputs<'a> {
     pub fn observed(&self, trace: &Path) -> Result<Map> {
         let mut keys = BTreeSet::new();
         let file = fs::File::open(trace).map_err(io)?;
+        let mut calls = TraceCalls::default();
         for line in BufReader::new(file).lines() {
-            let line = line.map_err(io)?;
+            let Some(line) = calls.complete(line.map_err(io)?)? else {
+                continue;
+            };
             let Some((call, path, ret)) = syscall(&line) else {
                 continue;
             };
+            calls.observed = true;
             let mut path = if path.is_absolute() {
                 path
             } else if self.output.join(&path).exists() {
@@ -129,6 +133,7 @@ impl<'a> Inputs<'a> {
             };
             keys.insert(format!("{kind}:{rel}"));
         }
+        calls.finish()?;
         let mut found = Map::new();
         for k in &keys {
             if let Some(p) = k.strip_prefix("stat:") {
@@ -147,6 +152,54 @@ impl<'a> Inputs<'a> {
     }
 }
 
+/// strace -f can print the arguments and return value on different lines.
+/// Pair by thread and syscall, even when several threads resume out of order.
+#[derive(Default)]
+struct TraceCalls {
+    pending: BTreeMap<u64, String>,
+    observed: bool,
+}
+
+impl TraceCalls {
+    fn complete(&mut self, line: String) -> Result<Option<String>> {
+        if !line.ends_with("<unfinished ...>") && !line.contains("resumed>") {
+            return Ok(Some(line));
+        }
+        let (pid, body) = line
+            .split_once(char::is_whitespace)
+            .ok_or("Invalid .NET trace thread")?;
+        let pid = pid.parse::<u64>().map_err(io)?;
+        if let Some(start) = line.strip_suffix("<unfinished ...>") {
+            if self.pending.insert(pid, start.to_owned()).is_some() {
+                return Err("Overlapping .NET trace calls on the same thread".into());
+            }
+            return Ok(None);
+        }
+        if let Some(resume) = body.trim_start().strip_prefix("<... ") {
+            let error = "Unmatched .NET trace resumption";
+            let (name, tail) = resume.split_once(" resumed>").ok_or(error)?;
+            let mut start = self.pending.remove(&pid).ok_or(error)?;
+            let (_, call) = start.split_once(char::is_whitespace).ok_or(error)?;
+            if call.trim_start().split_once('(').map(|s| s.0) != Some(name) {
+                return Err(error.into());
+            }
+            start.push_str(tail);
+            if syscall(&start).is_none() {
+                return Err("Incomplete resumed .NET trace call".into());
+            }
+            return Ok(Some(start));
+        }
+        Ok(Some(line))
+    }
+
+    fn finish(self) -> Result<()> {
+        if !self.pending.is_empty() || !self.observed {
+            return Err("Incomplete or empty .NET trace".into());
+        }
+        Ok(())
+    }
+}
+
 // Native recording requests strace -xx, so every byte of the pathname is unambiguous.
 fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
     let (pid, body) = line.split_once(char::is_whitespace)?;
@@ -157,6 +210,9 @@ fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
     }
     let (args, ret) = args.rsplit_once(") ")?;
     let ret = ret.trim_start().strip_prefix('=')?.trim_start();
+    if !ret.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+        return None;
+    }
     let (fd, rest) = args.split_once('"')?;
     let fd = fd.trim_end_matches([' ', ',']);
     if !fd.is_empty() && fd != "AT_FDCWD" && fd.parse::<i32>().is_err() {
@@ -171,4 +227,56 @@ fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
         path.push(u8::from_str_radix(std::str::from_utf8(&part[2..]).ok()?, 16).ok()?);
     }
     Some((call, PathBuf::from(crate::merge_tree::os(&path).ok()?), ret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_reads_keep_their_own_path_and_result() {
+        let mut calls = TraceCalls::default();
+        let lines = [
+            r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#,
+            r#"13 openat(AT_FDCWD, "\x62", O_RDONLY <unfinished ...>"#,
+            r#"11 access("\x63", F_OK) = 0"#,
+            "13 <... openat resumed>) = -1 ENOENT (No such file or directory)",
+            "15 <... openat resumed>) = 7",
+        ];
+        let mut result = Vec::new();
+        for line in lines {
+            if let Some(s) = calls.complete(line.into()).unwrap() {
+                let (_, path, ret) = syscall(&s).unwrap();
+                calls.observed = true;
+                result.push((path, ret.starts_with("-1")));
+            }
+        }
+        calls.finish().unwrap();
+        assert_eq!(
+            result,
+            vec![("c".into(), false), ("b".into(), true), ("a".into(), false)]
+        );
+    }
+
+    #[test]
+    fn incomplete_traces_cannot_certify_a_class() {
+        let start = r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#;
+        assert!(TraceCalls::default().finish().is_err());
+        for invalid in [
+            start,
+            "13 <... openat resumed>) = 3",
+            "15 <... stat resumed>) = 3",
+            "15 <... openat resumed>) = ",
+        ] {
+            let mut calls = TraceCalls::default();
+            calls.complete(start.into()).unwrap();
+            assert!(calls.complete(invalid.into()).is_err());
+        }
+        let mut calls = TraceCalls {
+            observed: true,
+            ..Default::default()
+        };
+        calls.complete(start.into()).unwrap();
+        assert!(calls.finish().is_err());
+    }
 }

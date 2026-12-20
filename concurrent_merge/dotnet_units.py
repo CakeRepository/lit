@@ -37,7 +37,7 @@ from .engine import write_json
 
 MODES = ("enforce", "refresh", "sweep", "plan")
 TOOL_DIR = Path(__file__).resolve().parent / "dotnet"
-RECORD_VERSION = 2
+RECORD_VERSION = 3  # Earlier records can omit interleaved strace calls.
 TRACE_CALLS = "open,openat,openat2,creat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat"
 TRACE_LINE = re.compile(
     r'^\d+\s+(open|openat|openat2|creat|stat|lstat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat)'
@@ -132,6 +132,39 @@ def class_filter(names):
     return "|".join(f"FullyQualifiedName~{n}." for n in sorted(names))
 
 
+def _trace_calls(lines):
+    """Reconstruct strace -f calls before interpreting paths and return values."""
+    pending = {}
+    observed = False
+    for line in lines:
+        resumed = False
+        if line.endswith("<unfinished ...>") or "resumed>" in line:
+            fields = line.split(None, 1)
+            if len(fields) != 2 or not fields[0].isdigit():
+                raise ValueError("Invalid .NET trace thread")
+            tid, body = fields
+            if line.endswith("<unfinished ...>"):
+                if tid in pending:
+                    raise ValueError("Overlapping .NET trace calls on the same thread")
+                pending[tid] = line.removesuffix("<unfinished ...>")
+                continue
+            if body.startswith("<... "):
+                start = pending.pop(tid, None)
+                name, separator, tail = body[5:].partition(" resumed>")
+                if not start or not separator or start.split(None, 1)[1].partition("(")[0] != name:
+                    raise ValueError("Unmatched .NET trace resumption")
+                line = start + tail
+                resumed = True
+        m = TRACE_LINE.match(line)
+        if resumed and not m:
+            raise ValueError("Incomplete resumed .NET trace call")
+        if m:
+            observed = True
+            yield m.groups()
+    if pending or not observed:
+        raise ValueError("Incomplete or empty .NET trace")
+
+
 def traced_inputs(trace_path, workdir, output_dir, tracked, content):
     """What one test process read, as {key: digest}, from an strace log of file syscalls.
 
@@ -152,15 +185,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
         parts = t.split("/")
         for i in range(1, len(parts)):
             dirs.add("/".join(parts[:i]))
-    try:
-        lines = Path(trace_path).read_text(encoding="utf8", errors="replace").splitlines()
-    except OSError:
-        return found
-    for line in lines:
-        m = TRACE_LINE.match(line)
-        if not m:
-            continue
-        call, raw, result = m.group(1), m.group(2), m.group(3)
+    lines = Path(trace_path).read_text(encoding="utf8", errors="replace").splitlines()
+    for call, raw, result in _trace_calls(lines):
         try:
             raw = raw.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf8")
         except (UnicodeError, ValueError):
@@ -260,7 +286,7 @@ def record_classes(template, names, workdir, output_dir, tracked, content, log, 
             own_log = Path(scratch) / "run.log"
             with open(own_log, "w", encoding="utf8") as handle:
                 code, seconds = run_tests(template, [name], False, workdir, handle, Path(scratch) / "strace.log")
-            inputs = traced_inputs(Path(scratch) / "strace.log", workdir, output_dir, tracked, content)
+            inputs = traced_inputs(Path(scratch) / "strace.log", workdir, output_dir, tracked, content) if code == 0 else {}
             text = own_log.read_text(encoding="utf8", errors="replace")
         return name, code, inputs, seconds, text
 
