@@ -21,6 +21,8 @@ use std::{
 
 type Map = BTreeMap<String, Value>;
 const HELP: &str = include_str!("../../help/dotnet-units.txt");
+// Older records can omit interleaved strace calls.
+const RECORD_VERSION: u64 = 3;
 fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -56,7 +58,7 @@ fn read_record(path: &Path) -> Option<(Value, String)> {
     // Hash the same bytes as the decision, even if the file is replaced later.
     let raw = fs::read(path).ok()?;
     let record = paths::parse(&raw).ok()?;
-    (record.get("version") == Some(&2u64.into())).then(|| (record, sha256::hex(&raw)))
+    (record.get("version") == Some(&RECORD_VERSION.into())).then(|| (record, sha256::hex(&raw)))
 }
 
 fn audit_parent(job: &str, digest: &str) -> Value {
@@ -326,7 +328,7 @@ fn run(argv: &[String]) -> Result<i32> {
                 ("commit".into(), commit.as_str().into()),
                 ("globals".into(), program.globals.clone()),
                 ("types".into(), Value::Object(program.types.clone())),
-                ("version".into(), 2u64.into()),
+                ("version".into(), RECORD_VERSION.into()),
             ]);
             // Checkpoints must never advertise a completed handoff.
             if complete && !digest.is_empty() {

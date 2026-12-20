@@ -206,6 +206,14 @@ class Records(unittest.TestCase):
 
         self.assertEqual(run("sweep")["recorded"], 5)
         self.assertEqual(run("enforce")["reused"], 5)
+        # Old records can look complete even when the trace reader lost a file.
+        path = self.store / "t/dotnet-record.json"
+        current = json.loads(path.read_text())
+        self.assertEqual(current["version"], 3)
+        path.write_text(json.dumps(dict(current, version=2)))
+        self.assertEqual(run("enforce")["ran"], 5)
+        self.assertEqual(run("refresh")["recorded"], 5)
+        self.assertEqual(run("enforce")["reused"], 5)
         shutil.copyfile(self.store / "t/dotnet-record.json", self.root / "prior.json")
         self.assertEqual(run("refresh", "1", "Tests.DataTests")["failed"], ["Tests.DataTests"])
         paired = run("enforce", "1", "Tests.DataTests", "prior.json")
@@ -388,6 +396,43 @@ class Inputs(unittest.TestCase):
     def test_filter_names_whole_classes(self):
         self.assertEqual(dotnet_units.class_filter(["N.B", "N.A"]),
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
+
+    def test_interleaved_threads_retain_reads_absences_and_directory_listings(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "a").write_text("first")
+            out = root / "out"
+            out.mkdir()
+            log = root / "t.log"
+            log.write_text(
+                f'12 openat(AT_FDCWD, "{root}/a", O_RDONLY <unfinished ...>\n'
+                f'13 newfstatat(AT_FDCWD, "{root}/b",  <unfinished ...>\n'
+                f'14 openat(AT_FDCWD, "{root}", O_RDONLY|O_DIRECTORY) = 4\n'
+                '13 <... newfstatat resumed>0x123, 0) = -1 ENOENT (No such file or directory)\n'
+                '12 <... openat resumed>) = 3\n'
+                '12 openat(AT_FDCWD, "settings.json", O_RDONLY <unfinished ...>\n'
+                '12 <... openat resumed>) = 5\n')
+            (out / "settings.json").write_text("{}")
+            inputs = dotnet_units.traced_inputs(log, root, out, {"a"}, {"settings.json": "s1"})
+            self.assertEqual(set(inputs), {"repo:a", "absent:b", "dir:", "out:settings.json"})
+            (root / "a").write_text("second")
+            (root / "b").touch()
+            for key, recorded in inputs.items():
+                self.assertNotEqual(recorded, dotnet_units.current_digest(key, root, {"a", "b"}, {"settings.json": "s2"}))
+
+    def test_incomplete_or_unreadable_trace_cannot_record_empty_dependencies(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "trace"
+            with self.assertRaises(OSError):
+                dotnet_units.traced_inputs(log, d, Path(d) / "out", set(), {})
+            other = '10 access("/outside", F_OK) = 0\n'
+            start = '12 openat(AT_FDCWD, "a", O_RDONLY <unfinished ...>\n'
+            end = '12 <... openat resumed>) = 5\n'
+            for text in ("", "garbage", other + start, other + end, other + start + start,
+                         other + start + end.replace("openat", "stat"), other + start + end[:-2]):
+                with self.subTest(text=text), self.assertRaises(ValueError):
+                    log.write_text(text)
+                    dotnet_units.traced_inputs(log, d, Path(d) / "out", set(), {})
 
     def test_traced_inputs_keep_repository_and_content_files_outside_build_output(self):
         with tempfile.TemporaryDirectory() as d:
