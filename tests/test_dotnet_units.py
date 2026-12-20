@@ -420,6 +420,25 @@ class Inputs(unittest.TestCase):
             for key, recorded in inputs.items():
                 self.assertNotEqual(recorded, dotnet_units.current_digest(key, root, {"a", "b"}, {"settings.json": "s2"}))
 
+    def test_interrupted_call_tracks_possible_read_or_absence(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "a").write_text("first")
+            out = root / "out"
+            out.mkdir()
+            log = root / "t.log"
+            log.write_text(
+                f'15 openat(AT_FDCWD, "{root}/a", O_RDONLY <unfinished ...>\n'
+                f'13 access("{root}/b", F_OK) = ? ERESTARTSYS (interrupted)\n'
+                f'14 openat(AT_FDCWD, "{out}/settings", O_RDONLY) = ?\n'
+                '15 <... openat resumed>)           = ?\n')
+            inputs = dotnet_units.traced_inputs(log, root, out, {"a"}, {})
+            self.assertEqual(set(inputs), {"repo:a", "absent:b", "out:settings"})
+            (root / "a").write_text("second")
+            (root / "b").touch()
+            for key, digest in inputs.items():
+                self.assertNotEqual(digest, dotnet_units.current_digest(key, root, {"a", "b"}, {"settings": "new"}))
+
     def test_incomplete_or_unreadable_trace_cannot_record_empty_dependencies(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "trace"

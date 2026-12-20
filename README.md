@@ -317,7 +317,7 @@ In `dotnet-units`, a `refresh` withdraws the old passes for selected classes, in
 
 Use a single writer per job in a trusted store with atomic file replacement. Keep the latest `dotnet-record.json` when resuming. Restoring an older snapshot can restore a withdrawn pass. The read-only `enforce` and `plan` modes leave the store's class records unchanged.
 
-Parallel .NET tests can interleave file operations. LIT pairs split strace lines by thread and syscall before recording the path and result. A missing or empty trace, an unmatched resumption or a call left unfinished cannot certify a passing class. Version 3 records replace older .NET records, which could omit those inputs. The first validation runs every class until a trusted refresh or sweep rebuilds the records. Other test stores are unaffected. When preserving audit samples across a refresh, use version 3 snapshots on both sides.
+Parallel .NET tests can interleave file operations. LIT pairs split strace lines by thread and syscall before recording the path and result. A missing or empty trace, an unmatched resumption or a call left unfinished cannot certify a passing class. If a worker exits during a call and strace reports an unknown result (`= ?`), LIT retains the possible file read or absence. Version 3 records replace older .NET records, which could omit those inputs. Validation runs every class until a trusted refresh or sweep rebuilds the records. Other test stores are unaffected. When preserving audit samples across a refresh, use version 3 snapshots on both sides.
 
 ### Keep .NET audits when a newer record arrives
 

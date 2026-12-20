@@ -41,7 +41,7 @@ RECORD_VERSION = 3  # Earlier records can omit interleaved strace calls.
 TRACE_CALLS = "open,openat,openat2,creat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat"
 TRACE_LINE = re.compile(
     r'^\d+\s+(open|openat|openat2|creat|stat|lstat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat)'
-    r'\((?:(?:AT_FDCWD|-?\d+), )?"((?:[^"\\]|\\.)*)".*\)\s+=\s+(-?\d+.*)$')
+    r'\((?:(?:AT_FDCWD|-?\d+), )?"((?:[^"\\]|\\.)*)".*\)\s+=\s+(-?\d+.*|\?(?:\s+.*)?)$')
 
 
 def file_sha(path):
@@ -196,6 +196,9 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
             path = out / raw if (out / raw).exists() else root / raw
         path = Path(os.path.normpath(path))
         failed = result.startswith("-1")
+        # A worker can exit during a syscall. A complete "= ?" line still
+        # identifies the path. Keep the possible read, including an absence.
+        interrupted = result.startswith("?")
         try:
             rel_out = path.relative_to(out).as_posix()
         except ValueError:
@@ -203,6 +206,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
         if rel_out is not None:
             if rel_out in content and not failed:
                 found["out:" + rel_out] = content[rel_out]
+            elif interrupted and rel_out:
+                found["out:" + rel_out] = "missing"
             continue
         try:
             rel = path.relative_to(root).as_posix()
@@ -221,6 +226,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
             found["dir:" + rel] = "dir"
         elif rel in tracked or rel in dirs:
             found.setdefault("stat:" + rel, "seen")
+        elif interrupted:
+            found.setdefault("absent:" + rel, "missing")
     for key in [k for k in found if k.startswith("stat:")]:
         rel = key[5:]
         if "repo:" + rel in found or "dir:" + rel in found:

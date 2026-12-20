@@ -99,9 +99,13 @@ impl<'a> Inputs<'a> {
             }
             path = clean;
             let failed = ret.starts_with("-1");
+            // A worker can exit mid-call. Keep a possible read or absence
+            // when strace reports the path but no return code.
+            let interrupted = ret.starts_with('?');
             if path.starts_with(self.output) {
                 let rel = relative(&path, self.output)?;
-                if !failed && self.content.contains_key(&rel) {
+                if !failed && (self.content.contains_key(&rel) || (interrupted && !rel.is_empty()))
+                {
                     keys.insert(format!("out:{rel}"));
                 }
                 continue;
@@ -128,6 +132,8 @@ impl<'a> Inputs<'a> {
                 "dir"
             } else if self.tracked.contains(&rel) || self.dirs.contains_key(&rel) {
                 "stat"
+            } else if interrupted {
+                "absent"
             } else {
                 continue;
             };
@@ -210,7 +216,10 @@ fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
     }
     let (args, ret) = args.rsplit_once(") ")?;
     let ret = ret.trim_start().strip_prefix('=')?.trim_start();
-    if !ret.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+    if ret != "?"
+        && !ret.starts_with("? ")
+        && !ret.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+    {
         return None;
     }
     let (fd, rest) = args.split_once('"')?;
@@ -256,6 +265,18 @@ mod tests {
             result,
             vec![("c".into(), false), ("b".into(), true), ("a".into(), false)]
         );
+    }
+
+    #[test]
+    fn interrupted_reads_keep_the_path() {
+        let mut calls = TraceCalls::default();
+        let start = r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#;
+        assert!(calls.complete(start.into()).unwrap().is_none());
+        let end = calls
+            .complete("15 <... openat resumed>) = ?".into())
+            .unwrap()
+            .unwrap();
+        assert_eq!(syscall(&end), Some(("openat", PathBuf::from("a"), "?")));
     }
 
     #[test]
