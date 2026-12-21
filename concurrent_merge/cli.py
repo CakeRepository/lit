@@ -1188,6 +1188,10 @@ def main():
         return 0
     args = p.parse_args()
     try:
+        if args.action in ("cached-run", "cached-units", "dotnet-units"):
+            # Configuration errors must precede the recorder fallback and log creation.
+            from .cache import validate_audit_rate
+            validate_audit_rate(args.audit_rate)
         if args.action == "collect":
             if args.author_pattern:
                 try:

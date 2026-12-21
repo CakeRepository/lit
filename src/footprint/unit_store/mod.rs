@@ -166,11 +166,7 @@ impl Settings {
             host: !a.has("--no-host"),
             network: a.has("--allow-network"),
             names_mode: listings == "names",
-            audit_rate: rate.parse().map_err(|_| {
-                err(format!(
-                    "argument --audit-rate: invalid float value: '{rate}'"
-                ))
-            })?,
+            audit_rate: cache::parse_audit_rate(rate).map_err(err)?,
             shard: (i - 1) as usize,
             shards: n as usize,
             shard_run: a.optional("--shard-run").map(str::to_owned),

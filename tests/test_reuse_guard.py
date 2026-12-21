@@ -6,8 +6,27 @@ someone noticed by hand.
 """
 import unittest
 
+from concurrent_merge.cache import cached_run, validate_audit_rate
+from concurrent_merge.dotnet_units import run_dotnet_units
 from concurrent_merge.footprint import covers_ignored_environment, environment, environment_changes
-from concurrent_merge.unit_store import starved
+from concurrent_merge.unit_store import cached_units, starved
+
+
+class AuditRates(unittest.TestCase):
+    def test_finite_fractions_including_both_endpoints(self):
+        for rate in (0, 0.02, 0.5, 1):
+            with self.subTest(rate=rate):
+                validate_audit_rate(rate)
+
+    def test_public_entry_points_reject_invalid_rates_before_opening_a_store(self):
+        for rate in (float("nan"), float("inf"), -float("inf"), -0.01, 1.01):
+            for operation, args in (
+                (cached_run, (None, "job", None, ["runner"])),
+                (cached_units, (None, "job", None, ["runner", "{}"])),
+                (run_dotnet_units, (None, "job", None, "test.dll", ["runner", "{filter}"])),
+            ):
+                with self.subTest(operation=operation.__name__, rate=rate), self.assertRaisesRegex(ValueError, "audit-rate"):
+                    operation(*args, audit_rate=rate)
 
 
 class EnvironmentIgnoredByThisRun(unittest.TestCase):

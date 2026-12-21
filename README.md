@@ -305,6 +305,8 @@ A footprint is an observation of one execution under Linux `strace`. It does not
 
 ### When an environment exclusion changes
 
+`cached-run`, `cached-units` and `dotnet-units` accept a finite `--audit-rate` from 0 to 1 inclusive. For example, `0.02` samples 2% of eligible passes. A malformed rate such as `NaN` stops the command before it runs tests or reuses a pass. A zero rate still respects the minimum sample required by an audit book. Preserving .NET audits requires a positive rate.
+
 `cached-run` and `cached-units` check that today's settings still permit every environment pattern the earlier run ignored. Removing an `--ignore-env` pattern or switching to `--strict-env` can require another run. Even if a variable is absent today, it could have been set when the test passed. The same check applies to units from a proof store. Unit plans report `environment_policy` for an incompatible local record.
 
 Pattern order and duplicates do not matter. LIT requires the original pattern or an explicit `*` covering every name. Replacing a pattern with a different glob can cause a conservative rerun. An ordinary passing trace under the new settings restores reuse without clearing the store. Keep the same or newer LIT version on all readers. Older versions can still accept the old record.

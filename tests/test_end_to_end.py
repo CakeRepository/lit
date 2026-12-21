@@ -986,6 +986,29 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_invalid_audit_rates_stop_before_a_job_or_cache_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main")
+            (root / "fixture.test").write_text("echo ran > ran\\n")
+            git(root, "add", ".")
+            git(root, "commit", "-qm", "fixture")
+            commands = {
+                "cached-run": ["--test", "sh", "fixture.test"],
+                "cached-units": ["--each", "sh {}", "--discover", "*.test"],
+                "dotnet-units": ["--tests-dll", "fixture.dll", "--run", "runner {filter}"],
+            }
+            for command, tail in commands.items():
+                for rate in ("NaN", "inf", "1e999", "1.01", "-0.5"):
+                    with self.subTest(command=command, rate=rate):
+                        result = lit(root, {}, command, "--mode", "enforce", "--store", "store",
+                                     "--job", "sample", "--audit-rate", rate, "--log", "job.log",
+                                     "--receipt", "result.json", *tail)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("--audit-rate", result.stderr)
+                        for path in ("store", "ran", "result.json", "job.log"):
+                            self.assertFalse((root / path).exists(), path)
+
     def test_retracting_an_environment_exclusion_requires_new_evidence(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
             root = Path(tmp)
