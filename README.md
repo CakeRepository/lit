@@ -303,6 +303,12 @@ lit reuse portal.footprint.json --repo batch.git --candidate NEXT_SHA [NEXT_SHA 
 
 A footprint is an observation of one execution under Linux `strace`. It does not confine the job, and a later run can read data the earlier one did not. A prediction alone cannot authorize a protected GitHub status; the required checks still run.
 
+### When an environment exclusion changes
+
+`cached-run` and `cached-units` check that today's settings still permit every environment pattern the earlier run ignored. Removing an `--ignore-env` pattern or switching to `--strict-env` can require another run. Even if a variable is absent today, it could have been set when the test passed. The same check applies to units from a proof store. Unit plans report `environment_policy` for an incompatible local record.
+
+Pattern order and duplicates do not matter. LIT requires the original pattern or an explicit `*` covering every name. Replacing a pattern with a different glob can cause a conservative rerun. An ordinary passing trace under the new settings restores reuse without clearing the store. Keep the same or newer LIT version on all readers. Older versions can still accept the old record.
+
 ### When a job disproves a cached pass
 
 If a shadow run or an enforce audit fails after `cached-run` predicted success, LIT retires every earlier pass for that job and argument list. Falling back to an older matching pass could repeat the same mistake. The next use must run the command. A fresh complete pass can establish reuse again. A failure on changed inputs that did not match a prediction leaves the other passes alone.

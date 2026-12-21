@@ -986,6 +986,79 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_retracting_an_environment_exclusion_requires_new_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ):
+            root = Path(tmp)
+            repo = root / "repo"
+            git(root, "init", "-q", "-b", "main", "repo")
+            flag = "LIT_POLICY_FIXTURE"
+            os.environ.pop(flag, None)
+            (repo / "case.test").write_text('test "$LIT_POLICY_FIXTURE" = enabled || exit 7\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "synthetic environment input")
+
+            def run(command, *options, enabled=True, code=0, mode="enforce", store="store"):
+                args = (["--test", "sh", "case.test"] if command == "cached-run"
+                        else ["--each", "sh {}", "--discover", "*.test"])
+                result = lit(root, {flag: "enabled"} if enabled else {}, command, "--workdir", "repo",
+                             "--store", store, "--job", command, "--mode", mode, "--audit-rate", "0",
+                             "--receipt", "receipt.json", *options, *args)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                return json.loads((root / "receipt.json").read_text())
+
+            old = ["--ignore-env", "LIT_POLICY_*"]
+            narrow = ["--ignore-env", "LIT_POLICY_?"]
+            for command in ("cached-run", "cached-units"):
+                with self.subTest(command=command):
+                    run(command, *old)
+                    hit = run(command, *old)
+                    if command == "cached-run":
+                        self.assertEqual(hit["decision"], "reused")
+                    else:
+                        self.assertEqual(hit["reused"], 1)
+                    # No matching name remains to compare. A check of today's
+                    # variables alone would silently skip the failing command.
+                    if command == "cached-units":
+                        plan = run(command, *narrow, enabled=False, mode="plan")
+                        self.assertEqual(plan["first_reasons"], {"environment_policy": 1})
+                        self.assertEqual(plan["ran"], 0)
+                        proof = run(command, "--proof-store", "store", store="other", enabled=False, code=1)
+                        self.assertEqual(proof["failed"], ["case.test"])
+                        self.assertEqual(proof["reusable_by_proof"], 0)
+                    # Whole jobs preserve the command status. Units aggregate failures.
+                    failure = 7 if command == "cached-run" else 1
+                    run(command, *narrow, enabled=False, code=failure)
+                    run(command, enabled=False, code=failure)
+                    fresh = run(command)
+                    hit = run(command)
+                    if command == "cached-run":
+                        self.assertEqual((fresh["decision"], hit["decision"]), ("ran", "reused"))
+                    else:
+                        self.assertEqual((fresh["ran"], hit["reused"]), (1, 1))
+
+    def test_strict_environment_rechecks_default_omissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "repo")
+            (root / "repo/run.test").write_text('test "$GITHUB_RUN_ID" = 123 || exit 7\n')
+            git(root / "repo", "add", ".")
+            git(root / "repo", "commit", "-qm", "synthetic run id")
+            for command, args in [("cached-run", ["--test", "sh", "run.test"]),
+                                  ("cached-units", ["--discover", "*.test", "--each", "sh {}"])]:
+                with self.subTest(command=command):
+                    flags = [command, "--workdir", "repo", "--store", "cache", "--job", command,
+                             "--mode", "enforce", "--audit-rate", "0", "--receipt", "receipt.json"]
+                    first = lit(root, {"GITHUB_RUN_ID": "123"}, *flags, *args)
+                    self.assertEqual(first.returncode, 0, first.stderr)
+                    second = lit(root, {"GITHUB_RUN_ID": "456"}, *flags, "--strict-env", *args)
+                    self.assertEqual(second.returncode, 7 if command == "cached-run" else 1,
+                                     second.stdout + second.stderr)
+                    receipt = json.loads((root / "receipt.json").read_text())
+                    if command == "cached-run":
+                        self.assertIsNone(receipt["prior"])
+                    else:
+                        self.assertEqual(receipt["first_reasons"], {"environment_policy": 1})
+
     def test_cached_unit_invocation_changes_must_run_even_on_a_warm_store(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -32,6 +32,17 @@ pub fn environment(ignore: &[Pattern]) -> BTreeMap<String, Value> {
         })
         .collect()
 }
+/// A name missing today could have been present but ignored during recording.
+/// Match patterns literally. Testing one glob against another cannot establish
+/// that it covers all the names the earlier run left out.
+pub fn covers_ignored_environment(v: &Value, ignore: &[String]) -> bool {
+    let Some(previous) = v.get("ignored_environment").and_then(|v| strings(v).ok()) else {
+        return false;
+    };
+    previous
+        .iter()
+        .all(|&old| ignore.iter().any(|p| p == old || p == "*"))
+}
 pub fn environment_changes(v: &Value) -> Result<Vec<Value>> {
     filtered_environment_changes(v, &[])
 }

@@ -85,10 +85,12 @@ def footprints(directory, command, limit, *, generation=None):
     return found
 
 
-def match(repo, workdir, commit, candidates, allow_network):
+def match(repo, workdir, commit, candidates, allow_network, ignore_env=()):
     checked = 0
     for path, manifest in candidates:
         checked += 1
+        if not footprint.covers_ignored_environment(manifest, ignore_env):
+            continue
         result = predict(
             repo,
             manifest,
@@ -162,7 +164,7 @@ def run_once(
     counter = _counter(directory, command)
     generation = _generation(counter)
     candidates = footprints(directory, command, limit, generation=generation)
-    prior_path, prior, checked = match(repo, workdir, commit, candidates, allow_network)
+    prior_path, prior, checked = match(repo, workdir, commit, candidates, allow_network, ignore_env)
     if prior is not None and _generation(counter) != generation:
         prior_path, prior = None, None
     row = dict(
