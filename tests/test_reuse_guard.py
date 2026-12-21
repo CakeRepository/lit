@@ -6,11 +6,24 @@ someone noticed by hand.
 """
 import unittest
 
-from concurrent_merge.footprint import environment, environment_changes
+from concurrent_merge.footprint import covers_ignored_environment, environment, environment_changes
 from concurrent_merge.unit_store import starved
 
 
 class EnvironmentIgnoredByThisRun(unittest.TestCase):
+    def test_current_exclusions_must_cover_every_omission(self):
+        old = dict(ignored_environment=["BUILD_*", "RUN_ID", "BUILD_*"])
+        self.assertTrue(covers_ignored_environment(old, ["RUN_ID", "BUILD_*"]))
+        self.assertTrue(covers_ignored_environment(old, ["EXTRA", "BUILD_*", "RUN_ID"]))
+        self.assertTrue(covers_ignored_environment(old, ["*"]))
+        self.assertFalse(covers_ignored_environment(old, ["BUILD_*"]))
+        # BUILD_? matches the text BUILD_* but cannot cover BUILD_OUTPUT.
+        self.assertFalse(covers_ignored_environment(old, ["RUN_ID", "BUILD_?"]))
+        for bad in [None, "*", {}, [0], [None]]:
+            self.assertFalse(covers_ignored_environment(dict(ignored_environment=bad), ["*"]))
+        self.assertFalse(covers_ignored_environment({}, []))
+        self.assertTrue(covers_ignored_environment(dict(ignored_environment=[]), []))
+
     def test_a_variable_this_run_ignores_does_not_force_a_rerun_of_an_older_record(self):
         old = {"PATH": "/usr/bin", "PARSER_PATHS": "/runner-a/web"}
         manifest = dict(environment=environment(old, ["GITHUB_*"]), ignored_environment=["GITHUB_*"])

@@ -147,6 +147,10 @@ pub(super) fn from_store(
             decisions.insert(name.clone(), Decision::miss("invocation"));
             continue;
         }
+        if !compare::covers_ignored_environment(&bundle, &settings.ignore) {
+            decisions.insert(name.clone(), Decision::miss("environment_policy"));
+            continue;
+        }
         let unit = bundle.field("units")?.field(name)?;
         let view = unit_manifest(&bundle, unit)?;
         let mut reasons = compare::compare_unit(&view, &bundle, work, &opt)?;

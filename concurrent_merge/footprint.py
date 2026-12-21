@@ -753,6 +753,17 @@ def listing_matters(manifest, path, listed):
     return any(name in keys or resolution_key(name) in keys for name in changed)
 
 
+def covers_ignored_environment(manifest, ignore):
+    """Require current permission for every omission, including now-absent names."""
+    previous = manifest.get("ignored_environment")
+    # Compare the patterns themselves. Matching a glob against another glob
+    # cannot prove that it covers every name excluded by the old record.
+    return isinstance(previous, list) and all(
+        isinstance(pattern, str) and (pattern in ignore or "*" in ignore)
+        for pattern in previous
+    )
+
+
 def environment_changes(manifest, env, ignore=()):
     """Variables whose value differs from the record. A variable either side
     ignores does not count: a record written before a variable was declared

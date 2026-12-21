@@ -192,6 +192,9 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         if recorded_invocation(bundle, name) != [cwd, unit_arguments(template, name, symbols)]:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="invocation")])
             continue
+        if not footprint.covers_ignored_environment(bundle, ignore_env):
+            decisions[name] = dict(reuse=False, reasons=[dict(kind="environment_policy")])
+            continue
         reasons, _ = compare(
             unit_manifest(bundle, name), commit, entries, host=host,
             allow_network=allow_network, workdir=workdir, listed=listed,

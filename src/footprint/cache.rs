@@ -1,6 +1,6 @@
 //! Keep job footprints on a trusted runner and audit predictions against real test exits.
 use super::{
-    compare::{compare, Options},
+    compare::{compare, covers_ignored_environment, Options},
     digests,
     record::{Recording, RUN_ENV},
     summary::array,
@@ -151,7 +151,9 @@ impl Job<'_> {
             if work.is_none() {
                 work = Some(Workspace::new(repo, commit, Some(repo.path()))?);
             }
-            if compare(&v, work.as_mut().unwrap(), &options)?.is_empty() {
+            if covers_ignored_environment(&v, &self.ignore)
+                && compare(&v, work.as_mut().unwrap(), &options)?.is_empty()
+            {
                 prior = Some((path.file_name().unwrap().to_string_lossy().into_owned(), v));
                 break;
             }
