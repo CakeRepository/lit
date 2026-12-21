@@ -275,6 +275,12 @@ sys.exit(0 if all("ok" in open(f"src/{n}.py").read() for n in "ab") else 1)
         # A new signer earns nothing yet: with an audit book, everything it vouched for reruns
         # here, and each clean rerun goes on its record.
         book = self.root / "book.json"
+        # NaN must never suppress the mandatory first audit or update its book.
+        with self.assertRaisesRegex(ValueError, "audit-rate"):
+            self.units(self.store, mode="enforce", host=False, proofs=[taken], audit_book=book,
+                       audit_rate=float("nan"))
+        self.assertFalse(book.exists())
+        self.assertEqual(self.marker.read_text(), "")
         audited, ran = self.units(self.store, mode="enforce", host=False, proofs=[taken], audit_book=book)
         self.assertEqual(audited["audited"], 1)                  # tests/test_a.py, from the proof
         self.assertEqual(ran, ["a", "ab"])

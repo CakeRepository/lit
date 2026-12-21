@@ -200,11 +200,7 @@ fn run(argv: &[String]) -> Result<i32> {
         jobs.max(1) as usize
     };
     let rate = a.optional("--audit-rate").unwrap_or("0");
-    let rate = rate.parse::<f64>().map_err(|_| {
-        err(format!(
-            "argument --audit-rate: invalid float value: '{rate}'"
-        ))
-    })?;
+    let rate = cache::parse_audit_rate(rate).map_err(err)?;
     let preserve = a.optional("--preserve-audits-from");
     if preserve.is_some() && !(mode == "enforce" && rate > 0. && rate <= 1.) {
         return Err(

@@ -63,6 +63,16 @@ fn published(result: &Value, write: Result<()>) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn parse_audit_rate(value: &str) -> Result<f64> {
+    let rate = value
+        .parse::<f64>()
+        .map_err(|_| format!("argument --audit-rate: invalid float value: '{value}'"))?;
+    if !(0.0..=1.0).contains(&rate) {
+        return Err("--audit-rate must be a finite fraction between 0 and 1".into());
+    }
+    Ok(rate)
+}
+
 fn audited(rate: f64) -> Result<bool> {
     if !(0.0..1.0).contains(&rate) {
         return Ok(rate >= 1.0);
@@ -318,11 +328,7 @@ fn run(argv: &[String]) -> Result<i32> {
         )));
     }
     let rate = a.optional("--audit-rate").unwrap_or("0.1");
-    let audit_rate = rate.parse::<f64>().map_err(|_| {
-        err(format!(
-            "argument --audit-rate: invalid float value: '{rate}'"
-        ))
-    })?;
+    let audit_rate = parse_audit_rate(rate).map_err(err)?;
     let mut ignore = Vec::new();
     if !a.has("--strict-env") {
         ignore.extend(RUN_ENV.iter().map(|s| (*s).into()));

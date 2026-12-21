@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 
+from .cache import validate_audit_rate
 from .engine import Repo, write_json
 from .proof_index import Index, generation, invalidate, unit_path
 from .shards import allocation, shard_of, validate_run
@@ -323,6 +324,7 @@ def cached_units(
     symbols: path patterns whose JS/TS files get per-function records. The
     template's "{lcov}" part becomes bun's lcov coverage arguments when symbols
     is set, and is dropped otherwise."""
+    validate_audit_rate(audit_rate)
     if mode not in MODES:
         raise ValueError("mode is shadow, enforce or plan")
     if shard_run is not None:

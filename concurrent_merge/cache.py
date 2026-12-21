@@ -26,6 +26,13 @@ from .footprint import load, predict, trace
 MODES = ("shadow", "enforce")
 
 
+def validate_audit_rate(rate):
+    # In particular, max(NaN, required_share) is NaN. Every draw would miss,
+    # even for a proof signer whose entire sample must run.
+    if not 0 <= rate <= 1:
+        raise ValueError("--audit-rate must be a finite fraction between 0 and 1")
+
+
 def job_dir(store, job):
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", job) or job in (".", ".."):
         raise ValueError("Job names use letters, digits, '.', '_' and '-'")
@@ -133,6 +140,7 @@ def cached_run(
     rng=random.random,
     clock=None,
 ):
+    validate_audit_rate(audit_rate)
     if mode not in MODES:
         raise ValueError("mode is shadow or enforce")
     workdir = Path(workdir).resolve()

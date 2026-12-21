@@ -33,6 +33,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+from .cache import validate_audit_rate
 from .engine import write_json
 
 MODES = ("enforce", "refresh", "sweep", "plan")
@@ -352,6 +353,7 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
             raise ValueError("--preserve-audits-from requires enforce mode and 0 < --audit-rate <= 1")
         if rng is not None:
             raise ValueError("--preserve-audits-from requires commit-seeded sampling")
+    validate_audit_rate(audit_rate)
     workdir = Path(workdir).resolve()
     tests_dll = Path(tests_dll).resolve()
     output_dir = tests_dll.parent
