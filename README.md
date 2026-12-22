@@ -319,6 +319,12 @@ LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command
 
 An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
 
+### Tests that read .NET assembly metadata
+
+An SDK build can change the Git revision in `AssemblyInformationalVersionAttribute` while leaving method bodies unchanged. In `dotnet-units`, a class that reaches a recognized assembly metadata read depends on the bytes of every project assembly in the map. The target assembly can be chosen at runtime. This includes calls through helpers, assembly and module attribute APIs, assembly names, module version IDs and file version information. Dynamic type lookups also count these bytes when the mapped program contains a reader.
+
+The first validation after upgrading reruns affected classes with older keys. Other classes retain their existing keys. A rebuild can cause extra tests if the compiler changes unrelated bytes in an assembly. Keep all readers up to date. The map follows calls in your own assemblies and cannot infer every read hidden inside a third-party library or an external process. Run a full sweep when that distinction matters.
+
 ### Interrupted .NET test runs
 
 In `dotnet-units`, a `refresh` withdraws the old passes for selected classes, including audits, before starting the first test. A `sweep` does this for every class. Each checkpoint restores only completed passes alongside the untouched classes. If the job stops after a failure, the next `enforce` runs the failed class and any other selected class without a saved pass. This can repeat some work after an interruption.
