@@ -14,6 +14,7 @@
 // - code that looks types up by string (Type.GetType, Assembly.GetTypes, ...) makes its class "dynamic": its key
 //   then covers every own assembly whole;
 // - code that reflects over members (GetMethod, GetProperties, ...) reaches every created type whole.
+// - reading assembly identity, module IDs or assembly attributes can observe a rebuild with identical IL.
 //
 // Usage: LitIlMap --tests <test.dll> --own <a.dll> [--own <b.dll> ...] [--content <basename> ...] --out <map.json>
 using System.Collections.Immutable;
@@ -79,7 +80,7 @@ sealed class MethodInfoRec
     public readonly List<string> Whole = new();
     public readonly List<string> Touched = new();
     public readonly List<string> Strings = new();
-    public bool Dynamic, Reflects, Resources;
+    public bool Dynamic, Reflects, Resources, AssemblyMetadata;
 }
 
 sealed class TypeRec
@@ -133,11 +134,35 @@ sealed class ProgramMap
         "System.Reflection.Assembly::GetManifestResourceInfo", "System.Resources.ResourceManager::.ctor",
     };
 
+    // Assembly-level attributes are not type attributes. In particular the SDK can embed a new Git
+    // revision without changing any method. Attribute extensions compile to static calls, so inspect
+    // the target parameter to distinguish Assembly/Module overloads from ordinary member reflection.
+    static bool ReadsAssemblyMetadata(string simple, string key)
+    {
+        if (simple is "System.Reflection.Assembly::GetName" or "System.Reflection.Assembly::get_FullName"
+            or "System.Reflection.Assembly::GetReferencedAssemblies" or "System.Reflection.Assembly::ToString"
+            or "System.Reflection.AssemblyName::GetAssemblyName" or "System.Reflection.Module::get_ModuleVersionId"
+            or "System.Diagnostics.FileVersionInfo::GetVersionInfo") return true;
+        if (simple.StartsWith("System.Reflection.ICustomAttributeProvider::", StringComparison.Ordinal)) return true;
+        if (simple.StartsWith("System.Reflection.Assembly::", StringComparison.Ordinal)
+            || simple.StartsWith("System.Reflection.Module::", StringComparison.Ordinal))
+            return simple.Contains("CustomAttributes", StringComparison.Ordinal)
+                || simple.EndsWith("::IsDefined", StringComparison.Ordinal);
+        if (simple.StartsWith("System.Reflection.CustomAttributeExtensions::", StringComparison.Ordinal)
+            || simple.StartsWith("System.Reflection.CustomAttributeData::", StringComparison.Ordinal)
+            || simple.StartsWith("System.Attribute::", StringComparison.Ordinal))
+            return key.Contains("(System.Reflection.Assembly", StringComparison.Ordinal)
+                || key.Contains("(System.Reflection.Module", StringComparison.Ordinal);
+        return false;
+    }
+
     readonly List<Module> modules = new();
     readonly Dictionary<string, TypeRec> types = new(StringComparer.Ordinal);
     readonly Dictionary<string, MethodInfoRec> methods = new(StringComparer.Ordinal);
     readonly string resources;
     readonly string wholeProgram;
+    readonly string assemblyImages;
+    readonly bool anyAssemblyReader;
 
     public ProgramMap(List<string> paths)
     {
@@ -167,11 +192,14 @@ sealed class ProgramMap
                 Pe = pe,
                 Md = md,
                 ResourceHash = Sha(Encoding.UTF8.GetBytes(res.ToString())),
-                WholeHash = "",
+                WholeHash = Sha(bytes),
             });
         }
         foreach (var m in modules) IndexTypes(m);
         foreach (var m in modules) IndexMembers(m);
+        // Reflection can choose the assembly at runtime. Bind the full set of own images once.
+        assemblyImages = Sha(string.Join("\n", modules.Select(m => m.WholeHash).OrderBy(h => h, StringComparer.Ordinal)));
+        anyAssemblyReader = methods.Values.Any(m => m.AssemblyMetadata);
         resources = Sha(string.Join("\n", modules.Select(m => m.Name + "=" + m.ResourceHash)));
         // The whole program, as seen by a dynamic class: every method hash and every type shape.
         wholeProgram = Sha(string.Join("\n",
@@ -548,6 +576,7 @@ sealed class ProgramMap
                     if (DynamicApis.Contains(simple)) rec.Dynamic = true;
                     if (ReflectApis.Contains(simple)) rec.Reflects = true;
                     if (ResourceApis.Contains(simple)) rec.Resources = true;
+                    if (ReadsAssemblyMetadata(simple, key)) rec.AssemblyMetadata = true;
                     break;
                 }
                 case OperandType.InlineField:
@@ -601,7 +630,7 @@ sealed class ProgramMap
         public readonly HashSet<string> Whole = new(StringComparer.Ordinal);
         public readonly HashSet<string> Strings = new(StringComparer.Ordinal);
         public readonly Stack<Action> Work = new();
-        public bool Dynamic, Reflects, Resources;
+        public bool Dynamic, Reflects, Resources, AssemblyMetadata;
     }
 
     void ReachMethod(Walk w, string key)
@@ -618,6 +647,7 @@ sealed class ProgramMap
             w.Dynamic |= rec.Dynamic;
             w.Reflects |= rec.Reflects;
             w.Resources |= rec.Resources;
+            w.AssemblyMetadata |= rec.AssemblyMetadata;
         });
     }
 
@@ -694,6 +724,7 @@ sealed class ProgramMap
             lines.Sort(StringComparer.Ordinal);
             if (w.Dynamic) lines.Add("dynamic " + wholeProgram);
             if (w.Resources) lines.Add("resources " + resources);
+            if (w.AssemblyMetadata || (w.Dynamic && anyAssemblyReader)) lines.Add("assembly-images " + assemblyImages);
             var files = contentNames.Where(n => w.Strings.Any(s => s.Contains(n, StringComparison.Ordinal))).OrderBy(n => n, StringComparer.Ordinal).ToList();
             units[t.Name] = new
             {
