@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import re
+import time
 
 from . import github
 
@@ -42,6 +43,35 @@ def pin_ref(number):
 
 def reject_ref(number):
     return f"refs/heads/lit/rejected/{number}"
+
+
+# Right after the branch moves, GitHub answers UNKNOWN for open PRs while it recomputes whether they
+# can merge. Such a PR is read again up to this many times, this many seconds apart.
+SETTLE_READS, SETTLE_PAUSE = 6, 5
+
+
+def settle(repository, sources, context):
+    """`sources` ({number: (pr, pin)}) after reading again those only GitHub's recomputation may
+    hold back: open, not a draft, merge state UNKNOWN and the required status passed on the head. A
+    check still running is never waited for: a push starts a pass too, and the pushed PR reads UNKNOWN
+    then. What is still UNKNOWN after the last read is returned as it is."""
+    for _ in range(SETTLE_READS):
+        unknown = sorted(
+            n
+            for n, (pr, _) in sources.items()
+            if pr
+            and pr.get("state") == "OPEN"
+            and pr.get("isDraft") is False
+            and pr.get("mergeStateStatus") == "UNKNOWN"
+            and (trusted_status(repository, pr, pr["headRefOid"], context) or {}).get("state") == "SUCCESS"
+        )
+        if not unknown:
+            break
+        named = ", ".join(f"#{n}" for n in unknown)
+        print(f"GitHub is still working out whether {named} can merge; reading them again in {SETTLE_PAUSE}s.", flush=True)
+        time.sleep(SETTLE_PAUSE)
+        sources.update(pull_many(repository, unknown))
+    return sources
 
 
 def pull_many(repository, numbers):

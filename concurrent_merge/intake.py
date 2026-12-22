@@ -30,6 +30,7 @@ from .intake_guard import (
     reject_ref,
     pull,
     pull_many,
+    settle,
     trusted_status,
     verify_sources,
 )
@@ -507,9 +508,11 @@ class Intake:
             edits.append((history, "", old))
 
     def register(self, numbers):
+        sources = settle(self.repository, pull_many(self.repository, numbers), self.context)
+        # Read after any waiting above, so the leases are no older than they need to be.
         refs, edits, returned = self.refs(), [], []
         admitted = 0
-        for n, (pr, _) in pull_many(self.repository, numbers).items():
+        for n, (pr, _) in sources.items():
             head = pr["headRefOid"] if pr else ""
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
@@ -662,7 +665,7 @@ class Intake:
             for n, head in (selected if selected is not None else sorted(pins.items()))
             if pins.get(n) == head
         ]
-        sources = pull_many(self.repository, (n for n, _ in requests))
+        sources = settle(self.repository, pull_many(self.repository, (n for n, _ in requests)), self.context)
         for n, head in requests:
             pr, pin = sources[n]
             reason = eligibility(self.repository, self.branch, pr, head, self.context)

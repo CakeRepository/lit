@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from concurrent_merge.intake import Intake, UncertainPush
 from concurrent_merge.engine import Repo
@@ -703,6 +703,63 @@ class RejectionTests(unittest.TestCase):
         # The new push takes the PR back: the label lit put on it comes off.
         self.rest.assert_called_once_with("DELETE", "repos/owner/repo/issues/1/labels/lit-returned")
         self.assertEqual(out, [f"Took #1 back at {new[:12]}."])
+
+
+class UnknownMergeStateTests(unittest.TestCase):
+    """GitHub answers UNKNOWN for a while after the branch moves, while it recomputes mergeability."""
+
+    HEAD = "a" * 40
+    WAITING = "GitHub is still working out whether #1 can merge; reading them again in 5s."
+    HELD = "Hold #1: source review or branch requirements are incomplete (UNKNOWN)"
+
+    def source(self, merge, check):
+        status = dict(context="trusted", state=check, creator=dict(login="github-actions"),
+                      targetUrl="https://github.com/owner/repo/actions/runs/1")
+        return dict(state="OPEN", isDraft=False, isCrossRepository=False, headRefOid=self.HEAD, headRefName="topic",
+                    baseRefName="main", mergeStateStatus=merge, reviewDecision=None, isInMergeQueue=False,
+                    autoMergeRequest=None, unresolvedReview=False, headRepository=dict(nameWithOwner="owner/repo"),
+                    commits=dict(nodes=[dict(commit=dict(oid=self.HEAD, status=dict(contexts=[status])))]))
+
+    def register(self, states, check="SUCCESS"):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        reads = [{1: (self.source(state, check), None)} for state in states]
+        out = []
+        with (
+            patch.object(api, "refs", return_value={api.target: "c" * 40}),
+            patch(Intake.__module__ + ".pull_many", side_effect=reads[:1]),
+            patch(pull_many.__module__ + ".pull_many", side_effect=reads[1:]) as again,
+            patch.object(api, "fetch_commits"),
+            patch.object(api, "push") as push,
+            patch(pull_many.__module__ + ".time.sleep") as sleep,
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            try:
+                api.register([1])
+            except Ineligible:
+                pass
+        self.assertEqual(again.call_args_list, [call("owner/repo", [1])] * (len(states) - 1))
+        self.assertEqual(sleep.call_args_list, [call(5)] * (len(states) - 1))
+        return push, out
+
+    def test_a_source_unknown_twice_is_read_again_and_pinned(self):
+        push, out = self.register(["UNKNOWN", "UNKNOWN", "CLEAN"])
+        push.assert_called_once_with([("refs/heads/lit/ready/1", "", self.HEAD)])
+        self.assertEqual(out, [self.WAITING] * 2)
+
+    def test_a_source_still_unknown_after_the_bounded_reads_is_held(self):
+        push, out = self.register(["UNKNOWN"] * 7)
+        push.assert_not_called()
+        self.assertEqual(out, [self.WAITING] * 6 + [self.HELD])
+
+    def test_a_source_whose_check_is_still_running_is_not_waited_for(self):
+        push, out = self.register(["UNKNOWN"], check="PENDING")
+        push.assert_not_called()
+        self.assertEqual(out, [self.HELD])
+
+    def test_nothing_unknown_means_no_extra_read_and_no_pause(self):
+        push, out = self.register(["CLEAN"])
+        push.assert_called_once()
+        self.assertEqual(out, [])
 
 
 class ReturnTests(unittest.TestCase):

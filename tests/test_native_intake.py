@@ -1422,6 +1422,51 @@ exec "$REAL_GIT" "$@"
         self.assertTrue(all(m["body"]["body"].startswith("Wheels down. Batch #77 landed on `main` with 1 other PR.")
                             for m in notes))
 
+    def test_a_batch_cut_right_after_a_landing_reads_an_unknown_pr_again_and_takes_both(self):
+        # Batch #77 has just landed. GitHub does not yet know whether #3 can merge onto the new main.
+        self.pinned_batch()
+        git(self.remote, "update-ref", "refs/heads/main", self.tip)
+        fresh = [self.extra_pr(n) for n in (3, 4)]
+        for n, head in fresh:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.tip, changes=[dict(number=n, head=h, author="dev") for n, h in fresh])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "next").batch(self.tip, verified_changes(repo, snapshot), lambda _: "model")
+        self.prs[78] = self.pr(78, tip)
+        self.pulls([3, 4])
+        rule = self.rules[-1]
+        clean = rule.pop("reply")
+        unknown = json.loads(json.dumps(clean))
+        unknown["data"]["repository"]["p3"]["mergeStateStatus"] = "UNKNOWN"
+        rule["replies"] = [unknown] + [clean] * 8
+        self.pulls([1, 2])
+        self.pulls([78])
+        for number, head, state in [(77, self.tip, "MERGED"), (78, tip, "OPEN")]:
+            branch = f"codex/ci/lit-v1/{self.base if number == 77 else self.tip}/{head}"
+            row = dict(number=number, state=state, headRefOid=head, isCrossRepository=False, url="fixture", mergedAt=WHEN)
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))),
+                     dict(owner="owner", name="repo", base="main", head=branch))
+        prior = self.rules[-1]
+        prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+        self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+        self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                 dict(pr="pr78", head=tip))
+        side = self.parity("drain", "--no-wait")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["members"], fresh)
+
+    def test_a_tick_holds_a_pr_github_never_settles_on_after_the_bounded_reads(self):
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=1, pull_request={})])
+        self.prs[1]["mergeStateStatus"] = "UNKNOWN"
+        self.pulls([1])
+        side = self.parity("tick")
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
     def boarding(self, *, green=WHEN, pending="PENDING"):
         """Source 1 is ready; source 2 is still running the required check (or not)."""
         status = self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]

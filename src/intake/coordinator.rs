@@ -1579,7 +1579,7 @@ pub(super) fn generation() -> guard::Generation {
     )
 }
 
-fn pause(seconds: u64) {
+pub(super) fn pause(seconds: u64) {
     PAUSES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if crate::parity::epoch().is_none() {
         std::thread::sleep(Duration::from_secs(seconds));
