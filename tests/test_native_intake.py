@@ -1,4 +1,5 @@
 """Exercise the protected queue against two private remotes and recorded GitHub observations."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -968,6 +969,80 @@ class IntakeCLI(unittest.TestCase):
         side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), again)
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    def overtake_flight(self, aboard, age, overtaken, **record):
+        """A batch of `aboard` that started `age` seconds ago and is still checking, while #2 has passed
+        its full suite on main's tip."""
+        heads = dict(self.members)
+        heads.update(self.extra_pr(n) for n in aboard if n not in heads)
+        members = [[n, heads[n]] for n in aboard]
+        started = datetime.fromtimestamp(int(EPOCH) - age, timezone.utc).isoformat()
+        repo = Repo(self.remote)
+
+        def cut(base, name):
+            snapshot = dict(base=base, changes=[dict(number=n, head=h, author="dev") for n, h in members])
+            with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+                return Engine(repo, self.root / name).batch(base, verified_changes(repo, snapshot), lambda _: "model")[0]
+
+        first = cut(self.base, "first")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{first}", first)
+        for n in {*aboard, 2}:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", heads[n])
+        self.lock(dict(base=self.base, tip=first, members=members, remaining=[], started=started,
+                       direct="not an exact landing", **record), parent=first)
+        self.full_suite(2)
+        # A check time after the clock keeps the timing line out of the compared output.
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        batches = [(77, self.base, first)]
+        if overtaken and aboard != [2]:
+            batches.append((79, heads[2], cut(heads[2], "again")))
+        for n, _, tip in batches:
+            self.prs[n] = self.pr(n, tip)
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls(sorted(aboard))
+        for n in {2, *(n for n, _, _ in batches)}:
+            self.pulls([n])
+        for n, base, tip in batches:
+            row = dict(number=n, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))),
+                     dict(owner="owner", name="repo", base="main", head=f"codex/ci/lit-v1/{base}/{tip}"))
+        if len(batches) > 1:
+            prior = self.rules[-1]
+            prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+            self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+            self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
+        before = git(self.remote, "show-ref")
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        if overtaken:
+            self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), heads[2])
+        else:
+            self.assertEqual(git(remote, "show-ref"), before)
+            self.assertEqual(self.mutations(side), [])
+
+    def test_a_proven_pr_leaves_a_nearly_done_batch_of_seven_alone(self):
+        self.overtake_flight([1, 3, 4, 5, 6, 7, 8], age=24 * 60, overtaken=False)
+
+    def test_a_proven_pr_overtakes_a_batch_of_seven_that_just_started(self):
+        self.overtake_flight([1, 3, 4, 5, 6, 7, 8], age=0, overtaken=True)
+
+    def test_a_proven_pr_overtakes_one_other_pr_after_fifteen_minutes(self):
+        self.overtake_flight([1], age=15 * 60, overtaken=True)
+
+    def test_a_proven_pr_waits_for_one_other_pr_that_has_flown_twenty_five_minutes(self):
+        self.overtake_flight([1], age=25 * 60, overtaken=False)
+
+    def test_the_loss_limit_holds_to_the_last_second_of_a_batchs_first_hour(self):
+        self.overtake_flight([1], age=3599, overtaken=False)
+
+    def test_a_batch_an_hour_old_is_stuck_and_is_overtaken(self):
+        self.overtake_flight([1], age=3600, overtaken=True)
+
+    def test_a_proven_pr_alone_aboard_lands_however_long_it_flew_once_the_retry_hold_expires(self):
+        self.overtake_flight([2], age=3600, overtaken=True, retry_after_overtake=True)
 
     def test_a_proven_pr_aboard_a_batch_of_two_lands_alone_and_the_other_flies_again(self):
         # An exact landing never takes two PRs, so #2's proof on main's tip lands #2 now.

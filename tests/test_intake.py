@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
@@ -760,6 +761,36 @@ class UnknownMergeStateTests(unittest.TestCase):
         push, out = self.register(["CLEAN"])
         push.assert_called_once()
         self.assertEqual(out, [])
+
+
+class OvertakeLossTests(unittest.TestCase):
+    """The line a proven PR gets while it waits; parity holds the binary to the same words."""
+
+    def overtake(self, aboard):
+        api = Intake("owner/repo", "main", "trusted", Mock(), direct_context="full", exact=True)
+        api.repo.run.return_value.returncode = 0
+        record = dict(tip="b" * 40, members=[[n, "c" * 40] for n in aboard], remaining=[],
+                      started=(datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat())
+        out = []
+        module = Intake.__module__
+        with (
+            patch.object(api, "pinned_ready", return_value=[(2, "a" * 40)]),
+            patch.object(api, "fetch_commits"),
+            patch.object(api, "holds_group") as holds,
+            patch(module + ".pull_many", return_value={2: ({}, "a" * 40)}),
+            patch(module + ".eligibility", return_value=None),
+            patch(module + ".trusted_status", return_value=dict(state="SUCCESS")),
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            self.assertIs(api.overtake({api.target: "d" * 40}, "lock", record), False)
+        holds.assert_not_called()
+        return out
+
+    def test_a_waiting_pr_is_told_how_much_it_would_throw_away(self):
+        for aboard, others in (([1], "1 other PR"), ([1, 3], "2 other PRs")):
+            [line] = self.overtake(aboard)
+            self.assertRegex(line, "^#2 passed its full on main's tip but waits: batch bbbbbbbbbbbb has "
+                             + others + r" aboard and has flown \d+s, and landing directly would start them over\.$")
 
 
 class ReturnTests(unittest.TestCase):

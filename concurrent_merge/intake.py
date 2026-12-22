@@ -135,6 +135,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+# The most batch time a lone PR may throw away by landing first, in PR-seconds: the seconds the batch
+# has flown times the other PRs aboard it.
+OVERTAKE_LOSS = 1200
+# A batch's first hour, in seconds: the loss limit holds only this long, and so does the retry an
+# overtaken batch is promised. A batch older than that is stuck, not nearly done.
+FIRST_HOUR = 3600
+
+
 # Artifacts of a trusted run that can hold cached-units receipts (validate.yml uploads artifacts/validation/).
 RECEIPT_ARTIFACTS = ("validation-timings-*", "lit-*")
 
@@ -1193,7 +1201,13 @@ class Intake:
         batch. A batch that holds a protected merge-queue group is not overtaken, nor one isolating
         a suspect group: ready PRs already fly beside that in the parallel lane. Only with
         --direct-drift none: there a batch of two never lands directly, while the file rule can land
-        proven PRs together. True when it landed."""
+        proven PRs together.
+
+        In a batch's first hour, overtaking may throw away at most OVERTAKE_LOSS, 20 PR-minutes: how long the batch has flown
+        times the other PRs aboard. That is 20 minutes of a batch with one other PR and about 3
+        minutes of a batch with seven, about what waiting for one more flight costs the PR that
+        wanted to go alone. A PR that is alone aboard may always land. After the first hour the batch is
+        stuck, and this limit no longer applies. True when it landed."""
         context = self.direct_context
         if (not context or not self.exact or "closing" in record or record.get("isolating")
                 or "successor_of" in record or record.get("individual") or "originals" in record):
@@ -1201,7 +1215,7 @@ class Intake:
         # The normal advance still runs first. Bound the retry in case its checks stall.
         if record.get("retry_after_overtake"):
             age = (datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds()
-            if 0 <= age < 3600:
+            if 0 <= age < FIRST_HOUR:
                 print(f"Batch {record['tip'][:12]} is retrying after a direct landing. Waiting for its checks before another overtake.", flush=True)
                 return False
         target = refs.get(self.target)
@@ -1241,6 +1255,12 @@ class Intake:
         branch = self.branch
         edits = [(pin_ref(n), h, ""), (self.target, target, h)]
         if flight:
+            others = len(aboard - {n})
+            flown = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds()))
+            if flown < FIRST_HOUR and flown * others > OVERTAKE_LOSS:
+                s = "" if others == 1 else "s"
+                print(f"#{n} passed its {context} on {branch}'s tip but waits: batch {flight} has {others} other PR{s} aboard and has flown {flown}s, and landing directly would start them over.", flush=True)
+                return False
             batch = self.holds_group(record)
             if batch:
                 print(f"#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)

@@ -98,6 +98,13 @@ pub(super) fn overlap(branch: &str, members: &[Footprint], extra: &[String]) -> 
         .map(|p| format!("the batch changes {p} outside its PRs"))
 }
 
+/// The most batch time a lone PR may throw away by landing first, in PR-seconds: the seconds the
+/// batch has flown times the other PRs aboard it.
+const OVERTAKE_LOSS: i64 = 1200;
+/// A batch's first hour, in seconds: the loss limit holds only this long, and so does the retry an
+/// overtaken batch is promised. A batch older than that is stuck, not nearly done.
+const FIRST_HOUR: i64 = 3600;
+
 impl Intake<'_> {
     /// A lost reply to a direct push could turn into another submission.
     /// A normal successful push needs no extra network round trip.
@@ -355,6 +362,11 @@ impl Intake<'_> {
     /// batch of two never lands directly, while the file rule can land proven PRs together.
     /// Give a displaced batch one uninterrupted retry. Bound the hold so a
     /// stalled check cannot block all independent direct landings forever.
+    /// In a batch's first hour, overtaking may throw away at most `OVERTAKE_LOSS`, 20 PR-minutes: how long the batch has
+    /// flown times the other PRs aboard. That is 20 minutes of a batch with one other PR and about
+    /// 3 minutes of a batch with seven, about what waiting for one more flight costs the PR that
+    /// wanted to go alone. A PR that is alone aboard costs nobody else and may always land. After the
+    /// first hour the batch is stuck, and this limit no longer applies.
     /// True when it landed.
     pub(super) fn overtake(&mut self, refs: &Refs, lock: &str, row: &Value) -> Result<bool> {
         let Some(context) = self.direct.clone().filter(|_| self.exact) else {
@@ -369,7 +381,7 @@ impl Intake<'_> {
             return Ok(false);
         }
         if row.get("retry_after_overtake").is_some_and(Value::truthy)
-            && (0..3600).contains(&seconds(row.field("started")?.string()?, &now()?)?)
+            && (0..FIRST_HOUR).contains(&seconds(row.field("started")?.string()?, &now()?)?)
         {
             println!("Batch {} is retrying after a direct landing. Waiting for its checks before another overtake.", short(row)?);
             return Ok(false);
@@ -429,7 +441,14 @@ impl Intake<'_> {
             (pin(n), h.clone(), String::new()),
             (self.target.clone(), target.clone(), h.clone()),
         ];
-        if flight.is_some() {
+        if let Some(t) = &flight {
+            let others = (aboard.len() - usize::from(aboard.contains(&n))) as i64;
+            let flown = seconds(row.field("started")?.string()?, &now()?)?.max(0);
+            if flown < FIRST_HOUR && flown * others > OVERTAKE_LOSS {
+                let s = if others == 1 { "" } else { "s" };
+                println!("#{n} passed its {context} on {branch}'s tip but waits: batch {t} has {others} other PR{s} aboard and has flown {flown}s, and landing directly would start them over.");
+                return Ok(false);
+            }
             if let Some(batch) = self.holds_group(row) {
                 println!("#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.");
                 return Ok(false);
