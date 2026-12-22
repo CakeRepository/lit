@@ -1598,13 +1598,18 @@ class Intake:
         and whose head lacks the branch's tip, up to date with the branch (GitHub's update-branch),
         so the check starts over on the tree a direct landing would put on the branch. A check already
         running on such an update is left to finish: lit restarts a running check once per pushed
-        revision, and a PR that goes green behind the branch is tested again in a batch."""
+        revision, and a PR that goes green behind the branch is tested again in a batch.
+
+        With --direct-drift none only one PR lands directly per tip of the branch, so an update pays
+        only for a PR that could land alone: no batch is in the air, and no other labelled PR is still
+        in the running (open, not a draft, on this branch and repository, not in conflict, not sent back,
+        its required check not failed). The others are left: a batch tests them on the branch anyway."""
         refs = self.refs()
         target = refs.get(self.target)
         if not target:
             return
         sources = pull_many(self.repository, numbers)
-        pending = []
+        pending, running_for = [], 0
         for n, (pr, _) in sources.items():
             head = (pr or {}).get("headRefOid") or ""
             status = pr and trusted_status(self.repository, pr, head, self.context)
@@ -1616,11 +1621,15 @@ class Intake:
                 or pr["baseRefName"] != self.branch
                 or pr["isCrossRepository"] is not False
                 or (pr.get("headRepository") or {}).get("nameWithOwner") != self.repository
-                or head in (refs.get(pin_ref(n)), refs.get(reject_ref(n)))
-                or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
+                or head == refs.get(reject_ref(n))
+                or (status or {}).get("state") in ("FAILURE", "ERROR")
             ):
                 continue
-            pending.append((n, head, pr.get("mergeStateStatus") == "DIRTY", (status or {}).get("state") == "PENDING"))
+            dirty = pr.get("mergeStateStatus") == "DIRTY"
+            running_for += not dirty
+            if head == refs.get(pin_ref(n)) or (status or {}).get("state") == "SUCCESS":
+                continue
+            pending.append((n, head, dirty, (status or {}).get("state") == "PENDING"))
         # Keep the same fetch hints as the binary, checking ancestry individually here.
         heads = [head for _, head, dirty, _ in pending if not dirty]
         fetched = False
@@ -1630,6 +1639,12 @@ class Intake:
                 fetched = True
             except (RuntimeError, Ineligible, subprocess.CalledProcessError):
                 pass
+        flight = None
+        if self.exact and running_for == 1 and pending and self.active in refs:
+            tip = self.state(refs[self.active]).get("tip")
+            flight = tip and tip[:12]
+        shared = self.exact and running_for > 1
+        left = []
         for n, head, dirty, running in pending:
             if dirty:
                 print(f"Left #{n} behind {self.branch}: it conflicts with {self.branch}, so GitHub cannot update it.", flush=True)
@@ -1649,6 +1664,9 @@ class Intake:
                     flush=True,
                 )
                 continue
+            if shared or flight:
+                left.append(f"#{n}")
+                continue
             try:
                 github.rest("PUT", f"repos/{self.repository}/pulls/{n}/update-branch", body=dict(expected_head_sha=head))
             except github.GitHubError as error:
@@ -1659,6 +1677,15 @@ class Intake:
                 f"its {self.context} now runs on the tree that would land.",
                 flush=True,
             )
+        if left:
+            named = ", ".join(left)
+            if flight:
+                why = f"batch {flight} is in the air, so it cannot land alone."
+            elif len(left) == 1:
+                why = f"it shares a batch, which tests it on {self.branch}."
+            else:
+                why = f"they share a batch, which tests them on {self.branch}."
+            print(f"Left {named} behind {self.branch}: {why}", flush=True)
 
     def is_update_from(self, head, target):
         """Whether a head is itself an update from the branch: a merge with a parent already on the tip."""

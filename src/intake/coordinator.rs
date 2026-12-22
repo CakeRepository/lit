@@ -902,6 +902,11 @@ impl Intake<'_> {
     /// pinned or sent-back head, a green or red one, and one GitHub will not update stay as they are.
     /// A check already running on such an update is left to finish: lit restarts a running check
     /// once per pushed revision, and a PR that goes green behind the branch is tested again in a batch.
+    ///
+    /// With `--direct-drift none` only one PR lands directly per tip of the branch, so an update pays
+    /// only for a PR that could land alone: no batch is in the air, and no other labelled PR is still
+    /// in the running (open, not a draft, on this branch and repository, not in conflict, not sent back,
+    /// its required check not failed). The others are left: a batch tests them on the branch anyway.
     fn freshen(
         &mut self,
         numbers: &[u64],
@@ -913,6 +918,7 @@ impl Intake<'_> {
         };
         let branch = self.src.branch;
         let mut pending = Vec::new();
+        let mut running_for = 0;
         for n in numbers {
             let Some((pr, _)) = sources.get(n) else {
                 continue;
@@ -929,19 +935,17 @@ impl Intake<'_> {
                     .get("headRepository")
                     .and_then(|r| string(r, "nameWithOwner"))
                     != Some(self.src.repository)
-                || [pin(*n), rejected(*n)]
-                    .iter()
-                    .any(|r| refs.get(r).map(String::as_str) == Some(head))
-                || status.is_some_and(|s| matches!(s, "SUCCESS" | "FAILURE" | "ERROR"))
+                || refs.get(&rejected(*n)).map(String::as_str) == Some(head)
+                || status.is_some_and(|s| matches!(s, "FAILURE" | "ERROR"))
             {
                 continue;
             }
-            pending.push((
-                n,
-                head,
-                string(pr, "mergeStateStatus") == Some("DIRTY"),
-                status == Some("PENDING"),
-            ));
+            let dirty = string(pr, "mergeStateStatus") == Some("DIRTY");
+            running_for += usize::from(!dirty);
+            if refs.get(&pin(*n)).map(String::as_str) == Some(head) || status == Some("SUCCESS") {
+                continue;
+            }
+            pending.push((n, head, dirty, status == Some("PENDING")));
         }
         // Check only pending, non-conflicting heads. If the bulk read fails, keep
         // updating the others and report failures separately as before.
@@ -955,6 +959,14 @@ impl Intake<'_> {
         } else {
             None
         };
+        let flight = match refs.get(&self.active) {
+            Some(lock) if self.exact && running_for == 1 && !pending.is_empty() => {
+                string(&self.state(lock)?, "tip").map(|t| t.chars().take(12).collect::<String>())
+            }
+            _ => None,
+        };
+        let shared = self.exact && running_for > 1;
+        let mut left = Vec::new();
         for (n, head, dirty, running) in pending {
             if dirty {
                 println!("Left #{n} behind {branch}: it conflicts with {branch}, so GitHub cannot update it.");
@@ -979,6 +991,10 @@ impl Intake<'_> {
                 );
                 continue;
             }
+            if shared || flight.is_some() {
+                left.push(format!("#{n}"));
+                continue;
+            }
             let path = format!("repos/{}/pulls/{n}/update-branch", self.src.repository);
             match self
                 .src
@@ -991,6 +1007,14 @@ impl Intake<'_> {
                     self.src.context
                 ),
                 Err(e) => println!("Left #{n} behind {branch}: GitHub would not update it ({e})."),
+            }
+        }
+        if !left.is_empty() {
+            let named = left.join(", ");
+            match &flight {
+                Some(tip) => println!("Left {named} behind {branch}: batch {tip} is in the air, so it cannot land alone."),
+                None if left.len() == 1 => println!("Left {named} behind {branch}: it shares a batch, which tests it on {branch}."),
+                None => println!("Left {named} behind {branch}: they share a batch, which tests them on {branch}."),
             }
         }
         Ok(())

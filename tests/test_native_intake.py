@@ -1146,6 +1146,88 @@ class IntakeCLI(unittest.TestCase):
         self.assertIn(self.members[0][1], json.dumps(puts[0]))
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), moved)
 
+    def behind(self, labelled, *, check="PENDING"):
+        """The labelled PRs, each behind main with its check at `check`, and an update rule for each."""
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in labelled])
+        for n in labelled:
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = check
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+            self.rules.append(dict(method="PUT", path=f"/repos/{REPO}/pulls/{n}/update-branch", reply={}))
+
+    def updates(self, *args):
+        side = self.parity(*args, "tick", "--freshen")
+        return [int(m["path"].split("/")[-2]) for m in self.mutations(side) if m.get("method") == "PUT"]
+
+    EXACT = ("--direct-context", "full", "--direct-drift", "none")
+
+    def test_freshen_updates_a_lone_waiting_pr_when_only_one_can_land(self):
+        self.advance_main()
+        self.behind([1])
+        self.pulls([1])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_leaves_two_waiting_prs_that_would_share_a_batch(self):
+        self.advance_main()
+        self.behind([1, 2])
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+        # Under the file rule both can land, so both are updated as before.
+        self.assertEqual(self.updates("--direct-context", "full"), [1, 2])
+
+    def test_freshen_counts_a_green_pr_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        # Green but not ready, so the tick cuts no batch from it.
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "SUCCESS"
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+
+    def test_freshen_counts_a_pinned_pr_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        git(self.remote, "update-ref", "refs/heads/lit/ready/2", self.members[1][1])
+        self.pulls([1, 2])
+        self.pulls([2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+
+    def test_freshen_does_not_count_a_pr_in_conflict_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        self.prs[2]["mergeStateStatus"] = "DIRTY"
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_does_not_count_a_pr_sent_back_at_its_head(self):
+        self.advance_main()
+        self.behind([1, 2])
+        git(self.remote, "update-ref", "refs/heads/lit/rejected/2", self.members[1][1])
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_leaves_a_lone_pr_while_a_batch_is_in_the_air(self):
+        moved = self.advance_main()
+        one, two = self.members
+        repo = Repo(self.remote)
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            first, _ = Engine(repo, self.root / "first").batch(
+                moved, verified_changes(repo, dict(base=moved, changes=[dict(number=1, head=one[1], author="dev")])),
+                lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{moved}/{first}", first)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/1", one[1])
+        self.lock(dict(base=moved, tip=first, members=[one], remaining=[], started=WHEN,
+                       direct="#1's full is PENDING"), parent=first)
+        self.behind([2])
+        self.prs[77] = self.pr(77, first)
+        self.prs[77]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[77]["mergeStateStatus"] = "BLOCKED"
+        for numbers in ([1], [2], [77]):
+            self.pulls(numbers)
+        row = dict(number=77, state="OPEN", headRefOid=first, isCrossRepository=False, url="fixture")
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.assertEqual(self.updates(*self.EXACT), [])
+
     def test_freshen_does_not_ask_github_to_update_a_pr_that_conflicts_with_main(self):
         self.advance_main()
         self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",

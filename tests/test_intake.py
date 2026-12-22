@@ -793,6 +793,49 @@ class OvertakeLossTests(unittest.TestCase):
                              + others + r" aboard and has flown \d+s, and landing directly would start them over\.$")
 
 
+class FreshenLineTests(unittest.TestCase):
+    """The lines for PRs left behind; parity holds the binary to the same words."""
+
+    def freshen(self, states, flight=None, pinned=()):
+        api = Intake("owner/repo", "main", "trusted", Mock(), direct_context="full", exact=True)
+        api.repo.run.return_value.returncode = 1
+        prs = {n: (dict(state="OPEN", isDraft=False, baseRefName="main", isCrossRepository=False,
+                        headRefOid=str(n) * 40, headRepository=dict(nameWithOwner="owner/repo"),
+                        mergeStateStatus=state), None) for n, state in enumerate(states, 1)}
+        out = []
+        module = Intake.__module__
+        refs = {api.target: "d" * 40, api.active: "lock",
+                **{f"refs/heads/lit/ready/{n}": str(n) * 40 for n in pinned}}
+        with (
+            patch.object(api, "refs", return_value=refs),
+            patch.object(api, "state", return_value=dict(tip=flight) if flight else {}),
+            patch.object(api, "fetch_commits"),
+            patch(module + ".pull_many", return_value=prs),
+            patch(module + ".trusted_status", return_value=None),
+            patch(module + ".github.rest") as rest,
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            api.bring_up_to_date(list(prs))
+        return rest.call_count, out
+
+    def test_prs_sharing_a_batch_get_one_line_and_a_conflict_still_gets_its_own(self):
+        self.assertEqual(self.freshen(["BLOCKED", "DIRTY", "BLOCKED"]), (0, [
+            "Left #2 behind main: it conflicts with main, so GitHub cannot update it.",
+            "Left #1, #3 behind main: they share a batch, which tests them on main."]))
+        self.assertEqual(self.freshen(["BLOCKED", "BLOCKED"], pinned=[2]), (0, [
+            "Left #1 behind main: it shares a batch, which tests it on main."]))
+
+    def test_a_pr_in_conflict_is_not_company(self):
+        self.assertEqual(self.freshen(["BLOCKED", "DIRTY"]), (1, [
+            "Brought #1 up to date with main at dddddddddddd: its trusted now runs on the tree that would land.",
+            "Left #2 behind main: it conflicts with main, so GitHub cannot update it."]))
+
+    def test_a_lone_pr_is_told_which_batch_is_in_the_air(self):
+        self.assertEqual(self.freshen(["BLOCKED"], flight="b" * 40), (0, [
+            "Left #1 behind main: batch bbbbbbbbbbbb is in the air, so it cannot land alone."]))
+        self.assertEqual(self.freshen(["BLOCKED"])[0], 1)
+
+
 class ReturnTests(unittest.TestCase):
     """A rejected source goes back to its author with what failed, against which main commit."""
 
