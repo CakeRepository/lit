@@ -1,4 +1,5 @@
 """Exercise the protected queue against two private remotes and recorded GitHub observations."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -969,6 +970,80 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), again)
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
+    def overtake_flight(self, aboard, age, overtaken, **record):
+        """A batch of `aboard` that started `age` seconds ago and is still checking, while #2 has passed
+        its full suite on main's tip."""
+        heads = dict(self.members)
+        heads.update(self.extra_pr(n) for n in aboard if n not in heads)
+        members = [[n, heads[n]] for n in aboard]
+        started = datetime.fromtimestamp(int(EPOCH) - age, timezone.utc).isoformat()
+        repo = Repo(self.remote)
+
+        def cut(base, name):
+            snapshot = dict(base=base, changes=[dict(number=n, head=h, author="dev") for n, h in members])
+            with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+                return Engine(repo, self.root / name).batch(base, verified_changes(repo, snapshot), lambda _: "model")[0]
+
+        first = cut(self.base, "first")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{first}", first)
+        for n in {*aboard, 2}:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", heads[n])
+        self.lock(dict(base=self.base, tip=first, members=members, remaining=[], started=started,
+                       direct="not an exact landing", **record), parent=first)
+        self.full_suite(2)
+        # A check time after the clock keeps the timing line out of the compared output.
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        batches = [(77, self.base, first)]
+        if overtaken and aboard != [2]:
+            batches.append((79, heads[2], cut(heads[2], "again")))
+        for n, _, tip in batches:
+            self.prs[n] = self.pr(n, tip)
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls(sorted(aboard))
+        for n in {2, *(n for n, _, _ in batches)}:
+            self.pulls([n])
+        for n, base, tip in batches:
+            row = dict(number=n, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))),
+                     dict(owner="owner", name="repo", base="main", head=f"codex/ci/lit-v1/{base}/{tip}"))
+        if len(batches) > 1:
+            prior = self.rules[-1]
+            prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+            self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+            self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
+        before = git(self.remote, "show-ref")
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        if overtaken:
+            self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), heads[2])
+        else:
+            self.assertEqual(git(remote, "show-ref"), before)
+            self.assertEqual(self.mutations(side), [])
+
+    def test_a_proven_pr_leaves_a_nearly_done_batch_of_seven_alone(self):
+        self.overtake_flight([1, 3, 4, 5, 6, 7, 8], age=24 * 60, overtaken=False)
+
+    def test_a_proven_pr_overtakes_a_batch_of_seven_that_just_started(self):
+        self.overtake_flight([1, 3, 4, 5, 6, 7, 8], age=0, overtaken=True)
+
+    def test_a_proven_pr_overtakes_one_other_pr_after_fifteen_minutes(self):
+        self.overtake_flight([1], age=15 * 60, overtaken=True)
+
+    def test_a_proven_pr_waits_for_one_other_pr_that_has_flown_twenty_five_minutes(self):
+        self.overtake_flight([1], age=25 * 60, overtaken=False)
+
+    def test_the_loss_limit_holds_to_the_last_second_of_a_batchs_first_hour(self):
+        self.overtake_flight([1], age=3599, overtaken=False)
+
+    def test_a_batch_an_hour_old_is_stuck_and_is_overtaken(self):
+        self.overtake_flight([1], age=3600, overtaken=True)
+
+    def test_a_proven_pr_alone_aboard_lands_however_long_it_flew_once_the_retry_hold_expires(self):
+        self.overtake_flight([2], age=3600, overtaken=True, retry_after_overtake=True)
+
     def test_a_proven_pr_aboard_a_batch_of_two_lands_alone_and_the_other_flies_again(self):
         # An exact landing never takes two PRs, so #2's proof on main's tip lands #2 now.
         one, two = self.members
@@ -1070,6 +1145,88 @@ class IntakeCLI(unittest.TestCase):
         self.assertIn("/pulls/1/update-branch", json.dumps(puts[0]))
         self.assertIn(self.members[0][1], json.dumps(puts[0]))
         self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), moved)
+
+    def behind(self, labelled, *, check="PENDING"):
+        """The labelled PRs, each behind main with its check at `check`, and an update rule for each."""
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in labelled])
+        for n in labelled:
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = check
+            self.prs[n]["mergeStateStatus"] = "BLOCKED"
+            self.rules.append(dict(method="PUT", path=f"/repos/{REPO}/pulls/{n}/update-branch", reply={}))
+
+    def updates(self, *args):
+        side = self.parity(*args, "tick", "--freshen")
+        return [int(m["path"].split("/")[-2]) for m in self.mutations(side) if m.get("method") == "PUT"]
+
+    EXACT = ("--direct-context", "full", "--direct-drift", "none")
+
+    def test_freshen_updates_a_lone_waiting_pr_when_only_one_can_land(self):
+        self.advance_main()
+        self.behind([1])
+        self.pulls([1])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_leaves_two_waiting_prs_that_would_share_a_batch(self):
+        self.advance_main()
+        self.behind([1, 2])
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+        # Under the file rule both can land, so both are updated as before.
+        self.assertEqual(self.updates("--direct-context", "full"), [1, 2])
+
+    def test_freshen_counts_a_green_pr_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        # Green but not ready, so the tick cuts no batch from it.
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "SUCCESS"
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+
+    def test_freshen_counts_a_pinned_pr_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        git(self.remote, "update-ref", "refs/heads/lit/ready/2", self.members[1][1])
+        self.pulls([1, 2])
+        self.pulls([2])
+        self.assertEqual(self.updates(*self.EXACT), [])
+
+    def test_freshen_does_not_count_a_pr_in_conflict_as_company(self):
+        self.advance_main()
+        self.behind([1, 2])
+        self.prs[2]["mergeStateStatus"] = "DIRTY"
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_does_not_count_a_pr_sent_back_at_its_head(self):
+        self.advance_main()
+        self.behind([1, 2])
+        git(self.remote, "update-ref", "refs/heads/lit/rejected/2", self.members[1][1])
+        self.pulls([1, 2])
+        self.assertEqual(self.updates(*self.EXACT), [1])
+
+    def test_freshen_leaves_a_lone_pr_while_a_batch_is_in_the_air(self):
+        moved = self.advance_main()
+        one, two = self.members
+        repo = Repo(self.remote)
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            first, _ = Engine(repo, self.root / "first").batch(
+                moved, verified_changes(repo, dict(base=moved, changes=[dict(number=1, head=one[1], author="dev")])),
+                lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{moved}/{first}", first)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/1", one[1])
+        self.lock(dict(base=moved, tip=first, members=[one], remaining=[], started=WHEN,
+                       direct="#1's full is PENDING"), parent=first)
+        self.behind([2])
+        self.prs[77] = self.pr(77, first)
+        self.prs[77]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[77]["mergeStateStatus"] = "BLOCKED"
+        for numbers in ([1], [2], [77]):
+            self.pulls(numbers)
+        row = dict(number=77, state="OPEN", headRefOid=first, isCrossRepository=False, url="fixture")
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.assertEqual(self.updates(*self.EXACT), [])
 
     def test_freshen_does_not_ask_github_to_update_a_pr_that_conflicts_with_main(self):
         self.advance_main()
@@ -1421,6 +1578,51 @@ exec "$REAL_GIT" "$@"
                          [f"/repos/{REPO}/issues/1/comments", f"/repos/{REPO}/issues/2/comments"])
         self.assertTrue(all(m["body"]["body"].startswith("Wheels down. Batch #77 landed on `main` with 1 other PR.")
                             for m in notes))
+
+    def test_a_batch_cut_right_after_a_landing_reads_an_unknown_pr_again_and_takes_both(self):
+        # Batch #77 has just landed. GitHub does not yet know whether #3 can merge onto the new main.
+        self.pinned_batch()
+        git(self.remote, "update-ref", "refs/heads/main", self.tip)
+        fresh = [self.extra_pr(n) for n in (3, 4)]
+        for n, head in fresh:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.tip, changes=[dict(number=n, head=h, author="dev") for n, h in fresh])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "next").batch(self.tip, verified_changes(repo, snapshot), lambda _: "model")
+        self.prs[78] = self.pr(78, tip)
+        self.pulls([3, 4])
+        rule = self.rules[-1]
+        clean = rule.pop("reply")
+        unknown = json.loads(json.dumps(clean))
+        unknown["data"]["repository"]["p3"]["mergeStateStatus"] = "UNKNOWN"
+        rule["replies"] = [unknown] + [clean] * 8
+        self.pulls([1, 2])
+        self.pulls([78])
+        for number, head, state in [(77, self.tip, "MERGED"), (78, tip, "OPEN")]:
+            branch = f"codex/ci/lit-v1/{self.base if number == 77 else self.tip}/{head}"
+            row = dict(number=number, state=state, headRefOid=head, isCrossRepository=False, url="fixture", mergedAt=WHEN)
+            self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[row]))),
+                     dict(owner="owner", name="repo", base="main", head=branch))
+        prior = self.rules[-1]
+        prior["replies"] = [dict(data=dict(repository=dict(pullRequests=dict(nodes=[])))), prior.pop("reply")]
+        self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+        self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                 dict(pr="pr78", head=tip))
+        side = self.parity("drain", "--no-wait")
+        record = json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["members"], fresh)
+
+    def test_a_tick_holds_a_pr_github_never_settles_on_after_the_bounded_reads(self):
+        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=1, pull_request={})])
+        self.prs[1]["mergeStateStatus"] = "UNKNOWN"
+        self.pulls([1])
+        side = self.parity("tick")
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
     def boarding(self, *, green=WHEN, pending="PENDING"):
         """Source 1 is ready; source 2 is still running the required check (or not)."""

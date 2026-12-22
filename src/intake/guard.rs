@@ -2,6 +2,10 @@
 use super::*;
 /// A pending status older than this (seconds) is stuck, not close.
 const PENDING_FRESH: i64 = 3600;
+/// Right after the branch moves, GitHub answers UNKNOWN for open PRs while it recomputes whether
+/// they can merge. Such a PR is read again up to this many times, this many seconds apart.
+const SETTLE_READS: usize = 6;
+const SETTLE_PAUSE: u64 = 5;
 pub(super) const SOURCE_BATCH: usize = 25;
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
 pub(super) fn pin(n: u64) -> String {
@@ -320,6 +324,47 @@ impl Sources<'_> {
                     .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
         )
     }
+    /// `sources` after reading again those only GitHub's recomputation may hold back: open, not a
+    /// draft, merge state UNKNOWN and the required status passed on the head. A check still running
+    /// is never waited for: a push starts a pass too, and the pushed PR reads UNKNOWN then. What is
+    /// still UNKNOWN after the last read is returned as it is.
+    pub fn settle(&self, sources: Pulled) -> Result<Pulled> {
+        self.settle_with(sources, |numbers| {
+            super::coordinator::pause(SETTLE_PAUSE);
+            self.pull_fresh(numbers)
+        })
+    }
+    fn settle_with(
+        &self,
+        mut sources: Pulled,
+        mut reread: impl FnMut(&[u64]) -> Result<Pulled>,
+    ) -> Result<Pulled> {
+        for _ in 0..SETTLE_READS {
+            let unknown: Vec<u64> = sources
+                .iter()
+                .filter(|(_, (pr, _))| {
+                    string(pr, "state") == Some("OPEN")
+                        && pr.get("isDraft") == Some(&Value::Bool(false))
+                        && string(pr, "mergeStateStatus") == Some("UNKNOWN")
+                        && string(pr, "headRefOid")
+                            .and_then(|head| self.trusted(pr, head))
+                            .and_then(|s| string(s, "state"))
+                            == Some("SUCCESS")
+                })
+                .map(|(n, _)| *n)
+                .collect();
+            if unknown.is_empty() {
+                break;
+            }
+            let named = unknown.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
+            println!(
+                "GitHub is still working out whether {} can merge; reading them again in {SETTLE_PAUSE}s.",
+                named.join(", ")
+            );
+            sources.extend(reread(&unknown)?);
+        }
+        Ok(sources)
+    }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
@@ -520,6 +565,53 @@ mod tests {
         assert!(src.pull_fresh(&[7]).is_err());
         super::super::coordinator::PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(src.pull_many(&[7]).is_err());
+    }
+    /// Only an open PR with a passed check is read again while UNKNOWN, a bounded number of times.
+    #[test]
+    fn only_a_passed_unknown_source_is_read_again_and_only_so_often() {
+        let client = Client::unreachable();
+        let src = Sources {
+            repository: "o/r",
+            branch: "main",
+            context: "trusted",
+            client: &client,
+            seen: Default::default(),
+        };
+        let head = "a".repeat(40);
+        let one = |state: &str, merge: &str| -> Pulled {
+            [(7, (pr(state, merge, "null", &head), None))]
+                .into_iter()
+                .collect()
+        };
+        // Returns what is left and how often it was read again, `clean_at` being the read that
+        // answers CLEAN.
+        let settle = |sources: Pulled, clean_at: usize| {
+            let mut reads = 0;
+            let left = src
+                .settle_with(sources, |numbers| {
+                    assert_eq!(numbers, [7]);
+                    reads += 1;
+                    Ok(one(
+                        "SUCCESS",
+                        if reads == clean_at {
+                            "CLEAN"
+                        } else {
+                            "UNKNOWN"
+                        },
+                    ))
+                })
+                .unwrap();
+            let why = src.eligibility(&left[&7].0, &head).unwrap();
+            (why, reads)
+        };
+        assert_eq!(settle(one("SUCCESS", "UNKNOWN"), 2), (None, 2));
+        let held = "source review or branch requirements are incomplete (UNKNOWN)";
+        assert_eq!(
+            settle(one("SUCCESS", "UNKNOWN"), 0),
+            (Some(held.into()), SETTLE_READS)
+        );
+        assert_eq!(settle(one("PENDING", "UNKNOWN"), 1), (Some(held.into()), 0));
+        assert_eq!(settle(one("SUCCESS", "CLEAN"), 1), (None, 0));
     }
     /// Only a running required check, with nothing else wrong, counts as close to ready.
     #[test]
