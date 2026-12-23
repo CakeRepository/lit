@@ -1665,6 +1665,17 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(sorted(units("plan")["decisions"]), ["left.test", "right.test"])
             self.assertEqual(affected(base), ["right.test"])
             self.assertEqual(affected(first), ["left.test", "right.test"])
+            # A change can bring back what the record of a newer main already read, while something else in that
+            # record no longer matches: here the worker. Only the commit the change starts from shows it.
+            units("shadow", "right.test")
+            commit(2, 3)
+            (repo / "worker").write_text((repo / "worker").read_text() + "\n")
+            git(repo, "commit", "-qam", "another worker")
+            base = git(repo, "rev-parse", "HEAD")
+            commit(2, 2)
+            self.assertEqual(affected(base), ["right.test"])
+            units("shadow", "right.test")
+            self.assertEqual(affected(base), [])  # its record passed with exactly this change
             (repo / "new.test").write_text("new")
             source.unlink()
             git(repo, "add", "-A")

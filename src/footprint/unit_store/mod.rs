@@ -415,7 +415,7 @@ fn execute(config: &Settings) -> Result<Value> {
         .iter()
         .map(|n| Ok((n.clone(), crate::store::unit_generation(&dir, n)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let since = config
+    let mut since = config
         .affected_by
         .as_deref()
         .map(|rev| plan::Since::new(&repo, rev))
@@ -426,7 +426,7 @@ fn execute(config: &Settings) -> Result<Value> {
         &mut work,
         config,
         Some(&epochs),
-        since.as_ref(),
+        since.as_mut(),
     )?;
     for other in &config.proofs {
         let waiting = units
@@ -443,7 +443,7 @@ fn execute(config: &Settings) -> Result<Value> {
             &mut work,
             config,
             None,
-            since.as_ref(),
+            since.as_mut(),
         )? {
             if d.reuse() {
                 d.proof = Some(other.clone());
@@ -660,7 +660,7 @@ fn execute(config: &Settings) -> Result<Value> {
             .filter(|(_, d)| !d.affected.is_empty())
             .map(|(n, d)| (n.clone(), Value::Array(d.affected.clone())))
             .collect();
-        result.insert("affected_by".into(), since.commit.as_str().into());
+        result.insert("affected_by".into(), since.commit().into());
         result.insert("affected".into(), Value::Object(affected));
     }
     // A retry consumes the full failure set. Only history samples names.
