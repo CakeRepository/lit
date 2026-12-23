@@ -54,11 +54,16 @@ pub(super) fn limit_note(limit: Limit, red: Option<&Value>) -> Result<String> {
 type Split = (Vec<Member>, Vec<Value>, String);
 /// A split plus the failing test files it was decided from.
 type Blamed = (Vec<Member>, Vec<Value>, String, Vec<String>);
-fn halves(m: &[Member], mut rest: Vec<Value>, why: String) -> Split {
+/// The two halves of `m`, or the one PR it is, as groups to test ahead of `rest`.
+pub(super) fn apart(m: &[Member], mut rest: Vec<Value>) -> Vec<Value> {
     let (a, b) = m.split_at(m.len() / 2);
-    let mut groups = vec![rows(a), rows(b)];
+    let halves = [a, b].into_iter().filter(|g| !g.is_empty());
+    let mut groups: Vec<_> = halves.map(rows).collect();
     groups.append(&mut rest);
-    (vec![], groups, why)
+    groups
+}
+fn halves(m: &[Member], rest: Vec<Value>, why: String) -> Split {
+    (vec![], apart(m, rest), why)
 }
 fn select(v: &Value, m: &[Member]) -> Result<Vec<Member>> {
     let lookup = m
@@ -294,13 +299,16 @@ impl Intake<'_> {
     }
     /// The failing test files, with what each read, from the receipts of batch `n`'s newest
     /// merge group, or of the run behind its PR status. Empty when the runs kept no receipts.
+    /// A batch of lit's own queue has no merge group, and no number here.
     pub(super) fn failed_reads(&self, n: u64, trusted: Option<&Value>, group: Option<&str>) -> Map {
-        let listing = self.src.client.get(&format!(
-            "repos/{}/actions/runs?event=merge_group&per_page=100",
-            self.src.repository
-        ));
+        let listing = (n > 0).then(|| {
+            self.src.client.get(&format!(
+                "repos/{}/actions/runs?event=merge_group&per_page=100",
+                self.src.repository
+            ))
+        });
         let mut runs = listing
-            .ok()
+            .and_then(|l| l.ok())
             .and_then(|l| {
                 l.get("workflow_runs")
                     .and_then(|w| w.array().ok())

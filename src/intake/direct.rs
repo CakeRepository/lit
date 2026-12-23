@@ -66,6 +66,102 @@ const GROUP_QUERY: &str = r#"query GroupGuard($owner:String!,$name:String!,$base
     states:[OPEN,CLOSED,MERGED],first:100){nodes{number headRefOid isCrossRepository
       isInMergeQueue mergeQueueEntry{headCommit{oid}}}}}}"#;
 
+// The checks of one commit, and whether PR $n has to pass each of them.
+const AIR_QUERY: &str = r#"query AirGuard($o:String!,$r:String!,$oid:GitObjectID!,$n:Int!,$after:String){
+  repository(owner:$o,name:$r){object(oid:$oid){... on Commit{statusCheckRollup{
+    contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{
+    ... on CheckRun{name isRequired(pullRequestNumber:$n) status conclusion startedAt completedAt
+      detailsUrl checkSuite{workflowRun{workflow{name}}}}
+    ... on StatusContext{context isRequired(pullRequestNumber:$n) state createdAt targetUrl}}}}}}}}"#;
+
+/// A batch in flight that shows no check beginning or ending for this long is taken for stalled, and
+/// is started over if no run for it is left either.
+const STALLED: i64 = 3600;
+/// Nothing on one of GitHub's own runners takes longer.
+const LONGEST: i64 = 23_400;
+
+/// What the checks of a commit show so far.
+#[derive(Debug, Default)]
+struct Air {
+    /// One of them runs or ran, so there is work to lose.
+    begun: bool,
+    /// When one of them last began or ended.
+    moved: Option<String>,
+    /// How many seconds the one took that took longest, of those that the commit cannot land without.
+    longest: i64,
+    /// One that GitHub lists on the commit itself is not over.
+    open: bool,
+    /// A run of this repository has to say more about one that the commit cannot land without: the
+    /// status that it posted is pending, or its check ended with no answer.
+    owed: bool,
+    /// The failed ones, and whether the commit cannot land without them.
+    red: BTreeMap<String, bool>,
+    /// The runs that post the statuses which the commit cannot land without.
+    runs: BTreeSet<u64>,
+}
+impl Air {
+    /// Adds a check that is `state` now: its conclusion, or else its status. One that is queued has
+    /// done nothing yet, and one that was skipped or cancelled did nothing that a retry repeats.
+    fn add(&mut self, name: &str, state: &str, times: [Option<&str>; 2], needed: bool) {
+        let state = state.to_ascii_uppercase();
+        let red = matches!(state.as_str(), "FAILURE" | "ERROR" | "TIMED_OUT");
+        if red {
+            *self.red.entry(name.to_owned()).or_default() |= needed;
+        }
+        if red || matches!(state.as_str(), "IN_PROGRESS" | "SUCCESS") {
+            self.begun = true;
+            for t in times.into_iter().flatten() {
+                if self.moved.as_deref().is_none_or(|last| last < t) {
+                    self.moved = Some(t.to_owned());
+                }
+            }
+            if let [Some(start), Some(end)] = times.map(|t| t.filter(|_| needed)) {
+                self.longest = self.longest.max(seconds(start, end).unwrap_or(0));
+            }
+        }
+    }
+}
+
+/// How a check of a commit stands: its conclusion, or else its status.
+fn stands(row: &Value) -> &str {
+    let end = string(row, "conclusion").or_else(|| string(row, "state"));
+    end.or_else(|| string(row, "status")).unwrap_or("")
+}
+
+/// The first of `rows` that failed although the branch requires it, by name, with the page of its
+/// run.
+fn lost(rows: &[Value]) -> Option<(String, Value)> {
+    let mut lost = BTreeMap::new();
+    for row in rows {
+        let name = string(row, "context").or_else(|| string(row, "name"));
+        let required = row.get("isRequired") == Some(&Value::Bool(true));
+        if let Some(name) = name.filter(|_| required) {
+            let url = string(row, "targetUrl").or_else(|| string(row, "detailsUrl"));
+            let page = url.and_then(|u| u.split("/job/").next()).unwrap_or("");
+            let red = matches!(stands(row), "FAILURE" | "ERROR" | "TIMED_OUT");
+            let all = lost.entry(name).or_insert((true, page));
+            all.0 &= red;
+        }
+    }
+    let (name, (_, page)) = lost.into_iter().find(|(_, (red, _))| *red)?;
+    Some((name.to_owned(), object([("targetUrl", page.into())])))
+}
+
+/// How many batches in a row were started over before this one because nothing happened to them.
+pub(super) fn silences(row: &Value) -> u64 {
+    let times = row.get("silent").and_then(|v| v.number().ok());
+    times.unwrap_or(0)
+}
+
+/// Whether a PR that could land on its own may do so ahead of the batch in flight.
+enum Gate {
+    Open,
+    /// This check of the batch has failed already.
+    Red(String),
+    /// What the batch is doing that is worth waiting for.
+    Shut(String),
+}
+
 /// A member's number with the files it changed, the files the target changed since its base,
 /// and the files where its head and the batch tip differ.
 pub(super) type Footprint = (u64, Vec<String>, Vec<String>, Vec<String>);
@@ -344,18 +440,292 @@ impl Intake<'_> {
         self.land(refs, lock, row, m, remaining).map(Some)
     }
 
+    /// The checks that GitHub lists on `commit`, each with whether PR `n` has to pass it.
+    fn listed(&self, commit: &str, n: u64) -> Result<Vec<Value>> {
+        let (owner, name) = self.src.repository.split_once('/').unwrap();
+        let mut vars = object([
+            ("o", owner.into()),
+            ("r", name.into()),
+            ("oid", commit.into()),
+            ("n", n.into()),
+            ("after", Value::Null),
+        ]);
+        let mut rows = Vec::new();
+        let mut cursors = BTreeSet::new();
+        loop {
+            let data = self.src.query(AIR_QUERY, vars.clone())?;
+            let page = ["repository", "object", "statusCheckRollup", "contexts"]
+                .iter()
+                .try_fold(&data, |v, key| v.get(key));
+            let Some(page) = page else { break };
+            rows.extend_from_slice(page.field("nodes")?.array()?);
+            let next = page.get("pageInfo").filter(|p| {
+                let more = p.get("hasNextPage");
+                more == Some(&Value::Bool(true))
+            });
+            let Some(next) = next else { break };
+            let after = next.field("endCursor")?.string()?;
+            if !cursors.insert(after.to_owned()) {
+                return Err("Repeated check cursor".into());
+            }
+            vars = with(&vars, "after", after.into())?;
+        }
+        Ok(rows)
+    }
+
+    /// The checks of `commit`: those GitHub lists on it for PR `n`, and the jobs of the runs its
+    /// statuses name. A workflow that tests a commit from outside and posts a status keeps them there.
+    fn air(&self, commit: &str, n: u64) -> Result<Air> {
+        let repository = self.src.repository;
+        let mut air = Air::default();
+        let mut runs = BTreeMap::new();
+        // The checks that the commit cannot land without, and whether each ended with no answer.
+        let mut void = BTreeMap::new();
+        let rows = self.listed(commit, n)?;
+        for row in &rows {
+            let flow = row.get("checkSuite").and_then(|s| s.get("workflowRun"));
+            let flow = flow
+                .and_then(|r| r.get("workflow"))
+                .and_then(|w| string(w, "name"));
+            let required = row.get("isRequired") == Some(&Value::Bool(true));
+            if let Some(name) = string(row, "context") {
+                let needed = required || self.src.asks_for(name, None);
+                let pending = matches!(stands(row), "PENDING" | "EXPECTED");
+                air.open |= pending;
+                // The run that posts a pending status is at work.
+                let state = match stands(row) {
+                    "PENDING" => "IN_PROGRESS",
+                    state => state,
+                };
+                air.add(name, state, [string(row, "createdAt"), None], needed);
+                if let Some(id) =
+                    string(row, "targetUrl").and_then(|u| guard::run_id(repository, u))
+                {
+                    *runs.entry(id).or_default() |= needed;
+                    if needed {
+                        air.owed |= pending;
+                        air.runs.extend(id.parse::<u64>());
+                    }
+                }
+            } else if let Some(name) = string(row, "name") {
+                let needed = required || self.src.asks_for(name, Some(flow.unwrap_or("")));
+                air.open |= string(row, "status") != Some("COMPLETED");
+                let times = [string(row, "startedAt"), string(row, "completedAt")];
+                air.add(name, stands(row), times, needed);
+                if needed {
+                    let ended = matches!(stands(row), "CANCELLED" | "STALE" | "STARTUP_FAILURE");
+                    *void.entry(name).or_insert(true) &= ended;
+                }
+            }
+        }
+        air.owed |= void.into_values().any(|void| void);
+        // Those behind what has to pass come first.
+        let mut runs: Vec<(&str, bool)> = runs.into_iter().collect();
+        runs.sort_by_key(|(_, needed)| !needed);
+        for (id, needed) in runs.into_iter().take(3) {
+            let path = format!("repos/{repository}/actions/runs/{id}/jobs?per_page=100");
+            // The status itself still says how the run ended.
+            let Ok(list) = self.src.client.get(&path) else {
+                continue;
+            };
+            let jobs = list.get("jobs").and_then(|v| v.array().ok());
+            for job in jobs.unwrap_or_default() {
+                let times = [string(job, "started_at"), string(job, "completed_at")];
+                let name = string(job, "name").unwrap_or("");
+                air.add(name, stands(job), times, needed);
+            }
+        }
+        Ok(air)
+    }
+
+    /// The failed check, by name and with the page of its run, for which batch PR `n` will not land
+    /// whatever lit's own two say: one that the branch requires as well.
+    pub(super) fn lost(&self, n: u64, tip: &str) -> Option<(String, Value)> {
+        match self.listed(tip, n) {
+            Ok(rows) => lost(&rows),
+            Err(e) => {
+                println!("Could not read the checks of batch #{n}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Whether batch PR `n`, which has passed all it has to, should land although other checks of it
+    /// failed or still run. GitHub would let it. One that runs may be what brings the status for
+    /// landing directly, so lit waits for that, while they show signs of life.
+    pub(super) fn enough(&self, n: u64, pr: &Value, row: &Value) -> Result<bool> {
+        let tip = row.field("tip")?.string()?;
+        let Some(context) = &self.direct else {
+            return Ok(true);
+        };
+        let status = self.src.status(pr, tip, context);
+        let pending = match status.and_then(|s| string(s, "state")) {
+            Some("PENDING" | "EXPECTED") => true,
+            Some(_) => return Ok(true),
+            None => false,
+        };
+        let Ok(air) = self.air(tip, n) else {
+            return Ok(false);
+        };
+        let silent = Self::quiet(row, &air)?.is_none_or(|age| age >= STALLED);
+        Ok(if pending {
+            // Its run tells whether it still works on that.
+            silent && !self.at_work(&air.runs).unwrap_or(true)
+        } else {
+            silent || !air.open
+        })
+    }
+
+    /// For how many seconds nothing has happened to batch PR `n`, where that is so long that nothing
+    /// ever will: GitHub can lose a run, and one that was cancelled leaves its status pending. Only
+    /// where the batch waits for a run of this repository, as it does until lit's own status is
+    /// `posted`: a person or another service may take as long as they like. Each time in a row it
+    /// takes twice as long, up to eight times.
+    pub(super) fn forsaken(&self, n: u64, row: &Value, posted: bool) -> Result<Option<i64>> {
+        let limit = STALLED << silences(row).min(3);
+        if seconds(row.field("started")?.string()?, &now()?)? < limit {
+            return Ok(None);
+        }
+        // What cannot be read counts as running.
+        Ok(self.silence_of(n, row, posted, limit).unwrap_or(None))
+    }
+    fn silence_of(&self, n: u64, row: &Value, posted: bool, limit: i64) -> Result<Option<i64>> {
+        let tip = row.field("tip")?.string()?;
+        let air = self.air(tip, n)?;
+        let age = Self::quiet(row, &air)?.filter(|age| *age >= limit);
+        let Some(age) = age.filter(|_| air.owed || !posted) else {
+            return Ok(None);
+        };
+        let Some(mut runs) = self.unfinished(tip)? else {
+            return Ok(None);
+        };
+        runs.extend(&air.runs);
+        if self.at_work(&runs)? {
+            return Ok(None);
+        }
+        // Nothing tells of a run that tests the commit from outside until it posts its status.
+        let sure = air.owed || age >= limit / STALLED * LONGEST || self.at_home(row)?;
+        Ok(sure.then_some(age))
+    }
+
+    /// Whether the workflow that posts lit's status runs for the commit itself, as it did for the
+    /// first PR aboard batch `row`. A run that tests it from outside belongs to another commit.
+    fn at_home(&self, row: &Value) -> Result<bool> {
+        let aboard = members(row.field("members")?)?;
+        let (n, head) = aboard.first().ok_or("Missing source PR")?;
+        let (pr, _) = self.src.pull(*n)?;
+        let page = self
+            .src
+            .trusted(&pr, head)
+            .and_then(|s| string(s, "targetUrl"));
+        let Some(id) = page.and_then(|u| guard::run_id(self.src.repository, u)) else {
+            return Ok(false);
+        };
+        let path = format!("repos/{}/actions/runs/{id}", self.src.repository);
+        Ok(string(&self.src.client.get(&path)?, "head_sha") == Some(head))
+    }
+
+    /// The runs for the commit `tip` that are not over. None where one of them waits for its turn or for
+    /// someone's approval.
+    fn unfinished(&self, tip: &str) -> Result<Option<BTreeSet<u64>>> {
+        let repository = self.src.repository;
+        let path = format!("repos/{repository}/actions/runs?head_sha={tip}&per_page=100");
+        let mut runs = BTreeSet::new();
+        for run in self
+            .src
+            .client
+            .get(&path)?
+            .field("workflow_runs")?
+            .array()?
+        {
+            match string(run, "status") {
+                Some("completed") => (),
+                Some("pending" | "waiting") => return Ok(None),
+                _ => {
+                    runs.insert(run.field("id")?.number()?);
+                }
+            }
+        }
+        Ok(Some(runs))
+    }
+
+    /// Whether a job of one of `runs` is still to end. A run that never got one is lost.
+    fn at_work(&self, runs: &BTreeSet<u64>) -> Result<bool> {
+        let repository = self.src.repository;
+        for id in runs {
+            let path = format!("repos/{repository}/actions/runs/{id}/jobs?per_page=100");
+            let list = self.src.client.get(&path)?;
+            let jobs = list.field("jobs")?.array()?;
+            // Those of a run with more than fit on the page may still run.
+            let all = list.get("total_count").and_then(|c| c.number().ok());
+            let over = |job: &Value| string(job, "status") == Some("completed");
+            if all.is_some_and(|all| all > jobs.len() as u64) || !jobs.iter().all(over) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Seconds since batch `row` last showed a sign of life: it left, or a check began or ended.
+    fn quiet(row: &Value, air: &Air) -> Result<Option<i64>> {
+        let now = now()?;
+        // A time slightly ahead is a clock that differs from GitHub's.
+        Ok([string(row, "started"), air.moved.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|t| seconds(t, &now).ok())
+            .filter(|age| *age > -300)
+            .min())
+    }
+
+    /// Whether the proven PR `n` at `head` may land ahead of the batch in flight `row`. Landing it
+    /// starts the batch over, so one PR gains a round and each PR aboard loses one: a batch of
+    /// two or more is left alone once a check of it runs, and a batch that already lost its turn
+    /// keeps it whatever its size. Not longer than it is worth: a batch that failed a check it has
+    /// to pass will not land, and one that shows no sign of life for an hour may never. A test that
+    /// takes longer shows none in between, so it is twice as long as the longest took for the PR.
+    fn gate(&self, row: &Value, n: u64, head: &str) -> Result<Gate> {
+        let aboard = members(row.field("members")?)?.len();
+        let retry = row.get("retry_after_overtake").is_some_and(Value::truthy);
+        let tip = row.field("tip")?.string()?;
+        let air = self.flying.get().map(|batch| self.air(tip, batch));
+        // Checks that cannot be read count as running.
+        let air = air.and_then(Result::ok).unwrap_or_else(|| Air {
+            begun: true,
+            ..Air::default()
+        });
+        let own = std::cell::OnceCell::new();
+        let own = || own.get_or_init(|| self.air(head, n).unwrap_or_default());
+        // One that is red on the waiting PR too, which passed all it has to, decides nothing.
+        let red = air.red.iter().filter(|(_, needed)| **needed);
+        if let Some((check, _)) = { red }.find(|(name, _)| !own().red.contains_key(*name)) {
+            return Ok(Gate::Red(check.clone()));
+        }
+        let quiet = Self::quiet(row, &air)?;
+        if quiet.is_none_or(|age| age >= STALLED && age >= 2 * own().longest) {
+            return Ok(Gate::Open);
+        }
+        Ok(if retry {
+            Gate::Shut("is retrying after a direct landing".into())
+        } else if aboard > 1 && air.begun {
+            Gate::Shut(format!("has {aboard} PRs aboard and its checks run"))
+        } else {
+            Gate::Open
+        })
+    }
+
     /// Lands a ready PR on its own when nothing is left to test for it: its head already holds
     /// the branch's tip and passed the direct-landing status, so the branch fast-forwards to the
     /// exact commit that was tested. With a batch in flight, a PR waiting at the gate is tried
     /// first, then one aboard it; the batch was built on the old tip and can no longer land as
-    /// tested, so the same push recollects it on the new one. Without a flight, it runs before
-    /// a new batch is cut, so a proven PR is not tested again inside a batch. A batch that holds
-    /// a protected merge-queue group is not overtaken, nor one isolating a suspect group: ready
-    /// PRs already fly beside that in the parallel lane. Only with `--direct-drift none`: there a
-    /// batch of two never lands directly, while the file rule can land proven PRs together.
-    /// Give a displaced batch one uninterrupted retry. Bound the hold so a
-    /// stalled check cannot block all independent direct landings forever.
-    /// True when it landed.
+    /// tested, so the same push recollects it on the new one, and `gate` says when that costs more
+    /// than it gains. A batch with a failed check is not recollected as it was: what failed
+    /// together is tested apart, or the next batch would fail the same way. Without a flight, it
+    /// runs before a new batch is cut, so a proven PR is not tested again inside a batch. A batch
+    /// that holds a protected merge-queue group is not overtaken, nor one isolating a suspect
+    /// group: ready PRs already fly beside that in the parallel lane. Only with `--direct-drift
+    /// none`: there a batch of two never lands directly, while the file rule can land proven PRs
+    /// together. True when it landed.
     pub(super) fn overtake(&mut self, refs: &Refs, lock: &str, row: &Value) -> Result<bool> {
         let Some(context) = self.direct.clone().filter(|_| self.exact) else {
             return Ok(false);
@@ -366,12 +736,6 @@ impl Intake<'_> {
             || row.get("individual").is_some_and(Value::truthy)
             || row.get("originals").is_some()
         {
-            return Ok(false);
-        }
-        if row.get("retry_after_overtake").is_some_and(Value::truthy)
-            && (0..3600).contains(&seconds(row.field("started")?.string()?, &now()?)?)
-        {
-            println!("Batch {} is retrying after a direct landing. Waiting for its checks before another overtake.", short(row)?);
             return Ok(false);
         }
         let Some(target) = refs.get(&self.target).cloned() else {
@@ -398,7 +762,7 @@ impl Intake<'_> {
                 .collect();
             // Only one source can fast-forward the branch. Stop issuing GitHub
             // queries once the first eligible head in admission order is known.
-            for part in ahead.chunks(guard::SOURCE_BATCH) {
+            for part in ahead.chunks(guard::MANY) {
                 let sources = self
                     .src
                     .pull_fresh(&part.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
@@ -429,16 +793,33 @@ impl Intake<'_> {
             (pin(n), h.clone(), String::new()),
             (self.target.clone(), target.clone(), h.clone()),
         ];
-        if flight.is_some() {
+        let mut red = None;
+        if let Some(t) = &flight {
+            match self.gate(row, n, &h)? {
+                Gate::Open => (),
+                Gate::Red(check) => red = Some(check),
+                Gate::Shut(why) => {
+                    println!("#{n} passed its {context} on {branch}'s tip but waits: batch {t} {why}, and landing directly would start it over.");
+                    return Ok(false);
+                }
+            }
             if let Some(batch) = self.holds_group(row) {
                 println!("#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.");
                 return Ok(false);
             }
-            let plan = object([
-                ("remove", rows(&[])),
-                ("pending", Value::Array(span(row, "remaining")?)),
-                ("overtaken", Value::Bool(true)),
-            ]);
+            let rest = span(row, "remaining")?;
+            let plan = if red.is_some() {
+                let mut m = members(row.field("members")?)?;
+                m.retain(|(other, _)| *other != n);
+                let pending = Value::Array(split::apart(&m, rest));
+                object([("remove", rows(&[])), ("pending", pending)])
+            } else {
+                object([
+                    ("remove", rows(&[])),
+                    ("pending", Value::Array(rest)),
+                    ("overtaken", Value::Bool(true)),
+                ])
+            };
             let next = self.record(&with(row, "closing", plan)?, lock)?;
             edits.push((self.active.clone(), lock.to_owned(), next));
         }
@@ -465,8 +846,10 @@ impl Intake<'_> {
                 }
             }
         }
-        if let Some(t) = &flight {
-            println!("Batch {t} was built on the old {branch}; recollecting it.");
+        match (&flight, &red) {
+            (Some(t), Some(check)) => println!("Batch {t} was built on the old {branch}, and its {check} had failed: testing its PRs again apart from the others."),
+            (Some(t), None) => println!("Batch {t} was built on the old {branch}; recollecting it."),
+            _ => (),
         }
         self.landed_notes(
             &format!("#{n}"),

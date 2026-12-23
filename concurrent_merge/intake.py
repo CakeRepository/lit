@@ -18,19 +18,25 @@ from .intake_audit import audit
 from .proposal import create_pull, prior_pulls
 from .engine import Engine, Repo, write_json
 from .intake_guard import (
+    Air,
     Ineligible,
     SourceResolution,
+    at_work,
     awaiting_check,
     batch_name,
+    checks_in_the_air,
     eligibility,
     failed_queue_check,
     graphql,
+    listed_checks,
+    lost_check,
     manifest,
     pin_ref,
     reject_ref,
     pull,
     pull_many,
     trusted_status,
+    unfinished_runs,
     verify_sources,
 )
 
@@ -294,6 +300,8 @@ def batch_limit(max_batch, record):
 
 
 STACK_RED_LIMIT = 0.25
+STALLED = 3600  # a batch that shows no check beginning or ending for this long may never finish
+LONGEST = 23_400  # nothing on one of GitHub's own runners takes longer
 
 
 def flight_red(record):
@@ -397,6 +405,7 @@ class Intake:
         self.boarding = boarding
         self.flight_board = flight_board  # departures-board log lines
         self.group_seen = False  # the flight in the air has a protected group
+        self.flying = None  # the PR of the flight in the air
         self.flight_notes = flight_notes  # comments on landed and returned PRs
         # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
         self.stack_depth = stack_depth
@@ -587,7 +596,7 @@ class Intake:
         return record
 
     def claim(self, refs, base, tip, remaining=(), red=None, fresh=False, isolating=False,
-              isolated_sibling=False, guard=(), successor_of=None, displaced=()):
+              isolated_sibling=False, guard=(), successor_of=None, displaced=(), silent=0):
         self.fetch_commits([refs[self.target]])
         members = manifest(self.repo, batch_name(base, tip), tip, refs[self.target])
         green = verify_sources(self.repository, self.branch, members, self.context)
@@ -603,6 +612,8 @@ class Intake:
             record["red"] = red
         if displaced and set(map(tuple, displaced)).intersection(map(tuple, members)):
             record["retry_after_overtake"] = True
+        if silent:
+            record["silent"] = silent
         if fresh:
             # Never-failed PRs went first; the next round takes the first suspect group.
             record["fresh"] = True
@@ -760,14 +771,19 @@ class Intake:
         displaced = []
         if record.get("closing", {}).get("overtaken"):
             displaced = [(n, h) for n, h in record["members"] if refs.get(pin_ref(n)) == h]
-        if pending or displaced:
+        # In the parallel lane a record without a batch would hold both lanes up.
+        primary = self.active.startswith("refs/heads/lit/active/")
+        silent = record.get("closing", {}).get("silent") if primary else None
+        if pending or displaced or silent:
             next = dict(remaining=pending, **({"red": red} if red else {}))
             if displaced:
                 next["displaced"] = displaced
+            if silent:
+                next["silent"] = silent
             if record.get("fresh"):
                 next["after_fresh"] = True
             next_lock = self.record(next, lock)
-        elif red and "auto" in (self.max_batch, self.stack_depth) and not self.original_prs_only:
+        elif red and "auto" in (self.max_batch, self.stack_depth) and not self.original_prs_only and primary:
             # Keep the red counts between batches; an idle record has nothing left to do.
             next_lock = self.record(dict(remaining=[], red=red), lock)
         else:
@@ -865,7 +881,7 @@ class Intake:
             return False
 
     def advance(self, refs, lock, record):
-        self.group_seen = False
+        self.group_seen, self.flying = False, None
         if record.get("individual"):
             return self.advance_individual(refs, lock, record)
         if "successor_of" not in record:
@@ -884,6 +900,7 @@ class Intake:
             self.finish(refs, lock, record)
             return True
         number, tip = row["number"], record["tip"]
+        self.flying = number
         if row["state"] == "MERGED":
             if self.staged_after(record):
                 return False  # Account for both landings in queue order after promotion.
@@ -997,8 +1014,20 @@ class Intake:
         status = trusted.get("state")
         removal = removed[-1] if removed else None
         reason = removal["reason"] if removal else None
-        red = status in ("FAILURE", "ERROR")
-        green = status == "SUCCESS" and pr["mergeStateStatus"] == "CLEAN" and pr["reviewDecision"] in (None, "APPROVED")
+        # The name of the check that failed, and the status that names its run: what lit asks for, the
+        # full test it would land the batch on, or something else that the branch requires.
+        full = trusted_status(self.repository, pr, tip, self.direct_context) if self.direct_context else None
+        merge, lost = pr["mergeStateStatus"], None
+        if status in ("FAILURE", "ERROR"):
+            lost = self.context, trusted
+        elif full and full.get("state") in ("FAILURE", "ERROR"):
+            lost = self.direct_context, full
+        elif merge == "BLOCKED":
+            lost = self.lost(number, tip)
+        red = lost is not None
+        # UNSTABLE: it can be merged, but a check that the branch does not require has not passed.
+        green = (not red and status == "SUCCESS" and pr["reviewDecision"] in (None, "APPROVED")
+                 and (merge == "CLEAN" or merge == "UNSTABLE" and self.enough(number, pr, record)))
         if self.staged_after(record) and (removal or red):
             return self.wait_reason(number, record, "waiting for predecessor settlement before handling a failed admission")
         if record.get("stacked") and reason == "failed_checks" and not red:
@@ -1027,7 +1056,9 @@ class Intake:
             print(f"Batch #{number} left admission: {reason}", flush=True)
             log_round(record, now(), False)
             # A red PR status names the check that failed; a queue removal does not.
-            check = self.context if status in ("FAILURE", "ERROR") else None
+            check, trusted = lost or (None, trusted)
+            if check and check != self.context:
+                print(f"Batch #{number}: {check} failed.", flush=True)
             if reason == "failed_checks" and len(members) > 1:
                 remove, pending, why, tests = self.blame(number, record, trusted)
                 print(f"Batch #{number}: {why}", flush=True)
@@ -1053,11 +1084,23 @@ class Intake:
                     self.return_to_authors(number, record, members, check, tests)
             return True
         if green:
+            if merge == "UNSTABLE":
+                print(f"Batch #{number} has a check that has not passed, which {self.branch} does not require.", flush=True)
             if "successor_of" not in record:
                 progress = self.direct_batch(refs, lock, record, pr)
                 if progress is not None:
                     return progress
             return self.admit_checked(refs, lock, record, pr, None)
+        age = None if self.staged_after(record) else self.forsaken(number, record, bool(trusted))
+        if age is not None:
+            print(f"Batch #{number}: nothing has happened to its checks for {int(age // 60)} minutes and no run for it "
+                  "is left, but it has neither passed nor failed. Testing its PRs again.", flush=True)
+            pending = record["remaining"]
+            if record.get("isolating"):
+                pending = [record["members"], *pending]
+            plan = dict(remove=[], pending=pending, silent=record.get("silent", 0) + 1)
+            self.push([(self.active, lock, self.record(dict(record, closing=plan), lock))])
+            return True
         return self.wait_reason(
             number,
             record,
@@ -1179,28 +1222,134 @@ class Intake:
             return None
         return self.land(refs, lock, record)
 
+    UNREAD = (RuntimeError, OSError, ValueError, KeyError, TypeError, github.GitHubError)
+
+    def air(self, commit, number):
+        return checks_in_the_air(self.repository, commit, number, {self.context, self.direct_context})
+
+    def lost(self, number, tip):
+        """The failed check, by name and with the page of its run, for which batch PR `number` will not
+        land whatever lit's own two say: one that the branch requires as well."""
+        try:
+            return lost_check(listed_checks(self.repository, tip, number))
+        except self.UNREAD as error:
+            print(f"Could not read the checks of batch #{number}: {error}", flush=True)
+            return None
+
+    def enough(self, number, pr, record):
+        """Whether batch PR `number`, which has passed all it has to, should land although other checks
+        of it failed or still run. GitHub would let it. One that runs may be what brings the status for
+        landing directly, so lit waits for that, while they show signs of life."""
+        if not self.direct_context:
+            return True
+        status = trusted_status(self.repository, pr, record["tip"], self.direct_context)
+        if status and status.get("state") not in ("PENDING", "EXPECTED"):
+            return True
+        try:
+            air = self.air(record["tip"], number)
+            silent = self.quiet(record, air) >= STALLED
+            if status:  # Its run tells whether it still works on that.
+                return silent and not at_work(self.repository, air.runs)
+            return silent or not air.open
+        except self.UNREAD:
+            return False
+
+    def forsaken(self, number, record, posted):
+        """For how many seconds nothing has happened to batch PR `number`, where that is so long that
+        nothing ever will: GitHub can lose a run, and one that was cancelled leaves its status pending.
+        Only where the batch waits for a run of this repository, as it does until lit's own status is
+        `posted`: a person or another service may take as long as they like. Each time in a row it takes
+        twice as long, up to eight times. None: wait."""
+        limit = STALLED << min(record.get("silent", 0), 3)
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds() < limit:
+                return None
+            air = self.air(record["tip"], number)
+            age = self.quiet(record, air)
+            if not limit <= age < math.inf or posted and not air.owed:
+                return None
+            runs = unfinished_runs(self.repository, record["tip"])
+            if runs is None or at_work(self.repository, runs | air.runs):
+                return None
+            # Nothing tells of a run that tests the commit from outside until it posts its status.
+            sure = air.owed or age >= limit // STALLED * LONGEST or self.at_home(*record["members"][0])
+            return age if sure else None
+        except self.UNREAD:
+            return None  # What cannot be read counts as running.
+
+    def at_home(self, number, head):
+        """Whether the workflow that posts lit's status runs for the commit itself, as it did for PR
+        `number`. A run that tests it from outside belongs to another commit."""
+        pr, _ = pull(self.repository, number)
+        status = trusted_status(self.repository, pr, head, self.context)
+        if not status:
+            return False
+        run = status["targetUrl"].rsplit("/", 1)[1]
+        return github.rest("GET", f"repos/{self.repository}/actions/runs/{run}").get("head_sha") == head
+
+    @staticmethod
+    def quiet(record, air):
+        """Seconds since batch `record` last showed a sign of life: it left, or a check began or ended."""
+        clock, ages = datetime.now(timezone.utc), []
+        for t in (record.get("started"), air.moved):
+            try:
+                ages.append((clock - datetime.fromisoformat(t)).total_seconds())
+            except (TypeError, ValueError):
+                continue
+        # A time slightly ahead is a clock that differs from GitHub's.
+        return min((age for age in ages if age > -300), default=math.inf)
+
+    def gate(self, record, number, head):
+        """(what the batch in flight `record` is doing that is worth waiting for, its failed check),
+        for the proven PR `number` at `head` that could land ahead of it. Both None: it may land.
+
+        Landing it starts the batch over, so one PR gains a round and each PR aboard loses one: a
+        batch of two or more is left alone once a check of it runs, and a batch that already lost
+        its turn keeps it whatever its size. Not longer than it is worth: a batch that failed a check
+        it has to pass will not land, and one that shows no sign of life for an hour may never. A test
+        that takes longer shows none in between, so it is twice as long as the longest took for the PR."""
+        def read(commit, pr, unread):
+            try:
+                return self.air(commit, pr) if pr else unread
+            except self.UNREAD:
+                return unread
+
+        air = read(record["tip"], self.flying, Air(begun=True))  # Checks that cannot be read count as running.
+        red, own = {check for check, needed in air.red.items() if needed}, None
+        if red:
+            # One that is red on the waiting PR too, which passed all it has to, decides nothing.
+            own = read(head, number, Air())
+            red -= set(own.red)
+        if red:
+            return None, min(red)
+        quiet = self.quiet(record, air)
+        if quiet >= STALLED:
+            own = own or read(head, number, Air())
+            if quiet >= 2 * own.longest:
+                return None, None
+        if record.get("retry_after_overtake"):
+            return "is retrying after a direct landing", None
+        aboard = len(record["members"])
+        return f"has {aboard} PRs aboard and its checks run" if aboard > 1 and air.begun else None, None
+
     def overtake(self, refs, lock, record):
         """Land a ready PR on its own when nothing is left to test for it.
 
         Its head already holds the branch's tip and passed the direct-landing status, so the
         branch fast-forwards to the exact commit that was tested. With a batch in flight, a PR
         waiting at the gate is tried first, then one aboard it; the batch was built on the old tip
-        and can no longer land as tested, so the same push recollects it on the new one. Without a
-        flight, it runs before a new batch is cut, so a proven PR is not tested again inside a
-        batch. A batch that holds a protected merge-queue group is not overtaken, nor one isolating
-        a suspect group: ready PRs already fly beside that in the parallel lane. Only with
+        and can no longer land as tested, so the same push recollects it on the new one, and `gate`
+        says when that costs more than it gains. A batch with a failed check is not recollected as
+        it was: what failed together is tested apart, or the next batch would fail the same way.
+        Without a flight, it runs before a new batch is cut, so a proven PR is not tested again
+        inside a batch. A batch that holds a protected merge-queue group is not overtaken, nor one
+        isolating a suspect group: ready PRs already fly beside that in the parallel lane. Only with
         --direct-drift none: there a batch of two never lands directly, while the file rule can land
         proven PRs together. True when it landed."""
         context = self.direct_context
         if (not context or not self.exact or "closing" in record or record.get("isolating")
                 or "successor_of" in record or record.get("individual") or "originals" in record):
             return False
-        # The normal advance still runs first. Bound the retry in case its checks stall.
-        if record.get("retry_after_overtake"):
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds()
-            if 0 <= age < 3600:
-                print(f"Batch {record['tip'][:12]} is retrying after a direct landing. Waiting for its checks before another overtake.", flush=True)
-                return False
         target = refs.get(self.target)
         if not target:
             return False
@@ -1237,13 +1386,24 @@ class Intake:
         n, h, green = found
         branch = self.branch
         edits = [(pin_ref(n), h, ""), (self.target, target, h)]
+        red = None
         if flight:
+            busy, red = self.gate(record, n, h)
+            if busy:
+                print(f"#{n} passed its {context} on {branch}'s tip but waits: batch {flight} {busy}, and landing directly would start it over.", flush=True)
+                return False
             batch = self.holds_group(record)
             if batch:
                 print(f"#{n} passed its {context} on {branch}'s tip but waits: batch #{batch} holds a protected merge-queue group, and landing directly would restart its run.", flush=True)
                 return False
-            closing = dict(record, closing=dict(remove=[], pending=record.get("remaining", []), overtaken=True))
-            edits.append((self.active, lock, self.record(closing, lock)))
+            plan = dict(remove=[], pending=record.get("remaining", []))
+            if red:
+                members = [[o, head] for o, head in record["members"] if o != n]
+                mid = len(members) // 2
+                plan["pending"] = [g for g in (members[:mid], members[mid:]) if g] + plan["pending"]
+            else:
+                plan["overtaken"] = True
+            edits.append((self.active, lock, self.record(dict(record, closing=plan), lock)))
         try:
             if not self.push_direct(edits):
                 return True
@@ -1259,7 +1419,9 @@ class Intake:
                 print(f"Source #{n} checks-to-main: {t}s", flush=True)
         except (TypeError, ValueError):
             pass
-        if flight:
+        if red:
+            print(f"Batch {flight} was built on the old {branch}, and its {red} had failed: testing its PRs again apart from the others.", flush=True)
+        elif flight:
             print(f"Batch {flight} was built on the old {branch}; recollecting it.", flush=True)
         self.landed_notes(f"#{n}", dict(members=[[n, h]]), end)
         return True
@@ -1801,6 +1963,10 @@ class Intake:
 
     def advance_parallel(self, refs, parallel, lock, primary_lock, primary_record):
         record = self.state(lock)
+        if "members" not in record and not record.get("remaining"):
+            # Up to v0.1.26 a landing could leave its red counts here. The lane is empty.
+            self.push([(parallel, lock, "")])
+            return True
         if "successor_of" in record and "tip" not in primary_record:
             pending = primary_record.get("remaining")
             if pending:
@@ -1889,9 +2055,11 @@ class Intake:
             if not companion and self.overtake(refs, lock, record):
                 continue
             groups = self.prune(refs, record.get("remaining", []), record)
-            if not companion and groups and not record.get("after_fresh"):
+            # The PR in the parallel lane is taken. One that lit cannot read could be any.
+            taken = (self.companion_record(companion) or {}).get("members") if companion else []
+            if taken is not None and groups and not record.get("after_fresh"):
                 # Alternate: a ready PR that never failed goes before the next suspect group.
-                suspects = {n for group in groups for n, _ in group}
+                suspects = {n for group in [*groups, taken] for n, _ in group}
                 fresh = [
                     (n, head)
                     for n, head in sorted(
@@ -1908,7 +2076,7 @@ class Intake:
                 )
                 if prepared:
                     self.claim(refs, *prepared, remaining=groups, red=record.get("red"), fresh=True,
-                               displaced=record.get("displaced", ()))
+                               displaced=record.get("displaced", ()), silent=record.get("silent", 0))
                     continue
             if groups:
                 prepared = self.assemble(refs, groups[0], None, "re-testing a suspect group")
@@ -1918,7 +2086,7 @@ class Intake:
                 )
             if prepared:
                 self.claim(refs, *prepared, remaining=groups[1:], red=record.get("red"), isolating=bool(groups),
-                           displaced=record.get("displaced", ()))
+                           displaced=record.get("displaced", ()), silent=record.get("silent", 0))
             elif groups:
                 self.finish(refs, lock, record, pending=groups[1:])
             elif self.boarding_hold:

@@ -5,6 +5,7 @@ mod coordinator;
 mod direct;
 mod guard;
 mod ledger;
+mod own;
 mod split;
 use crate::{
     args::{self, Args},
@@ -161,6 +162,8 @@ struct Intake<'a> {
     stack: Stack,
     /// The flight in the air has a protected group (set by each `advance`).
     group_seen: Cell<bool>,
+    /// The PR of the flight in the air (also set by each `advance`).
+    flying: Cell<Option<u64>>,
     /// Print the departures-board lines of the log.
     board: bool,
     /// Comment on landed sources and open a returned source's note with a go-around line.
@@ -186,8 +189,92 @@ struct Intake<'a> {
     /// with the branch, so that check runs on the tree a direct landing would put there.
     freshen: bool,
     verified: Option<(String, String, Vec<Member>)>,
+    /// Who is aboard each batch of lit's own queue, by the batch's name, once checked.
+    flown: RefCell<BTreeMap<String, Vec<Member>>>,
+    /// The workflows of the commits lit has looked at, by the tree that holds them.
+    flows: RefCell<BTreeMap<String, std::rc::Rc<own::Flows>>>,
+    here: guard::Here,
+    /// This pass has stored lit's own queue once, so that is possible.
+    saved: Cell<bool>,
     preview: Option<(String, String, bool)>,
     last_wait: Option<(u64, String, i64)>,
+}
+/// The options of lit's own queue; None for batches that go through GitHub's.
+fn own_queue(a: &Args, action: &str) -> std::result::Result<Option<own::Own>, String> {
+    match a.optional("--queue") {
+        None | Some("github") => {
+            let only = [
+                "--land",
+                "--dispatch",
+                "--after",
+                "--pr-check",
+                "--no-early-boarding",
+            ];
+            return match only.iter().find(|o| a.has(o)) {
+                Some(option) => Err(format!("argument {option}: needs --queue lit")),
+                None => Ok(None),
+            };
+        }
+        Some("lit") => {}
+        Some(_) => return Err("argument --queue: expected github or lit".into()),
+    }
+    if action != "tick" {
+        return Err(format!(
+            "argument --queue: {action} has nothing to do in lit's own queue, which tick runs"
+        ));
+    }
+    let never = [
+        ("--freshen", "a batch is tested on the branch as it is"),
+        ("--original-prs-only", "it never waits for GitHub's queue"),
+        (
+            "--boarding-window",
+            "pull requests board while their own checks run",
+        ),
+        ("--direct-drift", "it lands only the exact tree that passed"),
+    ];
+    if let Some((option, why)) = never.iter().find(|(o, _)| a.has(o)) {
+        return Err(format!(
+            "argument {option}: --queue lit does not need it, {why}"
+        ));
+    }
+    let workflow = |name: &str| {
+        let file = name.rsplit('/').next().unwrap_or(name).to_owned();
+        if file.ends_with(".yml") || file.ends_with(".yaml") {
+            Ok(file)
+        } else {
+            Err(format!(
+                "expected the file name of a workflow, such as lit.yml, not {name}"
+            ))
+        }
+    };
+    Ok(Some(own::Own {
+        land: match a.optional("--land") {
+            None | Some("push") => own::Land::Push,
+            Some("merge") => own::Land::Merge,
+            Some("squash") => own::Land::Squash,
+            Some(_) => return Err("argument --land: expected push, merge or squash".into()),
+        },
+        dispatch: a
+            .optional("--dispatch")
+            .map(workflow)
+            .transpose()
+            .map_err(|e| format!("argument --dispatch: {e}"))?,
+        early: !a.has("--no-early-boarding"),
+        behind: match a.optional("--stack-depth") {
+            None | Some("auto") => None,
+            Some("0") => Some(0),
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            Some(_) => return Err("argument --stack-depth: expected auto, 0, 1 or 2".into()),
+        },
+        after: a
+            .all("--after")
+            .iter()
+            .map(|w| workflow(w))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|e| format!("argument --after: {e}"))?,
+        pull_checks: a.all("--pr-check").iter().map(|&c| c.into()).collect(),
+    }))
 }
 fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
     let err = |s: String| Error::Usage(args::error("intake", HELP, s));
@@ -204,6 +291,11 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--repo-dir",
             "--label",
             "--since",
+            "--queue",
+            "--land",
+            "--dispatch",
+            "--after",
+            "--pr-check",
         ],
         &[
             "--original-prs-only",
@@ -211,6 +303,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--no-flight-board",
             "--flight-notes",
             "--freshen",
+            "--no-early-boarding",
         ],
         &[],
     )
@@ -219,7 +312,11 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         .positional
         .first()
         .ok_or_else(|| err("the following arguments are required: repository".into()))?;
-    let context = a.required("--context").map_err(err)?;
+    a.required("--context").map_err(err)?;
+    let mut checks = vec![guard::Check::new(a.all("--context"))];
+    if a.has("--direct-context") {
+        checks.push(guard::Check::new(a.all("--direct-context")));
+    }
     collect::repository_parts(repository).map_err(|_| hold("Invalid GitHub repository"))?;
     let branch = a.optional("--branch").unwrap_or("main");
     let action = *a
@@ -258,7 +355,15 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
                 * 60
         }
     };
+    let own = own_queue(&a, action).map_err(err)?;
+    for option in ["--context", "--direct-context"] {
+        let any = |c: &&&str| c.starts_with("check:");
+        if let (None, Some(check)) = (&own, a.all(option).iter().find(any)) {
+            return Err(err(format!("argument {option}: {check} needs --queue lit")));
+        }
+    }
     let stack = match a.optional("--stack-depth") {
+        _ if own.is_some() => Stack::Off,
         None | Some("0") => Stack::Off,
         Some("1") => Stack::One,
         Some("auto") => Stack::Auto,
@@ -341,7 +446,9 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         src: guard::Sources {
             repository,
             branch,
-            context,
+            context: &checks[0].label,
+            checks: &checks,
+            unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
         },
@@ -354,6 +461,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         boarding,
         stack,
         group_seen: Cell::new(false),
+        flying: Cell::new(None),
         board: !a.has("--no-flight-board"),
         notes: a.has("--flight-notes"),
         scout: false,
@@ -361,10 +469,14 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         boarding_hold: Cell::new(false),
         peer: RefCell::new(None),
         refs_seen: RefCell::new(None),
-        direct: a.optional("--direct-context").map(str::to_owned),
+        direct: checks.get(1).map(|c| c.label.clone()),
         exact,
         freshen: a.has("--freshen"),
         verified: None,
+        flown: Default::default(),
+        flows: Default::default(),
+        here: guard::Here::default(),
+        saved: Cell::new(false),
         preview: None,
         last_wait: None,
     };
@@ -379,7 +491,13 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             intake.push(vec![(guard::pin(n), rest[1].into(), String::new())])
         }
         "report" => intake.report(number(rest[0])?, a.optional("--since")),
-        "tick" => intake.tick(a.optional("--label").unwrap_or("lit-ready")),
+        "tick" => {
+            let label = a.optional("--label").unwrap_or("lit-ready");
+            match &own {
+                Some(own) => intake.own_tick(label, own),
+                None => intake.tick(label),
+            }
+        }
         "ready" => {
             intake.register(&rest.iter().map(|s| number(s)).collect::<Result<Vec<_>>>()?)?;
             intake.drain(true)

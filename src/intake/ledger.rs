@@ -62,6 +62,7 @@ impl Intake<'_> {
                 &self.target,
                 &self.active,
                 &format!("refs/heads/lit/parallel/{}", self.src.branch),
+                &format!("refs/heads/lit/train/{}", self.src.branch),
                 "refs/heads/lit/ready/*",
                 "refs/heads/lit/rejected/*",
                 "refs/heads/lit/prior-rejections/*",
@@ -432,10 +433,20 @@ impl Intake<'_> {
             "Batch plan: taking {} of {ready} ready PRs{detail}.",
             source.len()
         );
-        self.fetch(
-            std::iter::once(base.as_str()).chain(source.iter().map(|v| string(v, "head").unwrap())),
-        )?;
-        let mut changes = crate::changes::ordered(&self.repo, base, &source)?;
+        Ok(self
+            .combine(base, &source, super::repr)?
+            .map(|(tip, _)| (base.clone(), tip)))
+    }
+    /// One batch commit for `source` (each PR's number, head and author) on `base`, without the PRs
+    /// that cannot be merged into it, of which `aside` says why; None when none can.
+    pub(super) fn combine(
+        &self,
+        base: &str,
+        source: &[Value],
+        aside: impl Fn(&Value) -> String,
+    ) -> Result<Option<(String, Vec<Member>)>> {
+        self.fetch(std::iter::once(base).chain(source.iter().map(|v| string(v, "head").unwrap())))?;
+        let mut changes = crate::changes::ordered(&self.repo, base, source)?;
         let state = self.repo.path().join("lit-state");
         let jobs = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
@@ -463,14 +474,14 @@ impl Intake<'_> {
                 println!(
                     "Hold #{}: {}",
                     issue.field("number")?.number()?,
-                    super::repr(issue)
+                    aside(issue)
                 );
             }
             if batch.members.is_empty() {
                 return Ok(None);
             }
             match manifest(&self.repo, &batch_name(base, &batch.tip), &batch.tip, base) {
-                Ok(_) => return Ok(Some((base.clone(), batch.tip))),
+                Ok(aboard) => return Ok(Some((batch.tip, aboard))),
                 Err(e @ Error::Resolution(n)) => {
                     println!("Hold #{n}: {e}");
                     changes.retain(|c| c.number != n);
@@ -512,6 +523,9 @@ impl Intake<'_> {
             if m.iter().any(|member| owed.contains(member)) {
                 row = with(&row, "retry_after_overtake", Value::Bool(true))?;
             }
+        }
+        if let Some(silent) = previous.and_then(|p| p.get("silent")) {
+            row = with(&row, "silent", silent.clone())?;
         }
         if let Some((name, value)) = field {
             row = with(&row, name, value)?;
@@ -617,10 +631,17 @@ impl Intake<'_> {
             displaced = members(record.field("members")?)?;
             displaced.retain(|(n, h)| refs.get(&pin(*n)) == Some(h));
         }
+        // The red counts outlive a batch in the primary lane only: in the parallel one a record
+        // without a batch would hold both up.
         let red = record.get("red").filter(|v| v.truthy());
+        let primary = self.active.starts_with("refs/heads/lit/active/");
+        let silent = record.get("closing").and_then(|p| p.get("silent"));
+        let silent = silent.filter(|_| primary);
         let next = if !displaced.is_empty()
             || !pending.is_empty()
+            || silent.is_some()
             || (red.is_some()
+                && primary
                 && (self.limit == Limit::Auto || self.stack == Stack::Auto)
                 && !self.originals)
         {
@@ -630,6 +651,9 @@ impl Intake<'_> {
             }
             if let Some(red) = red {
                 row = with(&row, "red", red.clone())?;
+            }
+            if let Some(silent) = silent {
+                row = with(&row, "silent", silent.clone())?;
             }
             if record.get("fresh").is_some_and(Value::truthy) {
                 row = with(&row, "after_fresh", Value::Bool(true))?;

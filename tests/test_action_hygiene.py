@@ -84,7 +84,7 @@ class ActionHygieneTests(unittest.TestCase):
         self.asset.write_text("""#!/usr/bin/env bash
 set -eu
 case "$1" in
-  intake) mkdir -p "$HOME/.cache/lit/scratch"; echo "fixture intake" >&2; exit 1 ;;
+  intake) mkdir -p "$HOME/.cache/lit/scratch"; echo "fixture intake" >&2; printf 'arg %s\n' "$@" >&2; exit 1 ;;
   cached-run)
     while [[ "$1" != --receipt ]]; do shift; done
     receipt="$2"
@@ -104,8 +104,11 @@ esac
         curl.write_text("""#!/usr/bin/env bash
 set -eu
 while [[ "$1" != --output ]]; do shift; done
-[[ "$3" == https://github.com/CakeRepository/lit/releases/download/v0.1.26/lit-* ]]
-cp "$LIT_FIXTURE_ASSET" "$2"
+case "${3#https://github.com/CakeRepository/lit/releases/download/}" in
+  v0.1.26/lit-* | v9.9.9/lit-*) cp "$LIT_FIXTURE_ASSET" "$2" ;;
+  v9.9.9/SHA256SUMS) cp "$LIT_FIXTURE_SUMS" "$2" ;;
+  *) exit 22 ;;
+esac
 """)
         curl.chmod(0o755)
         # This fixture does not trace. Keep the real-action dispatch path under
@@ -179,6 +182,40 @@ cp "$LIT_FIXTURE_ASSET" "$2"
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("fixture intake", done.stderr)
         self.assert_runner_can_clean(done)
+
+    def test_batcher_passes_its_inputs_on(self):
+        def asked(**inputs):
+            inputs = {name.replace("_", "-"): value for name, value in inputs.items()}
+            done = self.run_action("batcher", {"repository": "o/r", "branch": "main", "token": "x", **inputs})
+            self.assertIn("fixture intake", done.stderr)
+            return [line[4:] for line in done.stderr.splitlines() if line.startswith("arg ")]
+        plain = ["intake", "o/r", "--branch", "main", "--context", "CI / tests"]
+        self.assertEqual(asked(context="CI / tests")[:6], plain)
+        own = asked(context="workflow:CI\nworkflow:Unit: a & b\n", queue="lit", dispatch="lit.yml", land="squash",
+                    after="deploy.yml\nmy docs.yml\n", pr_checks="PR title", early_boarding="false")
+        self.assertEqual(own[4:21], [
+            "--context", "workflow:CI", "--context", "workflow:Unit: a & b", "--pr-check", "PR title", "--queue", "lit",
+            "--dispatch", "lit.yml", "--land", "squash", "--after", "deploy.yml", "--after", "my docs.yml",
+            "--no-early-boarding"])
+
+    def test_a_workflow_can_name_the_release_itself(self):
+        digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
+        names = [line.split()[1] for line in (self.root / "actions/lib/v0.1.26.sha256").read_text().splitlines()]
+        sums = self.tools / "sums"
+        sums.write_text("".join(f"{digest}  {name}\n" for name in names))
+        good = hashlib.sha256(sums.read_bytes()).hexdigest()
+        for version, checksums, said in [
+            ("v9.9.9", good, "fixture intake"),
+            ("v9.9.9", "0" * 64, "checksum mismatch for the SHA256SUMS of v9.9.9"),
+            ("v9.9.9", "", "version must look like v1.2.3"),
+            ("../v9.9.9", good, "version must look like v1.2.3"),
+        ]:
+            with self.subTest(version=version, checksums=checksums):
+                inputs = {"token": "x", "context": "t", "version": version, "checksums": checksums}
+                done = self.run_action("batcher", inputs, {"LIT_FIXTURE_SUMS": str(sums)})
+                self.assertIn(said, done.stderr)
+                self.assertEqual("fixture intake" in done.stderr, said == "fixture intake")
+                self.assert_runner_can_clean(done)
 
     def path_without(self, *hidden):
         """A folder to use as PATH that holds everything on this machine's PATH except the hidden commands.

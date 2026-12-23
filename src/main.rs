@@ -12,6 +12,7 @@ mod footprint;
 mod git;
 mod github;
 mod handback;
+mod init;
 mod intake;
 mod invocation;
 mod json;
@@ -38,12 +39,14 @@ mod stage;
 mod store;
 mod sys;
 mod trace;
+mod workflow;
 
 use std::process::ExitCode;
 
 type Native = fn(&[String]) -> i32;
 
 const NATIVE: &[(&str, Native)] = &[
+    ("init", init::command),
     ("collect", collect::command),
     ("intake", intake::command),
     ("delivery", delivery::command),
