@@ -178,6 +178,25 @@ def recorded_invocation(bundle, name):
     return [cwd, argv]
 
 
+class Since:
+    """The tree of the commit a change starts from, and what differs between it and the checkout's."""
+
+    def __init__(self, repo, commit, after):
+        self.repo, self.entries = repo, footprint.tree_map(repo, commit)
+        self.listed, self.before = Listings(self.entries), touched(self.entries, after)
+
+    def digests(self, paths):
+        """{blob: its digests} of these paths as they were. No test need have recorded that version."""
+        blobs = {p: self.before[p] for p in paths if self.before.get(p)}
+        with tempfile.TemporaryDirectory(prefix="lit-since-") as folder:
+            for path, content in zip(blobs, self.repo.blobs(list(blobs.values())) if blobs else ()):
+                file = Path(folder, path)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(content)
+            tables = symbol_tables.declarations(folder, list(blobs))
+        return {blobs[p]: line_coverage.digests(t) for p, t in tables.items() if t}
+
+
 def touched(before, after):
     """{path: its blob in before, or None} for each path that differs between two trees.
 
@@ -216,6 +235,12 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
             allow_network=allow_network, workdir=workdir, listed=listed,
             listings=listings,
         )
+        since_only = []
+        if since is not None:
+            # A record newer than since can already hold what the change says. Then only since differs from it.
+            other, _ = compare(unit_manifest(bundle, name), commit, since.entries, allow_network=True,
+                               listed=since.listed, listings=listings)
+            since_only = [r for r in other if r.get("path") in since.before and r not in reasons]
         reasons += environment_changes(bundle, env, ignore_env)
         if sorted(bundle.get("scratch") or ()) != sorted(scratch):
             reasons.append(dict(kind="scratch", before=bundle.get("scratch") or [], now=sorted(scratch)))
@@ -230,48 +255,59 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         loaded[name] = set(bundle["tracked"]) | set(bundle.get("untracked") or ())
         decisions[name] = dict(
             reasons=reasons,
+            since_only=since_only,
             prior_commit=bundle["commit"],
             prior_seconds=bundle["units"][name]["seconds"] or 0,
         )
     # Per-function records: a changed file a unit read can still leave it reusable
     # when none of the functions it ran changed (see symbols.py). Parse each file once.
     wanted = sorted({
-        r["path"] for n, d in decisions.items() if n in kept for r in d["reasons"]
+        r["path"] for n, d in decisions.items() if n in kept for r in d["reasons"] + d["since_only"]
         if r["kind"] == "changed" and r.get("path") in kept[n]
     })
     current = symbol_tables.declarations(workdir, wanted) if wanted else {}
     parsed = dict(current)
     current = {p: line_coverage.with_bindings(t) for p, t in current.items()}
     exists = lambda path: (entries.get(path) or (None, None))[1] == "blob"
-    versions = {}
+    versions = since.digests(wanted) if since is not None else {}
+
+    def same_code(name, reason, oid=None):
+        """Whether the functions the unit ran in a changed file are the same in a stored version (by
+        default the recorded one) and in the checkout."""
+        path = reason.get("path")
+        record = kept[name].get(path) if reason["kind"] == "changed" else None
+        if not record:
+            return False
+        oid = oid or record[0]
+        if oid not in versions:
+            versions[oid] = stored_symbols(directory, oid)
+        previous = versions[oid]
+        return bool(
+            previous and all(symbol in previous for symbol in record[1])
+            and symbol_tables.unaffected(
+                previous, record[1], current.get(path),
+                symbol_tables.Modules(workdir, exists, loaded[name], parsed).ask(path))
+        )
+
     for name, d in decisions.items():
         if "reuse" in d:
             continue
-        reasons, affected = [], []
+        reasons = []
         for r in d["reasons"]:
-            record = kept[name].get(r.get("path")) if r["kind"] == "changed" else None
-            if record and record[0] not in versions:
-                versions[record[0]] = stored_symbols(directory, record[0])
-            modules = symbol_tables.Modules(workdir, exists, loaded[name], parsed).ask(r["path"]) if record else None
-            previous = versions[record[0]] if record else None
-            if (previous and all(name in previous for name in record[1])
-                    and symbol_tables.unaffected(previous, record[1], current.get(r["path"]), modules)):
+            if same_code(name, r):
                 d.setdefault("unchanged_functions", []).append(r["path"])
-                continue
-            reasons.append(r)
-            if since is None or r.get("path") not in since:
-                continue
-            # The record can predate since. What changed before that is not this change's doing.
-            oid = since[r["path"]] if record else None
-            if oid and oid not in versions:
-                versions[oid] = stored_symbols(directory, oid)
-            start = versions[oid] if oid else None
-            if not (start and all(name in start for name in record[1])
-                    and symbol_tables.unaffected(start, record[1], current.get(r["path"]), modules)):
-                affected.append(r)
-        if since is not None:
-            d["affected"] = affected[:10]
+            else:
+                reasons.append(r)
         d["reuse"] = not reasons
+        since_only = d.pop("since_only")
+        if since is not None:
+            # What differs from the record but not from since is not this change's doing. A unit whose
+            # record still holds passes with the change, so nothing in it can be affected.
+            d["affected"] = [] if d["reuse"] else [
+                r for r in d["reasons"] + since_only
+                if r.get("path") in since.before
+                and not (since.before[r["path"]] and same_code(name, r, since.before[r["path"]]))
+            ][:10]
         d["reasons"] = reasons[:10]
     if since is not None:
         for d in decisions.values():
@@ -396,7 +432,7 @@ def cached_units(
     since = None
     if affected_by is not None:
         affected_by = repo.out("rev-parse", "--verify", "--end-of-options", affected_by + "^{commit}")
-        since = touched(footprint.tree_map(repo, affected_by), footprint.tree_map(repo, commit))
+        since = Since(repo, affected_by, footprint.tree_map(repo, commit))
     epochs = {n: generation(directory, n) for n in names}
     decisions = plan(
         directory, names, commit, entries, workdir,

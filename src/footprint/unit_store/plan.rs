@@ -106,12 +106,18 @@ impl Decision {
     }
 }
 /// The paths that differ between the commit of --affected-by and HEAD, each with its blob before.
-pub(super) struct Since {
-    pub commit: String,
+pub(super) struct Since<'a> {
+    repo: &'a Repo,
+    base: Workspace,
     before: BTreeMap<String, Option<String>>,
+    /// Digests of the blobs before, read when a unit ran functions in the file.
+    versions: BTreeMap<String, Option<Value>>,
 }
-impl Since {
-    pub(super) fn new(repo: &Repo, revision: &str) -> Result<Self> {
+impl<'a> Since<'a> {
+    pub(super) fn commit(&self) -> &str {
+        &self.base.commit
+    }
+    pub(super) fn new(repo: &'a Repo, revision: &str) -> Result<Self> {
         let old = Workspace::new(repo, revision, None)?;
         let new = Workspace::new(repo, "HEAD", None)?;
         let mut before = BTreeMap::new();
@@ -131,9 +137,23 @@ impl Since {
             before.insert(path.clone(), blob.transpose()?.map(str::to_owned));
         }
         Ok(Self {
-            commit: old.commit,
+            repo,
+            base: old,
             before,
+            versions: BTreeMap::new(),
         })
+    }
+    /// The file as it was, which no unit need have recorded.
+    fn version(&mut self, path: &str) -> Option<&Value> {
+        let oid = self.before.get(path)?.as_deref()?;
+        let repo = self.repo;
+        self.versions
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                let blob = repo.bytes(&["cat-file", "blob", oid], None).ok()?;
+                symbols::version(path, &blob)
+            })
+            .as_ref()
     }
 }
 /// Whether the code a unit ran in this file is the same in a stored version and in the checkout.
@@ -160,7 +180,7 @@ pub(super) fn from_store(
     work: &mut Workspace,
     settings: &Settings,
     epochs: Option<&BTreeMap<String, u64>>,
-    since: Option<&Since>,
+    mut since: Option<&mut Since>,
 ) -> Result<BTreeMap<String, Decision>> {
     let mut decisions = BTreeMap::new();
     let current = crate::proof::index::Index::read(dir);
@@ -209,6 +229,17 @@ pub(super) fn from_store(
         let unit = bundle.field("units")?.field(name)?;
         let view = unit_manifest(&bundle, unit)?;
         let mut reasons = compare::compare_unit(&view, &bundle, work, &opt)?;
+        let mut since_only = Vec::new();
+        if let Some(since) = since.as_deref_mut() {
+            // A record newer than the commit can already hold what the change says. Then only the commit differs from it.
+            let opt = compare::Options { host: false, ..opt };
+            for r in compare::compare_unit(&view, &bundle, &mut since.base, &opt)? {
+                let path = r.get("path").map(Value::string).transpose()?;
+                if path.is_some_and(|p| since.before.contains_key(p)) && !reasons.contains(&r) {
+                    since_only.push(r);
+                }
+            }
+        }
         reasons.extend(compare::filtered_environment_changes(&bundle, &ignore)?);
         let mut old_scratch = bundle
             .get("scratch")
@@ -242,47 +273,69 @@ pub(super) fn from_store(
             loaded.extend(untracked.keys().cloned());
         }
         let covered = unit.get("symbol_coverage") == Some(&symbols::COVERAGE.into());
-        let mut affected = Vec::new();
-        for r in reasons {
-            let path = r.get("path").map(Value::string).transpose()?;
-            // The functions the unit ran in the changed file, with the version they were read from.
-            let mut functions_ran = None;
-            if let Some(p) = path.filter(|_| covered && r.get("kind") == Some(&"changed".into())) {
-                if let (Some(ran), Some(entry)) = (
-                    unit.get("symbols").and_then(|s| s.get(p)),
-                    bundle.field("tracked")?.get(p),
-                ) {
-                    let oid = entry
-                        .array()?
-                        .get(1)
-                        .ok_or("Missing tracked identity")?
-                        .string()?;
-                    let ctx = symbols::Context {
-                        work,
-                        root: &settings.root,
-                        path: p,
-                        loaded: &loaded,
-                    };
-                    if same_code(dir, &mut versions, &mut tables, &ctx, oid, ran)? {
-                        functions.push(p.to_owned());
-                        continue;
-                    }
-                    functions_ran = Some((ctx, ran));
-                }
+        // The functions the unit ran in a changed file, and the blob they were read from.
+        let ran = |r: &Value| -> Result<Option<(String, String, Value)>> {
+            if !covered || r.get("kind") != Some(&"changed".into()) {
+                return Ok(None);
             }
-            if let Some(blob) = since.zip(path).and_then(|(s, p)| s.before.get(p)) {
-                // The record can predate the commit. What changed before that is not this change's doing.
-                let before = match (&functions_ran, blob) {
-                    (Some((ctx, ran)), Some(oid)) => {
-                        same_code(dir, &mut versions, &mut tables, ctx, oid, ran)?
-                    }
-                    _ => false,
+            let path = r.field("path")?.string()?;
+            let (Some(ran), Some(entry)) = (
+                unit.get("symbols").and_then(|s| s.get(path)),
+                bundle.field("tracked")?.get(path),
+            ) else {
+                return Ok(None);
+            };
+            let oid = entry
+                .array()?
+                .get(1)
+                .ok_or("Missing tracked identity")?
+                .string()?;
+            Ok(Some((path.to_owned(), oid.to_owned(), ran.clone())))
+        };
+        let candidates = if since.is_some() {
+            reasons.iter().chain(&since_only).cloned().collect()
+        } else {
+            vec![]
+        };
+        for r in reasons {
+            if let Some((path, oid, ran)) = ran(&r)? {
+                let ctx = symbols::Context {
+                    work,
+                    root: &settings.root,
+                    path: &path,
+                    loaded: &loaded,
                 };
-                if !before {
-                    affected.push(r.clone());
+                if same_code(dir, &mut versions, &mut tables, &ctx, &oid, &ran)? {
+                    functions.push(path);
+                    continue;
                 }
             }
             kept.push(r);
+        }
+        let mut affected = Vec::new();
+        // What differs from the record but not from the commit is not this change's doing. A unit whose
+        // record still holds passes with the change, so nothing in it can be affected.
+        if let Some(since) = since.as_deref_mut().filter(|_| !kept.is_empty()) {
+            for r in candidates {
+                let Some(path) = r.get("path").map(Value::string).transpose()? else {
+                    continue;
+                };
+                if !since.before.contains_key(path) {
+                    continue;
+                }
+                if let (Some((path, _, ran)), Some(old)) = (ran(&r)?, since.version(path)) {
+                    let ctx = symbols::Context {
+                        work,
+                        root: &settings.root,
+                        path: &path,
+                        loaded: &loaded,
+                    };
+                    if tables.unaffected(&ctx, old, &ran)? {
+                        continue;
+                    }
+                }
+                affected.push(r);
+            }
         }
         affected.truncate(10);
         kept.truncate(10);

@@ -83,6 +83,21 @@ fn resolve(work: &Workspace, importer: &str, source: &str) -> Option<String> {
             && work.entries.get(s).is_some_and(|e| e.kind == "blob")
     })
 }
+fn parse(path: &str, bytes: &[u8]) -> Option<Value> {
+    let suffix = &path[path.rfind('.')?..];
+    let v = readers::symbols::table(bytes, suffix)?;
+    let mut table = paths::parse(json::pretty(&v).as_bytes()).ok()?;
+    let stamp = binding_digest(&table).ok()?;
+    let Value::Object(fields) = &mut table else {
+        return None;
+    };
+    fields.insert(BINDINGS.into(), stamp);
+    Some(table)
+}
+/// The digests of one version of a file, as a record of a passing unit keeps them.
+pub fn version(path: &str, bytes: &[u8]) -> Option<Value> {
+    digests(&parse(path, bytes).filter(|_| javascript(path))?).ok()
+}
 #[derive(Default)]
 pub struct Tables {
     data: BTreeMap<String, Option<Value>>,
@@ -95,16 +110,10 @@ impl Tables {
                 if !javascript(path) {
                     return None;
                 }
-                let bytes = fs::read(root.join(workspace::path(path).ok()?)).ok()?;
-                let suffix = &path[path.rfind('.')?..];
-                let v = readers::symbols::table(&bytes, suffix)?;
-                let mut table = paths::parse(json::pretty(&v).as_bytes()).ok()?;
-                let stamp = binding_digest(&table).ok()?;
-                let Value::Object(fields) = &mut table else {
-                    return None;
-                };
-                fields.insert(BINDINGS.into(), stamp);
-                Some(table)
+                parse(
+                    path,
+                    &fs::read(root.join(workspace::path(path).ok()?)).ok()?,
+                )
             })
             .as_ref()
     }
