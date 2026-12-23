@@ -103,12 +103,12 @@ Every command reads and writes plain files and Git refs, so an agent can inspect
 
 ## One binary
 
-Download the executable for your OS and CPU from the [v0.1.30 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.30). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
+Download the executable for your OS and CPU from the [v0.1.31 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.31). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
 
 For example, install the Linux amd64 release under your home directory:
 
 ```sh
-release=https://github.com/CakeRepository/lit/releases/download/v0.1.30
+release=https://github.com/CakeRepository/lit/releases/download/v0.1.31
 (
   set -eu
   dir=$(mktemp -d)
@@ -293,7 +293,7 @@ jobs:
         with:
           client-id: ${{ secrets.LIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.LIT_APP_PRIVATE_KEY }}
-      - uses: CakeRepository/lit/actions/batcher@89f2227002241c55c8dbf74a3ad8eefd7cff07c5  # installs lit v0.1.30
+      - uses: CakeRepository/lit/actions/batcher@f578e24b9361c06d8d11696b6592019939688e0b  # installs lit v0.1.31
         with:
           token: ${{ steps.app.outputs.token }}
           context: CI / tests  # a commit status; for a job of GitHub Actions see above
