@@ -44,9 +44,9 @@ A pull request that breaks nothing lands a few minutes after its own checks have
 | One at a time, each brought up to date first | 126 | 207 | 2.2 | 1186 | 2145 | 2.3 |
 | GitHub's merge queue, 5 builds at once | 43 | 76 | 2.2 | 151 | 225 | 2.3 |
 | GitHub's merge queue, 20 builds at once | 42 | 76 | 2.2 | 44 | 77 | 2.5 |
-| lit | 25 | 60 | 2.1 | 45 | 81 | 1.7 |
+| lit | 25 | 60 | 2.1 | 42 | 79 | 1.7 |
 
-These are simulations: real Git, real merges and the real lit, against a stand-in for GitHub whose runners never keep anyone waiting. [benchmarks/landing_days.py](benchmarks/landing_days.py) repeats them with your own numbers. lit's queue has yet to run on a busy real repository.
+Each lit column covers six simulated days with real Git and lit. The GitHub simulator starts every runner immediately. [benchmarks/landing_days.py](benchmarks/landing_days.py) repeats the experiment with your own numbers. The queue has also landed synthetic pull requests on GitHub, including a batch tested through Actions. Performance on a busy repository remains unmeasured.
 
 ### What to know before you use it
 
@@ -56,6 +56,7 @@ These are simulations: real Git, real merges and the real lit, against a stand-i
 - **Pushes by others.** When someone pushes to the branch or merges by hand, lit has to test its batches again on top of that. If this happens more often than your tests take, nothing of lit's can land. Its runs then fail and say so.
 - **What it costs.** On a public repository, nothing. On a private one, lit's own job takes GitHub's smallest runner ($0.002 a minute) for about four minutes per pull request, and for its look every hour, which comes to about $1.50 a month. Every batch is one more run of your tests. To save some of those runs and land later, add `stack-depth: 0` and `early-boarding: false` to the inputs of lit in `lit.yml`.
 - **What it asks of the tests.** For a batch your test workflow runs with the event `workflow_dispatch`, not `pull_request`. `lit init` lists the lines where that can matter.
+- **When configuring dispatch by hand.** Keep the queue workflow in its own file. For example, dispatch `lit.yml` and have it call `ci.yml`. Lit excludes the dispatcher's own runs when looking for a pull request's checks, so pointing `dispatch` at the PR test file can leave the queue waiting for a check that already ran.
 - **When your tests change.** `lit.yml` names the workflows that test a batch, and lit waits for no others unless the branch requires what they report. After you add or rename one, delete `lit.yml` and run the command that its first lines give.
 - **Quiet repositories.** When nothing happens in a public repository for 60 days, GitHub switches off its workflows that have a clock, and `lit.yml` is one. Enable it again on the Actions page.
 - **To stop it,** disable the workflow `lit` on the Actions page. To remove it, delete `lit.yml` and the branches that start with `lit/`. To move to a newer lit, install that and run `lit init --update`.
