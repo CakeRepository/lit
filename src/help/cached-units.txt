@@ -7,6 +7,7 @@ usage: concurrent-merge cached-units [-h] --store STORE --job JOB
                                      [--proof-store PROOF_STORE]
                                      [--audit-book AUDIT_BOOK] [--no-host]
                                      [--mode {shadow,enforce,plan}]
+                                     [--affected-by REV]
                                      [--audit-rate AUDIT_RATE]
                                      [--allow-network]
                                      [--listings {exact,names}]
@@ -39,6 +40,9 @@ options:
                         signer's share and record the result
   --no-host             Do not compare files outside the checkout
   --mode {shadow,enforce,plan}
+  --affected-by REV     With --mode plan, also name the files that the changes
+                        from REV to HEAD could affect, whatever else differs
+                        from their records; --list then writes those
   --audit-rate AUDIT_RATE
   --allow-network
   --listings {exact,names}

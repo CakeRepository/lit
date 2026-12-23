@@ -475,6 +475,20 @@ For a single `bun test` invocation, add `--batch-report bun`. Bun can print a su
 
 This check relies on the runner's output. A silent success still uses the exit status. Equal file counts cannot verify individual case names, assertions or filters. Keep the test invocation and logs under trusted control.
 
+### Running first what a change could break
+
+A test can break in a file that the change never opens. When a pull request changes a message, the test that expects the old words may live somewhere else. `cached-units --mode plan --affected-by <rev>` names the units that the changes from that commit to `HEAD` could reach, from what each unit read when it last passed:
+
+```sh
+lit cached-units --store "$records" --job suite --each 'bun test {}' --units-file tests.txt \
+  --mode plan --affected-by "$(git merge-base origin/main HEAD)" \
+  --log /dev/null --receipt plan.json --list affected.txt
+```
+
+`affected.txt` then lists only those units, and `affected` in the receipt says why for each one. A changed file counts for a unit that read it. With `--symbols` it counts only if a function the unit ran is different. A unit with no usable record always counts, so new tests run too. Records may be older than the commit you name. What the branch changed in between makes no unit affected.
+
+Use the list as an early warning, before a pull request joins a batch. It says nothing about the units it leaves out, so keep the full or enforced run that decides whether the change lands.
+
 ### Sharing a cache across test workers
 
 Use `cached-units --shard 1/2` and `--shard 2/2` to split one job. Give all workers the same commit, job, mode, test set, pin list and shard count. Keep the store protected from the test commands. A worker can finish before another starts. For example, if the first worker passes A and C, their new cache entries must leave B and D with the second worker.

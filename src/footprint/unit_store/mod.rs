@@ -67,6 +67,7 @@ struct Settings {
     shards: usize,
     shard_run: Option<String>,
     pinned: BTreeSet<String>,
+    affected_by: Option<String>,
 }
 fn marked(s: &str) -> String {
     paths::path_key(s.as_bytes())
@@ -119,6 +120,10 @@ impl Settings {
         if !matches!(mode, "shadow" | "enforce" | "plan") {
             return Err(err(format!("argument --mode: invalid choice: '{mode}' (choose from 'shadow', 'enforce', 'plan')")));
         }
+        let affected_by = a.optional("--affected-by");
+        if affected_by.is_some() && mode != "plan" {
+            return Err("Only plan names the units that a change affects".into());
+        }
         let batch_report = a.optional("--batch-report");
         if batch_report.is_some_and(|r| r != "bun") {
             return Err(err(format!(
@@ -170,6 +175,7 @@ impl Settings {
             shard: (i - 1) as usize,
             shards: n as usize,
             shard_run: a.optional("--shard-run").map(str::to_owned),
+            affected_by: affected_by.map(str::to_owned),
             pinned: a
                 .optional("--pin-file")
                 .map(trace_cli::lines)
@@ -409,7 +415,19 @@ fn execute(config: &Settings) -> Result<Value> {
         .iter()
         .map(|n| Ok((n.clone(), crate::store::unit_generation(&dir, n)?)))
         .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut decisions = plan::from_store(&dir, &units, &mut work, config, Some(&epochs))?;
+    let since = config
+        .affected_by
+        .as_deref()
+        .map(|rev| plan::Since::new(&repo, rev))
+        .transpose()?;
+    let mut decisions = plan::from_store(
+        &dir,
+        &units,
+        &mut work,
+        config,
+        Some(&epochs),
+        since.as_ref(),
+    )?;
     for other in &config.proofs {
         let waiting = units
             .iter()
@@ -425,6 +443,7 @@ fn execute(config: &Settings) -> Result<Value> {
             &mut work,
             config,
             None,
+            since.as_ref(),
         )? {
             if d.reuse() {
                 d.proof = Some(other.clone());
@@ -635,6 +654,15 @@ fn execute(config: &Settings) -> Result<Value> {
         result.insert("shard_executed".into(), names(executed));
         result.insert("shard_skipped".into(), names(&skipped));
     }
+    if let Some(since) = &since {
+        let affected = decisions
+            .iter()
+            .filter(|(_, d)| !d.affected.is_empty())
+            .map(|(n, d)| (n.clone(), Value::Array(d.affected.clone())))
+            .collect();
+        result.insert("affected_by".into(), since.commit.as_str().into());
+        result.insert("affected".into(), Value::Object(affected));
+    }
     // A retry consumes the full failure set. Only history samples names.
     result.insert("failed".into(), names(&failed));
     result.insert("reusable".into(), names(predicted));
@@ -671,6 +699,7 @@ fn run(argv: &[String]) -> Result<i32> {
             "--proof-store",
             "--audit-book",
             "--mode",
+            "--affected-by",
             "--audit-rate",
             "--listings",
             "--ignore-env",
@@ -701,7 +730,8 @@ fn run(argv: &[String]) -> Result<i32> {
     let exits = result.field("exit_code")?.number()? as i32;
     if let Some(p) = a.optional("--list") {
         let mut text = String::new();
-        for n in super::sorted(result.field("decisions")?.object()?.keys()) {
+        let listed = result.get("affected").unwrap_or(result.field("decisions")?);
+        for n in super::sorted(listed.object()?.keys()) {
             text.push_str(&paths::utf8(n)?);
             text.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
         }
@@ -715,6 +745,10 @@ fn run(argv: &[String]) -> Result<i32> {
     }
     let failed = brief["failed"].array()?.len();
     brief.insert("failed".into(), (failed as u64).into());
+    if let Some(all) = brief.get("affected") {
+        let count = all.object()?.len() as u64;
+        brief.insert("affected".into(), count.into());
+    }
     println!("{}", paths::sorted(&Value::Object(brief), true));
     Ok(exits)
 }
