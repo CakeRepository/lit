@@ -69,7 +69,7 @@ A workflow's own token is not always enough. A rule can keep it from updating th
 - Add `queue: lit` to its inputs, and in `context` name your tests as `workflow:CI`, or as `job:tests` for one job.
 - Also start the workflow on `pull_request_target`, with `types: [labeled, unlabeled, synchronize, edited, ready_for_review, converted_to_draft, closed]`. Otherwise a pull request waits for the clock until lit notices it.
 
-Every batch is then a pull request that lit opens and that your checks run on like on any other. By default lit pushes the tested commit itself, which needs the App on the bypass list of a branch that has rules. With `land: squash` or `land: merge` GitHub merges each pull request instead. A branch that asks for a linear history needs `land: squash`, since what lit pushes itself has merge commits in it. `lit intake --help` explains the options, and the [action](actions/batcher/action.yml) the inputs that go with them.
+Every batch is then a pull request that lit opens and that your checks run on like on any other. A check that the branch requires has to report there as well, whoever it comes from: without it the batch does not land, and lit says which one is missing. By default lit pushes the tested commit itself, which needs the App on the bypass list of a branch that has rules. With `land: squash` or `land: merge` GitHub merges each pull request instead. A branch that asks for a linear history needs `land: squash`, since what lit pushes itself has merge commits in it. `lit intake --help` explains the options, and the [action](actions/batcher/action.yml) the inputs that go with them.
 
 ## The commands behind it
 
