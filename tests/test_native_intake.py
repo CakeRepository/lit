@@ -711,11 +711,9 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(self.landed_order(side), ["3", "1", "4", "2"])
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
-    def test_ready_prs_take_their_turn_while_the_parallel_lane_is_busy(self):
-        """#1 and #2 are left to be tested apart, #3 is on its way in the other lane, and #4 and #5 wait."""
-        repo, (_, head) = Repo(self.remote), self.extra_pr(3)
+    def pending_peer(self, parent=None):
+        repo, (_, head) = Repo(self.remote), self.extra_pr(3, parent)
         git(self.remote, "update-ref", "refs/heads/lit/ready/3", head)
-        self.failed_pair([4, 5])
         snapshot = dict(base=self.base, changes=[dict(number=3, head=head, author="dev")])
         with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
             tip, _ = Engine(repo, self.root / "lane").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
@@ -727,9 +725,45 @@ class IntakeCLI(unittest.TestCase):
         self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
             dict(number=78, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
         ]))))
+        return head
+
+    def test_ready_prs_take_their_turn_while_the_parallel_lane_is_busy(self):
+        """#1 and #2 are left to be tested apart, #3 is on its way in the other lane, and #4 and #5 wait."""
+        self.pending_peer()
+        self.failed_pair([4, 5])
         side = self.parity("--max-batch", "4", "--direct-context", "full", "drain", "--no-wait")
         self.assertEqual(self.landed_order(side), ["4", "5", "1", "2"])
         self.assertTrue(self.refs(side, "refs/heads/lit/parallel"))
+
+    def test_withdrawing_the_last_suspects_does_not_reclaim_the_parallel_pr(self):
+        head = self.pending_peer()
+        self.failed_pair([])
+        for n, _ in self.members:
+            git(self.remote, "update-ref", "-d", f"refs/heads/lit/ready/{n}")
+        before = git(self.remote, "show-ref")
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(git(side / "intake-remote.git", "show-ref"), before)
+        self.assertIn(head, self.refs(side, "refs/heads/lit/ready"))
+
+    def test_fresh_turn_skips_the_peers_descendants_and_siblings_before_sizing(self):
+        common = self.extra_pr(8)[1]
+        peer = self.pending_peer(common)
+        for n, parent in [(4, peer), (5, common)]:
+            _, head = self.extra_pr(n, parent)
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+            self.full_suite(n)
+        self.failed_pair([6])
+        side = self.parity("--max-batch", "1", "--direct-context", "full", "drain", "--no-wait")
+        self.assertEqual(self.landed_order(side), ["6", "1", "2"])
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 3)
+        self.assertTrue(self.refs(side, "refs/heads/lit/parallel"))
+
+    def test_a_malformed_peer_defers_fresh_prs_but_not_reserved_suspects(self):
+        self.failed_pair([4])
+        self.lock(dict(members=[], remaining=[]), parent=self.base, ref="refs/heads/lit/parallel/main")
+        side = self.parity("--direct-context", "full", "drain", "--no-wait")
+        self.assertEqual(self.landed_order(side), ["1", "2"])
+        self.assertIn(self.prs[4]["headRefOid"], self.refs(side, "refs/heads/lit/ready"))
 
     def test_the_suspect_half_goes_first_when_no_other_pr_is_ready(self):
         self.failed_pair([])

@@ -1436,6 +1436,50 @@ impl Intake<'_> {
         *self.peer.borrow_mut() = None;
         result
     }
+    /// The reverse of start_parallel: a fresh round must also be independent
+    /// of the singleton already checking. Compare only history outside the target.
+    fn independent_fresh(&self, refs: &Refs, peer: &str, fresh: &mut Vec<Member>) -> Result<()> {
+        let base = refs.get(&self.target).ok_or("Missing target branch")?;
+        self.fetch(
+            [base.as_str(), peer]
+                .into_iter()
+                .chain(fresh.iter().map(|m| m.1.as_str())),
+        )?;
+        let exclude = format!("^{base}");
+        let owned = self.repo.text(&["rev-list", peer, &exclude], None)?;
+        let mut shared: BTreeSet<_> = owned.lines().collect();
+        if !shared.is_empty() {
+            // Walk every candidate together, parents first. Mark descendants of
+            // any shared commit, including siblings and second-parent merges.
+            let heads = fresh
+                .iter()
+                .map(|m| m.1.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let history = self.repo.text(
+                &[
+                    "rev-list",
+                    "--parents",
+                    "--topo-order",
+                    "--reverse",
+                    &exclude,
+                    "--stdin",
+                ],
+                Some(format!("{heads}\n").as_bytes()),
+            )?;
+            for row in history.lines() {
+                let mut fields = row.split_whitespace();
+                let head = fields.next().ok_or("Invalid ancestry row")?;
+                if fields.any(|parent| shared.contains(parent)) {
+                    shared.insert(head);
+                }
+            }
+            fresh.retain(|(_, h)| !shared.contains(h.as_str()));
+        }
+        fresh.retain(|(_, h)| h != peer);
+        Ok(())
+    }
+
     fn pass(&mut self, wait: bool) -> Result<()> {
         loop {
             let refs = self.refs()?;
@@ -1451,6 +1495,7 @@ impl Intake<'_> {
             if self.originals && companion.is_some() {
                 return Err(hold("A parallel wrapper is active. Withdraw its admission before submitting originals."));
             }
+            let mut peer_error = None;
             if let Some(other) = companion {
                 match self.advance_parallel(&refs, &parallel, other, lock, &row) {
                     Ok(true) => continue,
@@ -1459,17 +1504,8 @@ impl Intake<'_> {
                     Err(e @ Error::UncertainPush) => return Err(e),
                     Err(e) => {
                         println!("Parallel lane held: {e}");
-                        if wait && tip.is_none() && span(&row, "remaining")?.is_empty() {
-                            return Err(e);
-                        }
+                        peer_error = Some(e);
                     }
-                }
-                if tip.is_none() && span(&row, "remaining")?.is_empty() {
-                    if !wait {
-                        return Ok(());
-                    }
-                    pause(2);
-                    continue;
                 }
             }
             if self.originals && tip.is_some() && !row.get("individual").is_some_and(Value::truthy)
@@ -1529,6 +1565,18 @@ impl Intake<'_> {
                     continue;
                 }
                 let all = self.prune(&refs, span(&row, "remaining")?, row.get("red"))?;
+                // Decide after pruning. If the last suspect left, an unrestricted
+                // cut would claim the parallel PR a second time.
+                if companion.is_some() && all.is_empty() {
+                    if !wait {
+                        return Ok(());
+                    }
+                    if let Some(e) = peer_error {
+                        return Err(e);
+                    }
+                    pause(2);
+                    continue;
+                }
                 let first = all.first().map(members).transpose()?;
                 let rest: Vec<Value> = all.iter().skip(1).cloned().collect();
                 let turn = first.is_some() && !row.get("after_fresh").is_some_and(Value::truthy);
@@ -1536,20 +1584,27 @@ impl Intake<'_> {
                 let taken = match companion {
                     None => Some(vec![]),
                     Some(other) => self.state(other).ok().and_then(|other| {
+                        string(&other, "tip")?;
                         let aboard = other.get("members")?;
-                        members(aboard).ok()
+                        members(aboard).ok().filter(|m| m.len() == 1)
                     }),
                 };
                 if let Some(taken) = taken.filter(|_| turn) {
                     // Alternate: a ready PR that never failed goes before the next suspect group.
-                    let mut suspects: BTreeSet<_> = taken.into_iter().map(|(n, _)| n).collect();
+                    let mut suspects: BTreeSet<_> = taken.iter().map(|m| m.0).collect();
                     for g in &all {
                         suspects.extend(members(g)?.into_iter().map(|(n, _)| n));
                     }
-                    let fresh = Self::pins(&refs)
+                    let mut fresh = Self::pins(&refs)
                         .into_iter()
                         .filter(|(n, _)| !suspects.contains(n))
                         .collect::<Vec<_>>();
+                    if let Some((_, head)) = taken.first().filter(|_| !fresh.is_empty()) {
+                        if let Err(e) = self.independent_fresh(&refs, head, &mut fresh) {
+                            println!("Fresh round held: {e}");
+                            fresh.clear();
+                        }
+                    }
                     if !fresh.is_empty() {
                         let cut = Cut {
                             limit: split::limit(self.limit, row.get("red"))?,

@@ -2035,6 +2035,22 @@ class Intake:
         finally:
             self.active, self.max_batch, self.peer = primary, limit, None
 
+    def independent_fresh(self, refs, peer, fresh):
+        """Keep both directions of parallel admission independent outside the target."""
+        base = refs[self.target]
+        self.fetch_commits([base, peer, *(h for _, h in fresh)])
+        shared = set(self.repo.out("rev-list", peer, "^" + base).splitlines())
+        if shared:
+            # Parents first, so descendants of shared commits inherit the mark.
+            heads = "".join(h + "\n" for _, h in fresh).encode("ascii")
+            history = self.repo.out("rev-list", "--parents", "--topo-order", "--reverse",
+                                    "^" + base, "--stdin", data=heads)
+            for row in history.splitlines():
+                head, *parents = row.split()
+                if not shared.isdisjoint(parents):
+                    shared.add(head)
+        return [(n, h) for n, h in fresh if h != peer and h not in shared]
+
     def _drain(self, wait=True):
         # With wait=False this returns where it would sleep; the next call resumes from the refs.
         while True:
@@ -2045,19 +2061,14 @@ class Intake:
             companion = refs.get(parallel)
             if companion and self.original_prs_only:
                 raise Ineligible("A parallel wrapper is active. Withdraw its admission before submitting originals.")
+            peer_error = None
             if companion:
                 try:
                     if self.advance_parallel(refs, parallel, companion, lock, record):
                         continue
                 except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as why:
                     print(f"Parallel lane held: {why}", flush=True)
-                    if wait and "tip" not in record and not record.get("remaining"):
-                        raise
-                if "tip" not in record and not record.get("remaining"):
-                    if not wait:
-                        return
-                    time.sleep(2)
-                    continue
+                    peer_error = why
             if (
                 self.original_prs_only
                 and "tip" in record
@@ -2103,20 +2114,29 @@ class Intake:
             if not companion and self.overtake(refs, lock, record):
                 continue
             groups = self.prune(refs, record.get("remaining", []), record)
+            # The last suspect may have left. Never fall through to all pins while a peer is busy.
+            if companion and not groups:
+                if not wait:
+                    return
+                if peer_error:
+                    raise peer_error
+                time.sleep(2)
+                continue
             # The PR in the parallel lane is taken. One that lit cannot read could be any.
-            taken = (self.companion_record(companion) or {}).get("members") if companion else []
+            peer = self.companion_record(companion) or {}
+            taken = peer.get("members") if companion else []
+            if companion and (not peer.get("tip") or not isinstance(taken, list) or len(taken) != 1):
+                taken = None
             if taken is not None and groups and not record.get("after_fresh"):
                 # Alternate: a ready PR that never failed goes before the next suspect group.
                 suspects = {n for group in [*groups, taken] for n, _ in group}
-                fresh = [
-                    (n, head)
-                    for n, head in sorted(
-                        (int(ref.rsplit("/", 1)[1]), head)
-                        for ref, head in refs.items()
-                        if re.fullmatch(r"refs/heads/lit/ready/[1-9]\d*", ref)
-                    )
-                    if n not in suspects
-                ]
+                fresh = self.pinned_ready(refs, exclude=suspects)
+                if fresh and taken:
+                    try:
+                        fresh = self.independent_fresh(refs, taken[0][1], fresh)
+                    except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as why:
+                        print(f"Fresh round held: {why}", flush=True)
+                        fresh = []
                 prepared = (
                     self.assemble(refs, fresh, batch_limit(self.max_batch, record), limit_note(self.max_batch, record),
                                   sized=True)
