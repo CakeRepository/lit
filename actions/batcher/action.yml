@@ -113,7 +113,7 @@ inputs:
     default: ""
   needs:
     description: >-
-      What became of the jobs that the job with this action needs: "${{ join(needs.*.result, ' ') }}".
+      In the calling workflow, pass the result of the expression join(needs.*.result, ' ').
       With "dispatch" those jobs are the test of a batch, and this tells lit which failures GitHub
       excuses (`continue-on-error`). Without it a job that is allowed to fail counts as failed until its
       run is over.

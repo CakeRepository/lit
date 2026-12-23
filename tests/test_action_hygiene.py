@@ -59,6 +59,15 @@ def snapshot(root):
     }
 
 
+class ActionMetadataTests(unittest.TestCase):
+    def test_caller_job_results_are_only_passed_as_an_input(self):
+        # GitHub evaluates expressions even in input descriptions. The caller alone has a needs context.
+        action = (REPO / "actions/batcher/action.yml").read_text()
+        self.assertNotRegex(action, r"\$\{\{[^}]*\bneeds\s*(?:\.|\[)")
+        env, _ = step("batcher")
+        self.assertEqual(env["LIT_NEEDS"], "${{ inputs.needs }}")
+
+
 class ActionHygieneTests(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="lit-hygiene-"))
