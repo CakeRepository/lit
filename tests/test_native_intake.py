@@ -479,6 +479,53 @@ class IntakeCLI(unittest.TestCase):
         self.returned(n)
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
 
+    def test_tick_reconstructs_each_pending_lane_once_and_counts_neither_as_waiting(self):
+        now = datetime.now(timezone.utc).isoformat()
+        self.pinned_batch(now)
+        member = self.extra_pr(3)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/3", member[1])
+        repo = Repo(self.remote)
+        snapshot = dict(base=self.base, changes=[dict(number=3, head=member[1], author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "lane").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=now, isolating=True))
+        self.lock(dict(base=self.base, tip=tip, members=[member], remaining=[], started=now),
+                  parent=tip, ref="refs/heads/lit/parallel/main")
+        self.prs[78] = self.pr(78, tip)
+        for n in (77, 78):
+            self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        fake = FakeGitHub(self.root, REPO)
+        self.addCleanup(fake.close)
+        git(fake.remote, "fetch", str(self.remote), "refs/heads/*:refs/heads/*")
+        before = git(fake.remote, "show-ref")
+
+        def graphql(query, variables):
+            if "pullRequests(baseRefName:" in query:
+                n = 77 if variables["head"].endswith(self.tip) else 78
+                result = dict(pullRequests=dict(nodes=[self.prs[n]]))
+            else:
+                result = {}
+                for n, pr in self.prs.items():
+                    if f"p{n}:pullRequest" in query:
+                        result[f"p{n}"] = dict(pr, lastRemoval=dict(nodes=[]))
+                        result[f"r{n}"] = dict(target=dict(oid=pr["headRefOid"]))
+            return dict(data=dict(repository=result))
+
+        fake.graphql = graphql
+        fake.answer = lambda path: (200, []) if "/issues?" in path else (404, {})
+        trace = self.root / "git-events"
+        env = dict(fake.env(), LIT_GITHUB_API="graphql", GIT_ALLOW_PROTOCOL="file", GIT_TRACE2_EVENT=trace.as_posix())
+        run = lit(self.root, env, "intake", REPO, "--context", CONTEXT, "--repo-dir", "cache.git", "tick")
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(run.stdout.count("batch checks PENDING"), 2)
+        self.assertIn(f"nothing else is ready; flight {tip[:12]} is checking #3 in parallel.", run.stdout)
+        self.assertIn("| 0 at the gate", run.stdout)
+        self.assertEqual(git(fake.remote, "show-ref"), before)
+        starts = [row["argv"] for line in trace.read_text(encoding="utf-8").splitlines()
+                  if (row := json.loads(line))["event"] == "start"]
+        walks = [args[-1] for args in starts if "--first-parent" in args and "--reverse" in args]
+        self.assertCountEqual(walks, [f"{self.base}..{head}" for head in (self.tip, tip)])
+
     def test_pending_batch_reads_an_empty_removal_page_with_its_status(self):
         self.pinned_batch(datetime.now(timezone.utc).isoformat())
         fake = FakeGitHub(self.root, REPO)

@@ -246,6 +246,27 @@ class IntakeTests(unittest.TestCase):
                 api.state("tampered")
             reconstruct.assert_called_once()
 
+    def test_alternating_lanes_reuse_only_the_two_most_recent_exact_graphs(self):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        a = dict(base="base", tip="a", members=[[1, "first"]])
+        b = dict(base="base", tip="b", members=[[2, "second"]])
+        c = dict(a, base="moved")
+        rows = [a, b, dict(a, remaining=[b["members"]]), dict(b, members=a["members"]), c, b, a]
+        api.repo.out.side_effect = [json.dumps(row) for row in rows]
+        graphs = {"a": [(1, "first")], "b": [(2, "second")]}
+        with (
+            patch.object(api, "fetch_commits"),
+            patch(Intake.__module__ + ".manifest", side_effect=lambda repo, name, tip, base: graphs[tip]) as rebuild,
+        ):
+            for i, row in enumerate(rows):
+                if i == 3:
+                    with self.assertRaises(Ineligible):
+                        api.state(str(i))
+                else:
+                    self.assertEqual(api.state(str(i)), row)
+            self.assertEqual([attempt.args[2:] for attempt in rebuild.call_args_list],
+                             [("a", "base"), ("b", "base"), ("a", "moved"), ("a", "base")])
+
     def test_bulk_reads_bind_every_pin_and_page_to_its_source(self):
         def threads(more=False, resolved=True):
             return dict(

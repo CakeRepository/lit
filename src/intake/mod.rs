@@ -188,7 +188,8 @@ struct Intake<'a> {
     /// `--freshen`: a tick brings labelled PRs whose required check has not passed yet up to date
     /// with the branch, so that check runs on the tree a direct landing would put there.
     freshen: bool,
-    verified: Option<(String, String, Vec<Member>)>,
+    /// Immutable Git manifests for the two most recently read (base, tip) pairs.
+    verified: Vec<(String, String, Vec<Member>)>,
     /// Who is aboard each batch of lit's own queue, by the batch's name, once checked.
     flown: RefCell<BTreeMap<String, Vec<Member>>>,
     /// The workflows of the commits lit has looked at, by the tree that holds them.
@@ -472,7 +473,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         direct: checks.get(1).map(|c| c.label.clone()),
         exact,
         freshen: a.has("--freshen"),
-        verified: None,
+        verified: Vec::new(),
         flown: Default::default(),
         flows: Default::default(),
         here: guard::Here::default(),

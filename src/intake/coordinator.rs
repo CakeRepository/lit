@@ -737,31 +737,11 @@ impl Intake<'_> {
             Stack::Auto => usize::from(Self::flight_red(row)? <= STACK_RED_LIMIT),
         })
     }
-    /// The record of the flight stacked behind the active one (an isolated sibling is not one).
-    fn successor_record(&mut self, lock: Option<&String>) -> Option<Value> {
-        let lock = lock?;
-        if self.stack == Stack::Off {
-            return None;
-        }
-        let record = self.state(lock).ok()?;
-        (record.get("successor_of").is_some() && string(&record, "tip").is_some()).then_some(record)
-    }
     /// What stacking does for the flight in the air; empty while `--stack-depth` is off or when it
     /// has nothing to say that is true.
-    fn stacking_clause(
-        &self,
-        row: &Value,
-        successor: Option<&Value>,
-        waiting: usize,
-    ) -> Result<String> {
+    fn stacking_clause(&self, row: &Value, waiting: usize) -> Result<String> {
         if self.stack == Stack::Off {
             return Ok(String::new());
-        }
-        if let Some(tip) = successor.and_then(|s| string(s, "tip")) {
-            return Ok(format!(
-                "; flight {} is stacked behind it (depth 1 of 1)",
-                &tip[..12]
-            ));
         }
         if row.get("isolating").is_some_and(Value::truthy)
             || !span(row, "remaining")?.is_empty()
@@ -789,6 +769,9 @@ impl Intake<'_> {
     }
     /// Log-only stacking: says what depth 1 would have cut behind this flight, and when.
     fn plan_stack(&self, refs: &Refs, row: &Value, number: u64, current: &[Member]) -> Result<()> {
+        if refs.contains_key(&format!("refs/heads/lit/parallel/{}", self.src.branch)) {
+            return Ok(());
+        }
         let fresh: Vec<String> = Self::pins(refs)
             .into_iter()
             .filter(|(n, _)| !current.iter().any(|(c, _)| c == n))
@@ -810,17 +793,20 @@ impl Intake<'_> {
         Ok(())
     }
     /// Says why no new batch leaves while one is in the air, and what is waiting for it.
-    /// `successor` is the record of the flight stacked behind this one, if any.
-    fn in_flight(&self, refs: &Refs, row: &Value, successor: Option<&Value>) -> Result<()> {
+    /// Count the occupied lane even if stacking has since been turned off.
+    fn in_flight(&self, refs: &Refs, row: &Value, peer: Option<&Value>) -> Result<()> {
         let aboard = members(row.field("members")?)?;
-        let stacked = match successor {
-            Some(s) => members(s.field("members")?)?,
-            None => Vec::new(),
-        };
         let tip: String = row.field("tip")?.string()?.chars().take(12).collect();
+        let next = peer
+            .and_then(|s| string(s, "tip"))
+            .and_then(|t| t.get(..12));
+        let taken = match peer {
+            Some(s) if next.is_some() => members(s.field("members")?)?,
+            _ => Vec::new(),
+        };
         let waiting: Vec<String> = Self::pins(refs)
             .into_iter()
-            .filter(|(n, _)| !aboard.iter().chain(&stacked).any(|(a, _)| a == n))
+            .filter(|(n, _)| !aboard.iter().chain(&taken).any(|(a, _)| a == n))
             .map(|(n, _)| format!("#{n}"))
             .collect();
         let queue = match waiting.len() {
@@ -828,19 +814,37 @@ impl Intake<'_> {
             1 => format!("1 ready PR waits for it ({})", waiting[0]),
             k => format!("{k} ready PRs wait for it ({})", waiting.join(", ")),
         };
+        let stacked = peer.is_some_and(|s| s.get("successor_of").is_some());
+        let (clause, detail) = match (next, taken.as_slice()) {
+            (Some(next), [_, ..]) if stacked => (
+                format!("; flight {next} is stacked behind it (depth 1 of 1)"),
+                format!("lands with flight {tip}, behind it"),
+            ),
+            (Some(next), [(n, _)]) => (
+                format!("; flight {next} is checking #{n} in parallel"),
+                format!("#{n} in parallel"),
+            ),
+            (None, _)
+                if !refs.contains_key(&format!("refs/heads/lit/parallel/{}", self.src.branch)) =>
+            {
+                (self.stacking_clause(row, waiting.len())?, String::new())
+            }
+            _ => {
+                println!("Batch plan: no new batch while {tip} is in flight with {} aboard; ready count unavailable while the parallel lane is held.", aboard.len());
+                return Ok(());
+            }
+        };
         println!(
-            "Batch plan: no new batch while {tip} is in flight with {} aboard; {queue}{}.",
-            aboard.len(),
-            self.stacking_clause(row, successor, waiting.len())?
+            "Batch plan: no new batch while {tip} is in flight with {} aboard; {queue}{clause}.",
+            aboard.len()
         );
-        if let (true, Some(next)) = (self.board, successor.and_then(|s| string(s, "tip"))) {
-            println!(
-                "Flight board [{}] | flight {} | lands with flight {tip}, behind it",
-                self.src.branch,
-                &next[..12]
-            );
-        }
         if self.board {
+            if let Some(next) = next {
+                println!(
+                    "Flight board [{}] | flight {next} | {detail}",
+                    self.src.branch
+                );
+            }
             let air = string(row, "started")
                 .and_then(|s| seconds(s, &now().ok()?).ok())
                 .map_or("in the air".to_owned(), |age| format!("in the air {age}s"));
@@ -1487,7 +1491,7 @@ impl Intake<'_> {
             } else if let Some(tip) = tip {
                 *self.peer.borrow_mut() = companion.and_then(|other| self.state(other).ok());
                 let advanced = self.advance(&refs, lock, &row);
-                *self.peer.borrow_mut() = None;
+                let peer = self.peer.take();
                 if !advanced? {
                     // A protected group already rules out moving the branch this pass.
                     // Without a group here, overtake still checks again before pushing.
@@ -1511,8 +1515,7 @@ impl Intake<'_> {
                         continue;
                     }
                     if !wait {
-                        let successor = self.successor_record(companion);
-                        self.in_flight(&refs, &row, successor.as_ref())?;
+                        self.in_flight(&refs, &row, peer.as_ref())?;
                         println!(
                             "Batch {} is still being checked; the next pass resumes.",
                             &tip[..12]
