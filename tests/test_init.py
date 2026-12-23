@@ -230,6 +230,10 @@ class InitTests(unittest.TestCase):
         self.assertEqual((self.place / "ci.yml").read_text(), CI)
         self.server.answers["/repos/CakeRepository/lit/commits/v0.1.29"] = dict(sha=COMMIT)
         release["tag_name"] = "v0.1.29"
+        self.assertIn("v0.1.29, has no queue of its own yet", self.init(code=1))
+        self.assertEqual((self.place / "ci.yml").read_text(), CI)
+        self.server.answers["/repos/CakeRepository/lit/commits/v0.1.30"] = dict(sha=COMMIT)
+        release["tag_name"] = "v0.1.30"
         self.init()
 
     def test_a_repository_that_only_runs_some_actions(self):

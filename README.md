@@ -22,7 +22,7 @@ It is made for repositories where many changes are ready at once, such as those 
 
 3. Commit those files and merge them into the branch by hand.
 
-From then on, open pull requests with the label `lit-ready`. `lit init` needs lit v0.1.29 or later and tests that run on GitHub Actions.
+From then on, open pull requests with the label `lit-ready`. `lit init` needs lit v0.1.30 or later and tests that run on GitHub Actions.
 
 ### What happens to a pull request
 
@@ -102,12 +102,12 @@ Every command reads and writes plain files and Git refs, so an agent can inspect
 
 ## One binary
 
-Download the executable for your OS and CPU from the [v0.1.28 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.28). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
+Download the executable for your OS and CPU from the [v0.1.29 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.29). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
 
 For example, install the Linux amd64 release under your home directory:
 
 ```sh
-release=https://github.com/CakeRepository/lit/releases/download/v0.1.28
+release=https://github.com/CakeRepository/lit/releases/download/v0.1.29
 (
   set -eu
   dir=$(mktemp -d)
@@ -264,7 +264,7 @@ A PR is ready when it carries the label (default `lit-ready`), comes from a bran
 lit intake OWNER/REPO --context "CI / tests" tick --label lit-ready
 ```
 
-`--context` (the action's `context` input) names a commit status that one of your workflows posts. A job of GitHub Actions is not one, although GitHub lists both alike. With lit v0.1.29 or later, name a job as `job:tests`, or every job of a workflow as `workflow:CI`.
+`--context` (the action's `context` input) names a commit status that one of your workflows posts. A job of GitHub Actions is not one, although GitHub lists both alike. With lit v0.1.30 or later, name a job as `job:tests`, or every job of a workflow as `workflow:CI`.
 
 `tick` returns while GitHub checks a batch, and the next call carries on. Run it on a schedule and when the required check finishes. For a few seconds after each push to the branch GitHub does not say whether a PR can be merged (`UNKNOWN`). The binary then asks again for up to ten seconds before it leaves a ready PR out.
 
@@ -292,7 +292,7 @@ jobs:
         with:
           client-id: ${{ secrets.LIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.LIT_APP_PRIVATE_KEY }}
-      - uses: CakeRepository/lit/actions/batcher@524de38e064c2eb6223948a5b6530d72e726b874  # installs lit v0.1.28
+      - uses: CakeRepository/lit/actions/batcher@dabfcbe9ff6950f18b5166ec073a61b094eb4a11  # installs lit v0.1.29
         with:
           token: ${{ steps.app.outputs.token }}
           context: CI / tests  # a commit status; for a job of GitHub Actions see above

@@ -17,7 +17,7 @@ inputs:
       Required status a PR head must pass to be batched, such as "CI / tests". Several, one per line,
       must all pass. "job:NAME" is a GitHub Actions job, "workflow:NAME" every job of a workflow, and
       with "queue: lit" "check:NAME" is whatever goes by that name, whoever reports it. Those three and
-      several at once need lit v0.1.29 or later, and those three a token with checks: read. Without
+      several at once need lit v0.1.30 or later, and those three a token with checks: read. Without
       "queue: lit", no other workflow may have a job of that NAME, since the first one that ends could
       then count for both.
     required: true
@@ -102,7 +102,7 @@ inputs:
     description: >-
       "github" (the default) moves batches through GitHub's merge queue. "lit" is lit's own queue,
       which works in any repository, private and personal ones included: lit tests each batch on top
-      of the ones ahead of it and lands exactly what passed. Needs lit v0.1.29 or later. The inputs
+      of the ones ahead of it and lands exactly what passed. Needs lit v0.1.30 or later. The inputs
       from "dispatch" to "early-boarding" are for "lit" only.
     default: ""
   dispatch:
@@ -146,7 +146,7 @@ inputs:
     default: ""
   version:
     description: >-
-      lit release to run, such as "v0.1.29", in place of the one this action pins. Needs "checksums".
+      lit release to run, such as "v0.1.30", in place of the one this action pins. Needs "checksums".
     default: ""
   checksums:
     description: SHA-256 of the SHA256SUMS file of the release named by "version"

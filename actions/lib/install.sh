@@ -1,7 +1,7 @@
 # Source from a composite action after guard.sh has created its private temp directory.
 lit_install() {
   local platform architecture asset version expected kept sums
-  version=v0.1.28
+  version=v0.1.29
   case "$(uname -s)" in
     Linux) platform=linux ;;
     Darwin) platform=darwin ;;
