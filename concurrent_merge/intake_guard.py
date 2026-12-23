@@ -1,5 +1,6 @@
 """Read-only verification shared by the intake client and the protected merge check."""
 
+from dataclasses import dataclass, field
 from datetime import datetime
 import re
 import time
@@ -165,12 +166,15 @@ def eligibility(repository, branch, pr, head, context):
         pr["reviewDecision"] not in (None, "APPROVED")
         or pr["mergeStateStatus"] != "CLEAN"
     ):
-        return (
-            "source review or branch requirements are incomplete ("
-            + pr["mergeStateStatus"]
-            + ")"
-        )
-    if (trusted_status(repository, pr, head, context) or {}).get("state") != "SUCCESS":
+        # GitHub's page offers to merge an UNSTABLE one.
+        why = (": a check that the branch does not require has failed or is not over yet"
+               if pr["mergeStateStatus"] == "UNSTABLE" else "")
+        return f"source review or branch requirements are incomplete ({pr['mergeStateStatus']}{why})"
+    status = trusted_status(repository, pr, head, context)
+    if not status:
+        return ("required status is missing or unsuccessful on the pinned commit: no workflow of this repository "
+                f"posted the commit status `{context}` there, and a job of that name is none (ask for one as `job:NAME`)")
+    if status.get("state") != "SUCCESS":
         return "required status is missing or unsuccessful on the pinned commit"
     return None
 
@@ -213,6 +217,133 @@ def verify_sources(repository, branch, members, context):
 
 def batch_name(base, tip):
     return f"{PREFIX}{base}/{tip}"
+
+
+def listed_checks(repository, commit, number):
+    """The checks that GitHub lists on `commit`, each with whether PR `number` has to pass it."""
+    owner, name = repository.split("/")
+    rows, after, cursors = [], None, set()
+    while True:
+        data = graphql("""query AirGuard($o:String!,$r:String!,$oid:GitObjectID!,$n:Int!,$after:String){
+  repository(owner:$o,name:$r){object(oid:$oid){... on Commit{statusCheckRollup{
+    contexts(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{
+    ... on CheckRun{name isRequired(pullRequestNumber:$n) status conclusion startedAt completedAt detailsUrl}
+    ... on StatusContext{context isRequired(pullRequestNumber:$n) state createdAt targetUrl}}}}}}}}""",
+                       dict(o=owner, r=name, oid=commit, n=number, after=after))
+        page = (((data.get("repository") or {}).get("object") or {}).get("statusCheckRollup") or {}).get("contexts")
+        if not page:
+            return rows
+        rows += page["nodes"]
+        info = page.get("pageInfo") or {}
+        if info.get("hasNextPage") is not True:
+            return rows
+        after = info["endCursor"]
+        if after in cursors:
+            raise ValueError("Repeated check cursor")
+        cursors.add(after)
+
+
+def stands(row):
+    """How a check of a commit stands: its conclusion, or else its status."""
+    return row.get("conclusion") or row.get("state") or row.get("status") or ""
+
+
+def lost_check(rows):
+    """The first of `rows` that failed although the branch requires it: its name, and a status with
+    the page of its run. None when there is none."""
+    lost = {}
+    for row in rows:
+        name = row.get("context") or row.get("name")
+        if not name or row.get("isRequired") is not True:
+            continue
+        red, page = lost.get(name, (True, (row.get("targetUrl") or row.get("detailsUrl") or "").split("/job/")[0]))
+        lost[name] = red and stands(row) in ("FAILURE", "ERROR", "TIMED_OUT"), page
+    return next(((name, dict(targetUrl=page)) for name, (red, page) in sorted(lost.items()) if red), None)
+
+
+@dataclass
+class Air:
+    """What the checks of a commit show so far."""
+    moved: str | None = None  # when one of them last began or ended
+    longest: int = 0  # how many seconds the one took that took longest, of those the commit cannot land without
+    open: bool = False  # one that GitHub lists on the commit itself is not over
+    # A run of this repository has to say more about one that the commit cannot land without: the
+    # status that it posted is pending, or its check ended with no answer.
+    owed: bool = False
+    red: dict = field(default_factory=dict)  # the failed ones, and whether the commit cannot land without them
+    runs: set = field(default_factory=set)  # that post the statuses which the commit cannot land without
+
+    def add(self, name, state, start, end, needed):
+        state = state.upper()
+        if state in ("FAILURE", "ERROR", "TIMED_OUT"):
+            self.red[name] = self.red.get(name, False) or needed
+        elif state not in ("IN_PROGRESS", "SUCCESS"):
+            return  # Queued, skipped or cancelled: nothing that a retry repeats.
+        self.moved = max([t for t in (self.moved, start, end) if t], default=None)
+        if not needed:
+            return
+        try:
+            took = datetime.fromisoformat(end) - datetime.fromisoformat(start)
+            self.longest = max(self.longest, int(took.total_seconds()))
+        except (TypeError, ValueError):
+            pass
+
+
+def checks_in_the_air(repository, commit, number, asked):
+    """What the checks of `commit` show: those GitHub lists on it for PR `number`, and the jobs of the
+    runs its statuses name. A workflow that tests a commit from outside and posts a status keeps them
+    there. `asked` are the statuses that lit itself waits for."""
+    air, runs, void = Air(), {}, {}
+    for row in listed_checks(repository, commit, number):
+        needed = row.get("isRequired") is True
+        if "context" in row:
+            needed = needed or row["context"] in asked
+            pending = stands(row) in ("PENDING", "EXPECTED")
+            air.open = air.open or pending
+            # The run that posts a pending status is at work.
+            state = "IN_PROGRESS" if stands(row) == "PENDING" else stands(row)
+            air.add(row["context"], state, row.get("createdAt"), None, needed)
+            run = re.fullmatch(re.escape(f"https://github.com/{repository}/actions/runs/") + r"([1-9]\d*)",
+                               row.get("targetUrl") or "")
+            if run:
+                runs[run[1]] = runs.get(run[1], False) or needed
+                if needed:
+                    air.owed = air.owed or pending
+                    air.runs.add(int(run[1]))
+        else:
+            air.open = air.open or row.get("status") != "COMPLETED"
+            air.add(row["name"], stands(row), row.get("startedAt"), row.get("completedAt"), needed)
+            if needed:
+                void[row["name"]] = void.get(row["name"], True) and stands(row) in ("CANCELLED", "STALE", "STARTUP_FAILURE")
+    air.owed = air.owed or any(void.values())
+    # Those behind what has to pass come first.
+    for run in sorted(runs, key=lambda run: (not runs[run], run))[:3]:
+        try:
+            jobs = github.rest("GET", f"repos/{repository}/actions/runs/{run}/jobs", dict(per_page=100))["jobs"]
+        except (github.GitHubError, OSError, ValueError, KeyError, TypeError):
+            continue  # The status itself still says how the run ended.
+        for job in jobs:
+            air.add(job["name"], stands(job), job.get("started_at"), job.get("completed_at"), runs[run])
+    return air
+
+
+def unfinished_runs(repository, tip):
+    """The runs for the commit `tip` that are not over. None where one of them waits for its turn or for
+    someone's approval."""
+    runs = github.rest("GET", f"repos/{repository}/actions/runs", dict(head_sha=tip, per_page=100))["workflow_runs"]
+    if any(run["status"] in ("pending", "waiting") for run in runs):
+        return None
+    return {run["id"] for run in runs if run["status"] != "completed"}
+
+
+def at_work(repository, runs):
+    """Whether a job of one of `runs` is still to end. A run that never got one is lost."""
+    for run in sorted(runs):
+        page = github.rest("GET", f"repos/{repository}/actions/runs/{run}/jobs", dict(per_page=100))
+        # Those of a run with more than fit on the page may still run.
+        if page.get("total_count", 0) > len(page["jobs"]) or any(job["status"] != "completed" for job in page["jobs"]):
+            return True
+    return False
 
 
 def failed_queue_check(repository, number, tip, group):
