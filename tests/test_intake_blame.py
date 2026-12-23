@@ -186,7 +186,7 @@ class SingletonTests(unittest.TestCase):
         base, tip = "b" * 40, "c" * 40
         with (
             patch(module + ".manifest", return_value=[[7, "a" * 40]]),
-            patch(module + ".verify_sources", return_value="2026-11-24T00:00:00+00:00"),
+            patch(module + ".aboard", return_value=("2026-11-24T00:00:00+00:00", [])),
             patch.object(api, "fetch_commits"),
             patch.object(api, "record", return_value="lock") as write,
             patch.object(api, "push") as push,

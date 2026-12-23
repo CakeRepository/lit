@@ -258,15 +258,17 @@ impl Intake<'_> {
             let pr = &sources[n].0;
             let head = string(pr, "headRefOid").unwrap_or("");
             if let Some(why) = self.src.eligibility(pr, head)? {
-                println!("Hold #{n}: {why}");
                 // A head lit already sent back is never close; test that first.
-                if self.scout
-                    && refs.get(&rejected(*n)).map(String::as_str) != Some(head)
-                    && self.src.awaiting_check(pr, head, &why, &now()?)?
-                {
-                    self.pending.borrow_mut().push(*n);
+                let fresh = refs.get(&rejected(*n)).map(String::as_str) != Some(head);
+                if fresh && self.src.boards(pr, head, &why)? {
+                    println!("#{n} boards while {} still runs on it.", self.src.context);
+                } else {
+                    println!("Hold #{n}: {why}");
+                    if self.scout && fresh && self.src.awaiting_check(pr, head, &why, &now()?)? {
+                        self.pending.borrow_mut().push(*n);
+                    }
+                    continue;
                 }
-                continue;
             }
             let held = refs.get(&rejected(*n));
             if held.map(String::as_str) == Some(head) {
@@ -374,16 +376,22 @@ impl Intake<'_> {
         let found = self.src.settle(self.src.pull_many(&numbers)?)?;
         let mut source = Vec::new();
         let mut green = Vec::new();
+        let mut running = false;
         for (n, h) in requests {
             let (pr, pinned) = &found[n];
             let reason = self.src.eligibility(pr, h)?;
-            if reason.is_some() || pinned.as_ref() != Some(h) {
+            let early = match &reason {
+                Some(why) => self.src.boards(pr, h, why)?,
+                None => false,
+            };
+            if reason.is_some() && !early || pinned.as_ref() != Some(h) {
                 println!(
                     "Hold #{n}: {}",
                     reason.as_deref().unwrap_or("ready ref changed")
                 );
                 continue;
             }
+            running |= early;
             source.push(object([
                 ("number", (*n).into()),
                 ("head", h.as_str().into()),
@@ -409,6 +417,19 @@ impl Intake<'_> {
         }
         if source.is_empty() {
             return Ok(None);
+        }
+        if running && self.exact && ready == 1 {
+            // A batch would run the same tests on the same tree a second time.
+            let head = string(&source[0], "head").unwrap();
+            self.fetch([base.as_str(), head])?;
+            if self.repo.ancestor(base, head)? {
+                println!(
+                    "Hold #{}: {} is running on the tree that would land",
+                    source[0].field("number")?.number()?,
+                    self.src.context
+                );
+                return Ok(None);
+            }
         }
         if cut.boarding && source.len() == 1 && limit != Some(1) {
             let first = format!("#{}", source[0].field("number")?.number()?);
@@ -506,7 +527,7 @@ impl Intake<'_> {
         self.fetch([target.as_str()])?;
         let name = batch_name(base, tip);
         let m = manifest(&self.repo, &name, tip, target)?;
-        let green = self.src.verify(&m)?;
+        let (green, _) = self.src.aboard(&m)?;
         let mut row = object([
             ("base", base.into()),
             ("tip", tip.into()),

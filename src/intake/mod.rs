@@ -225,6 +225,7 @@ fn own_queue(a: &Args, action: &str) -> std::result::Result<Option<own::Own>, St
         ));
     }
     let never = [
+        ("--early-boarding", "it does so by itself"),
         ("--freshen", "a batch is tested on the branch as it is"),
         ("--original-prs-only", "it never waits for GitHub's queue"),
         (
@@ -304,6 +305,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             "--no-flight-board",
             "--flight-notes",
             "--freshen",
+            "--early-boarding",
             "--no-early-boarding",
         ],
         &[],
@@ -449,6 +451,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
             branch,
             context: &checks[0].label,
             checks: &checks,
+            early: action == "tick" && a.has("--early-boarding"),
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),

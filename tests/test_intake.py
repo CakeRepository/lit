@@ -102,7 +102,7 @@ class IntakeTests(unittest.TestCase):
             with (
                 self.subTest(events=events),
                 patch.object(api, "batch_pr", return_value=draft),
-                patch("concurrent_merge.intake.verify_sources"),
+                patch("concurrent_merge.intake.aboard", return_value=({}, [])),
                 patch("concurrent_merge.intake.pull", return_value=(draft, None)),
                 patch("concurrent_merge.intake.graphql", return_value={"repository": {"pullRequest": {"timelineItems": timeline}}}) as query,
                 patch("concurrent_merge.intake.ready_for_review") as ready,
@@ -358,7 +358,7 @@ class IntakeTests(unittest.TestCase):
         }
         with (
             patch.object(api, "batch_pr", return_value=pr),
-            patch(module + ".verify_sources"),
+            patch(module + ".aboard", return_value=({}, [])),
             patch(module + ".pull", return_value=(pr, None)),
             patch(module + ".graphql", return_value=timeline),
             patch(module + ".trusted_status", return_value={"state": "SUCCESS"}),
@@ -643,7 +643,7 @@ class RejectionTests(unittest.TestCase):
         timeline = {"repository": {"pullRequest": {"timelineItems": {"nodes": [removal]}}}}
         with ExitStack() as stack:
             stack.enter_context(patch.object(api, "batch_pr", return_value=pr))
-            stack.enter_context(patch(module + ".verify_sources"))
+            stack.enter_context(patch(module + ".aboard", return_value=({}, [])))
             stack.enter_context(patch(module + ".pull", return_value=(pr, None)))
             stack.enter_context(patch(module + ".graphql", return_value=timeline))
             stack.enter_context(patch(module + ".trusted_status", return_value={"state": "FAILURE"}))

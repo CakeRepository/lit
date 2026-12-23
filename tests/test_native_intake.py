@@ -2175,6 +2175,51 @@ exec "$REAL_GIT" "$@"
         self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/1 {self.members[0][1]}")
         self.assertEqual(self.mutations(side), [])
 
+    def pair(self, enqueue=False):
+        """The batch of sources 1 and 2, whose own checks passed."""
+        self.pulls([77])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="OPEN", headRefOid=self.tip, isCrossRepository=False, url="fixture")
+        ]))))
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        if enqueue:
+            self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+            self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
+                     dict(pr="pr77", head=self.tip))
+
+    def flight(self, side):
+        return json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+
+    def test_early_boarding_takes_a_pr_whose_check_still_runs_and_waits_for_it_before_landing(self):
+        self.boarding()
+        self.pair()
+        side = self.parity("tick", "--early-boarding")
+        record = self.flight(side)
+        self.assertEqual((record["members"], record["tip"]), (self.members, self.tip))
+        # Only source 1 has a time at which its check passed. Nothing asks GitHub's queue for the batch.
+        self.assertEqual(list(record["source_green_at"]), ["1"])
+        self.assertEqual(self.mutations(side), [])
+
+    def test_an_early_batch_goes_on_once_every_check_has_passed(self):
+        self.boarding(pending="SUCCESS")
+        self.prs[2]["mergeStateStatus"] = "CLEAN"
+        self.pair(enqueue=True)
+        self.parity("tick", "--early-boarding")
+
+    def test_early_boarding_leaves_a_pr_whose_check_failed(self):
+        self.boarding(pending="FAILURE")
+        tip = self.solo()
+        side = self.parity("tick", "--early-boarding")
+        self.assertEqual(self.flight(side)["tip"], tip)
+
+    def test_a_pr_whose_own_check_runs_on_the_tree_that_would_land_gets_no_batch(self):
+        self.boarding()
+        self.rules[0] = dict(self.rules[0], reply=[dict(number=2, pull_request={})])
+        self.pulls([2])
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--early-boarding")
+        self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/2 {self.members[1][1]}")
+        self.assertEqual(self.mutations(side), [])
+
     def test_the_boarding_window_ends_and_the_lone_pr_leaves(self):
         # Source 1 went green ten minutes before the clock; the window is five.
         self.boarding(green="2023-11-14T22:03:00Z")

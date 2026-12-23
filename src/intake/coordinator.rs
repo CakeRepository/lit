@@ -42,7 +42,7 @@ impl Intake<'_> {
             return Ok(row);
         }
         let m = members(record.field("members")?)?;
-        self.src.verify(&m)?;
+        self.src.aboard(&m)?;
         let nums = m
             .iter()
             .map(|(n, _)| format!("#{n}"))
@@ -411,8 +411,8 @@ impl Intake<'_> {
             self.finish(refs, lock, row, &m, remaining)?;
             return Ok(true);
         }
-        match self.src.verify(&m) {
-            Ok(_) => (),
+        let running = match self.src.aboard(&m) {
+            Ok((_, running)) => running,
             Err(Error::Hold(s)) => {
                 if s.contains("(UNKNOWN)") {
                     return Ok(false);
@@ -422,7 +422,7 @@ impl Intake<'_> {
                 return Ok(true);
             }
             Err(e) => return Err(e),
-        }
+        };
         let pr = self.src.pull_batch(n)?;
         if string(&pr, "headRefOid") != Some(tip)
             || string(&pr, "baseRefName") != Some(self.src.branch)
@@ -563,6 +563,18 @@ impl Intake<'_> {
             && approved(&pr)?
             // `UNSTABLE`: it can be merged, but a check that the branch does not require has not passed.
             && (merge == "CLEAN" || (merge == "UNSTABLE" && self.enough(n, &pr, row)?));
+        if green && !running.is_empty() {
+            let list: Vec<_> = running.iter().map(|n| format!("#{n}")).collect();
+            return self.wait_reason(
+                n,
+                row,
+                format!(
+                    "batch checks passed; {} still runs on {}",
+                    self.src.context,
+                    list.join(", ")
+                ),
+            );
+        }
         if self.staged_after(row).is_some() && (removal.is_some() || red) {
             return self.wait_reason(
                 n,
