@@ -8,13 +8,17 @@ fail. `find` needs no credentials and `open` runs no test, so that code under
 test never sees a token.
 
 find: --good is the last commit whose tests all passed, --bad the one that
-failed, and COMMAND the failing tests, run by `sh -c` in the checkout at DIR.
+failed, and COMMAND the failing tests, run by `sh -c` in a fresh checkout.
 lit runs COMMAND on --bad again (N times, 2 by default) and on --good. Then it
 halves the changes that landed between them until one is left that fails while
 the commit before it passes, and checks that --onto (--bad by default) passes
-without that change. A batch counts as the pull requests in it. The checkout
-must have no uncommitted changes; ignored and untracked files stay, so tools
-installed there keep working. LIT_COMMIT names the commit under test.
+without that change. A batch counts as the pull requests in it.
+
+DIR selects the source checkout and subdirectory. Commit tracked changes first.
+Each attempt gets a temporary clone without an origin. Ignored and untracked
+files stay in the source directory. Include dependency setup in COMMAND and
+exit 127 if setup fails. LIT_COMMIT names the commit under test. The clone
+shares Git objects. Use a disposable runner without credentials.
 
 open: checks that the change really landed between the two commits, reverses it
 on the current tip of BRANCH, pushes that as lit/backout/... and opens a pull

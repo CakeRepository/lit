@@ -258,9 +258,11 @@ To measure the time from a tested receipt to the push, run `python -m benchmarks
 Tests that take long can run after a change lands instead of before, if a change that breaks one goes back out by itself. When such a run fails, `lit backout find` gets the last commit whose run passed, the one that failed and a command that runs the failing tests.
 
 ```sh
-lit backout find --good "$LAST_PASSED" --bad "$FAILED" --test "npm test -- billing.test.ts" --out found.json
+lit backout find --good "$LAST_PASSED" --bad "$FAILED" --test "(npm ci || exit 127) && npm test -- billing.test.ts" --out found.json
 lit backout open found.json --repository owner/repo --label lit-ready
 ```
+
+Each test attempt runs in a fresh temporary clone, including retries. The source branch, index and local files stay in place. Commit tracked changes before starting. With `--workdir` set to a subdirectory, the command runs in that same subdirectory of each clone. Include dependency setup in the command because ignored files such as `node_modules` stay behind. Use exit 127 when setup fails so lit reports an error instead of blaming a change. The clones share Git objects with the source and provide no security boundary. Run tests on a disposable worker without credentials.
 
 `find` runs the command on the failed commit again. A test that then passes was flaky, and nobody is blamed. Otherwise it halves the changes that landed in between, each pull request of a batch by itself, until one is left that fails while the commit before it passes. It also checks that the tests pass without that change. It exits 3 and says why when there is no change to take back: the tests also fail on the last good commit, later changes build on the culprit, or another change is broken too.
 

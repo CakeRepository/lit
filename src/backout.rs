@@ -3,7 +3,7 @@ use crate::args::Args;
 use crate::git::Repo;
 use crate::github::Client;
 use crate::json::{self, object, Value};
-use crate::{files, land, propose, snapshot};
+use crate::{files, land, propose, run, snapshot};
 use std::path::Path;
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -256,6 +256,39 @@ fn search(
     })
 }
 
+/// Give every attempt its own checkout, even when retrying the same commit.
+/// Reusing a directory lets generated files change the result of the next test.
+/// A shared clone reads Git objects without sharing the caller's index or refs.
+fn trial(repo: &Repo, subdir: &Path, rev: &str, test: &str) -> Result<(i32, u64)> {
+    let dir = run::private_dir("lit-backout-")
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    run::checkout(repo, dir.path(), rev)?;
+    // The subproject may be absent or a symlink at an older revision.
+    // Do not run elsewhere or count a missing directory as a failed test.
+    let root = Repo::new(dir.path())?;
+    let cwd = root.path().join(subdir);
+    if !cwd.is_dir() || Repo::new(&cwd)?.path() != cwd {
+        return Err(format!(
+            "The requested workdir is missing or redirected at {rev}"
+        ));
+    }
+    eprintln!("lit backout: testing {rev:.12}");
+    let began = Instant::now();
+    let status = Command::new("sh")
+        .args(["-c", test])
+        .current_dir(cwd)
+        .env("LIT_COMMIT", rev)
+        .status()
+        .map_err(|e| format!("sh: {e}"))?;
+    // A signal or a missing command says nothing about the change.
+    let code = status.code().ok_or("The test command was killed")?;
+    if matches!(code, 126 | 127) {
+        return Err(format!("The test command could not run (exit {code})"));
+    }
+    Ok((code, began.elapsed().as_secs()))
+}
+
 fn find(arguments: &[String]) -> Result<i32> {
     let args = Args::parse(
         arguments,
@@ -273,7 +306,26 @@ fn find(arguments: &[String]) -> Result<i32> {
         return Err(format!("unexpected argument: {extra}"));
     }
     let workdir = Path::new(args.optional("--workdir").unwrap_or("."));
-    let repo = Repo::new(workdir)?;
+    // These override Git's directory selection even with an explicit -C.
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        if std::env::var_os(key).is_some() {
+            return Err(format!("Unset {key} before running backout find"));
+        }
+    }
+    let source = Repo::new(workdir)?;
+    let up = source.text(&["rev-parse", "--show-cdup"], None)?;
+    let repo = Repo::new(&source.path().join(up))?;
+    let subdir = source
+        .path()
+        .strip_prefix(repo.path())
+        .map_err(|e| e.to_string())?;
     let good = commit(&repo, args.required("--good")?)?;
     let bad = commit(&repo, args.required("--bad")?)?;
     let onto = match args.optional("--onto") {
@@ -289,28 +341,21 @@ fn find(arguments: &[String]) -> Result<i32> {
             .ok_or("--repeat takes 1 to 10")?,
         None => 2,
     };
-    let changed = repo.text(&["status", "--porcelain", "--untracked-files=no"], None)?;
+    let changed = repo.text(
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+        None,
+    )?;
     if !changed.is_empty() {
         return Err("The checkout has uncommitted changes".into());
     }
-    let start = commit(&repo, "HEAD")?;
     let mut runs = Vec::new();
     let mut passes = |rev: &str| -> Result<bool> {
-        repo.text(&["checkout", "--quiet", "--force", "--detach", rev], None)?;
-        eprintln!("lit backout: testing {rev:.12}");
-        let began = Instant::now();
-        let status = Command::new("sh")
-            .args(["-c", test])
-            .current_dir(repo.path())
-            .env("LIT_COMMIT", rev)
-            .status()
-            .map_err(|e| format!("sh: {e}"))?;
-        // A signal or a missing command says nothing about the change.
-        let code = status.code().ok_or("The test command was killed")?;
-        if matches!(code, 126 | 127) {
-            return Err(format!("The test command could not run (exit {code})"));
-        }
-        let seconds = began.elapsed().as_secs();
+        let (code, seconds) = trial(&repo, subdir, rev, test)?;
         let word = if code == 0 { "passed" } else { "failed" };
         eprintln!("lit backout: {rev:.12} {word} in {seconds}s");
         runs.push(object([
@@ -320,12 +365,8 @@ fn find(arguments: &[String]) -> Result<i32> {
         ]));
         Ok(code == 0)
     };
-    let outcome = search(&repo, (&good, &bad, &onto), repeat, &mut passes);
-    repo.text(
-        &["checkout", "--quiet", "--force", "--detach", &start],
-        None,
-    )?;
-    let (name, change) = match outcome? {
+    let outcome = search(&repo, (&good, &bad, &onto), repeat, &mut passes)?;
+    let (name, change) = match outcome {
         Outcome::Found(c) => ("found", Some(c)),
         Outcome::Flaky => ("flaky", None),
         Outcome::Older => ("older", None),
