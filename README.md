@@ -1,12 +1,93 @@
 # lit
 
-Test several reviewed PRs in one checkout and land the tested commit with one Git ref update. The engine works with ordinary Git objects. Each PR keeps its original head as a parent and has trailers identifying its number and author.
+lit lands pull requests. Put a label on the ones that are ready: lit tests them together, on top of the branch, and lands exactly what passed. One that breaks something goes back to its author, and the others land without it.
+
+It is made for repositories where many changes are ready at once, such as those that coding agents work in. It runs on GitHub Actions in your own repository, with the token that every workflow has. There is no server, no GitHub App and no paid plan to set up. GitHub's own merge queue is [only there](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue) for public repositories of organizations and for private ones on Enterprise Cloud. lit works in personal and private repositories too.
+
+## Land pull requests
+
+1. Install lit on your computer. On Linux or macOS:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/CakeRepository/lit/main/install.sh | sh
+   ```
+
+   On Windows, in PowerShell:
+
+   ```powershell
+   irm https://github.com/CakeRepository/lit/releases/latest/download/lit-windows-amd64.exe -OutFile lit.exe
+   ```
+
+2. Run `lit init` in a checkout of your repository (`.\lit.exe init` on Windows). It reads your workflows and the rules of the branch, writes `.github/workflows/lit.yml`, adds the triggers that lit needs to your test and deploy workflows, and lists what you should look at first. Where something would keep lit from landing, or your tests from running on what lands, it says what and changes nothing. `lit init --dry-run` only shows what it would write.
+
+3. Commit those files and merge them into the branch by hand.
+
+From then on, open pull requests with the label `lit-ready`. `lit init` needs lit v0.1.29 or later and tests that run on GitHub Actions.
+
+### What happens to a pull request
+
+1. Its own checks run as always. In the meantime lit merges it with the others that wait, on top of the branch and of the batches ahead of it, and runs your tests on the result.
+2. Once that batch has passed, and each pull request in it has passed its own checks and has the reviews that the branch asks for, lit lands them all. The tree that lands is the tree that was tested. (GitHub does the merging, one by one. Should it refuse one in the middle, the ones before it have landed without the rest of their batch, and lit tests the branch by itself.) A pull request that already holds the newest commit of the branch needs no batch and lands as soon as its own checks pass.
+3. When a batch fails, lit tests smaller parts of it until it knows whose fault it is, and the others land. A pull request that fails twice on its own goes back to its author, unless the branch fails without it too. It gets the label `lit-returned` and a comment that names the failed check. After the next push lit takes it again.
+4. If something else keeps a pull request from landing, such as a conflict with the branch or an open review thread, lit says so in a comment and keeps that comment current. It does not repeat what GitHub shows already: that the pull request is a draft, that an approval is missing or that one of its own checks failed.
+
+Take the label off, and the pull request leaves the queue. lit looks at the queue whenever a label, a push, an approval or the end of a test changes it, and otherwise once an hour. Some things GitHub tells nobody, for example that a review thread was resolved. If you don't want to wait for the hour then, take the label off and put it on again.
+
+A pass of lit that is cancelled or dies does no harm: everything lit knows is in the repository, under `refs/heads/lit/`, and the next pass goes on from there.
+
+### How long it takes
+
+A pull request that breaks nothing lands a few minutes after its own checks have passed. The table has simulated days of six hours on which pull requests come in at random moments. Their tests take 20 minutes, 8% of the pull requests are broken, 4% break only together with another one, and 2% of the test runs fail by chance. It counts minutes from the label to the landing, so 20 of them are the pull request's own tests.
+
+| | 22 pull requests: half land within | 9 in 10 within | test runs each | 120 pull requests: half land within | 9 in 10 within | test runs each |
+| --- | --: | --: | --: | --: | --: | --: |
+| One at a time, each brought up to date first | 126 | 207 | 2.2 | 1186 | 2145 | 2.3 |
+| GitHub's merge queue, 5 builds at once | 43 | 76 | 2.2 | 151 | 225 | 2.3 |
+| GitHub's merge queue, 20 builds at once | 42 | 76 | 2.2 | 44 | 77 | 2.5 |
+| lit | 25 | 60 | 2.1 | 45 | 81 | 1.7 |
+
+These are simulations: real Git, real merges and the real lit, against a stand-in for GitHub whose runners never keep anyone waiting. [benchmarks/landing_days.py](benchmarks/landing_days.py) repeats them with your own numbers. lit's queue has yet to run on a busy real repository.
+
+### What to know before you use it
+
+- **Who can land.** Everyone who may set labels can have a pull request landed, within the rules of the branch. With `--land squash` or `--land merge`, one of which `lit init` picks, GitHub does the merging and applies those rules itself.
+- **What runs where.** lit's own job can write to the repository and never runs code of a pull request. Your tests run in jobs beside it, with the permissions that each job asks for. A job that asks for none, in a workflow where others do, would get theirs too in a batch. Where `lit init` finds one, it puts `permissions:` at the top of that workflow or says that you should.
+- **What it leaves to you.** lit never takes a pull request from a fork, since a batch runs with your secrets. Merge those by hand. The same goes for a pull request that changes a workflow, which a workflow's own token may not push. Branches that begin with `lit/` are lit's own, so a pull request from one has to be opened again from another. One by Dependabot runs without your secrets by itself, but with them in a batch, so look at the update before you set the label.
+- **Pushes by others.** When someone pushes to the branch or merges by hand, lit has to test its batches again on top of that. If this happens more often than your tests take, nothing of lit's can land. Its runs then fail and say so.
+- **What it costs.** On a public repository, nothing. On a private one, lit's own job takes GitHub's smallest runner ($0.002 a minute) for about four minutes per pull request, and for its look every hour, which comes to about $1.50 a month. Every batch is one more run of your tests. To save some of those runs and land later, add `stack-depth: 0` and `early-boarding: false` to the inputs of lit in `lit.yml`.
+- **What it asks of the tests.** For a batch your test workflow runs with the event `workflow_dispatch`, not `pull_request`. `lit init` lists the lines where that can matter.
+- **When your tests change.** `lit.yml` names the workflows that test a batch, and lit waits for no others unless the branch requires what they report. After you add or rename one, delete `lit.yml` and run the command that its first lines give.
+- **Quiet repositories.** When nothing happens in a public repository for 60 days, GitHub switches off its workflows that have a clock, and `lit.yml` is one. Enable it again on the Actions page.
+- **To stop it,** disable the workflow `lit` on the Actions page. To remove it, delete `lit.yml` and the branches that start with `lit/`. To move to a newer lit, install that and run `lit init --update`.
+
+If your repository has GitHub's merge queue and only a few pull requests a day, that queue is all you need. If it has the queue and many pull requests, lit can also [batch ahead of it](#batch-ahead-of-githubs-merge-queue).
+
+### With a GitHub App
+
+A workflow's own token is not always enough. A rule can keep it from updating the branch, and GitHub starts no workflows for what it lands, which is why `lit.yml` names some to start `after` a landing. It also gets only 1,000 requests an hour, of which lit makes 25 to 40 for each pull request. A GitHub App that you create and install yourself has none of these limits. With one, your tests can also run elsewhere than on GitHub Actions: name what they report as `check:NAME` in `context`. Set the batcher up as shown [below](#batch-ahead-of-githubs-merge-queue), with these differences:
+
+- Add `queue: lit` to its inputs, and in `context` name your tests as `workflow:CI`, or as `job:tests` for one job.
+- Also start the workflow on `pull_request_target`, with `types: [labeled, unlabeled, synchronize, edited, ready_for_review, converted_to_draft, closed]`. Otherwise a pull request waits for the clock until lit notices it.
+
+Every batch is then a pull request that lit opens and that your checks run on like on any other. A check that the branch requires has to report there as well, whoever it comes from: without it the batch does not land, and lit says which one is missing. By default lit pushes the tested commit itself, which needs the App on the bypass list of a branch that has rules. With `land: squash` or `land: merge` GitHub merges each pull request instead. A branch that asks for a linear history needs `land: squash`, since what lit pushes itself has merge commits in it. `lit intake --help` explains the options, and the [action](actions/batcher/action.yml) the inputs that go with them.
+
+## The commands behind it
+
+lit is also a set of commands that do the parts of this one by one, on any computer: test several reviewed PRs in one checkout and land the tested commit with one Git ref update. The engine works with ordinary Git objects. Each PR keeps its original head as a parent and has trailers identifying its number and author.
 
 What lit has and hasn't proven on real PRs so far, with the numbers, is in [docs/proof-status.md](docs/proof-status.md).
 
 ## For agents
 
 lit is built to be driven by coding agents. Many agents can open PRs at once; lit tests them together on one runner, lands the passing ones as ordinary Git commits, and hands each failure or overlap back to the change that caused it.
+
+In a repository that [lands its pull requests with lit](#land-pull-requests), an agent only has to do this:
+
+- Open the pull request with the label: `gh pr create --label lit-ready`. There is no need to wait for its checks, nor to merge the branch in to bring it up to date.
+- If a check of its own fails, push a fix. lit waits for that and does not say so.
+- If it gets the label `lit-returned` or another comment by lit, read that, fix what it names and push. lit takes it again by itself.
+
+To run the parts yourself:
 
 1. Install the [release binary](#one-binary) for your platform and Git 2.48 or later. Run `lit --help` to list the merge commands.
 2. Snapshot what is ready: `lit collect OWNER/REPO --branch main --repo batch.git --out queue.json` reads the GitHub merge queue. A repository without one picks its changes with `--prs 133 134 135`, `--label lit-ready` or `--min-reviews 2` (see "Repositories without a merge queue"). Any other source of ready changes can write the same JSON shown below.
@@ -46,7 +127,7 @@ lit releases itself. When a change to the `VERSION` file lands on main and names
 
 The `actions/batcher` and `actions/cached-run` composite actions download the release to a private runner temp directory and verify the SHA-256 pinned in the action checkout. Pin a lit main commit whose `actions/lib/install.sh` names the release you want.
 
-All 19 operational commands run in the Rust binary. Contributors can compare one with the Python 3.12+ reference by setting `LIT_REFERENCE` to an absolute path to a trusted copy of the lit source at the same revision. From a fixture directory, `lit parity COMMAND ...` compares exit codes, output, files, Git refs and batch commit IDs in two private copies. For intake fixtures, [the queue replay tests](tests/test_native_intake.py) show how to record GitHub responses and compare outgoing mutations without changing a live repository.
+All 19 operational commands run in the Rust binary. `lit init`, lit's own merge queue (`lit intake --queue lit`) and required checks named as `job:`, `workflow:` or `check:` are only there. Contributors can compare one with the Python 3.12+ reference by setting `LIT_REFERENCE` to an absolute path to a trusted copy of the lit source at the same revision. From a fixture directory, `lit parity COMMAND ...` compares exit codes, output, files, Git refs and batch commit IDs in two private copies. For intake fixtures, [the queue replay tests](tests/test_native_intake.py) show how to record GitHub responses and compare outgoing mutations without changing a live repository.
 
 When lit runs as root in a container, it gives files it creates under the supplied paths back to the owner so the runner can clean up after the job. CI exercises this with `scripts/root-hygiene.sh`.
 
@@ -173,15 +254,19 @@ To measure the time from a tested receipt to the push, run `python -m benchmarks
 
 ## Batch ahead of GitHub's merge queue
 
+This is for repositories that keep GitHub's merge queue. For one without it, see [Land pull requests](#land-pull-requests).
+
 GitHub's merge queue tests a few groups at a time, so a repository that agents commit to all day lands far fewer PRs per hour than it receives. The batcher puts every ready PR into one batch PR, so one pass of the queue lands all of them.
 
-A PR is ready when it carries the label (default `lit-ready`), comes from a branch in the same repository, passes the required check on its current head, and has no unresolved review threads. Only people with triage access can add a label, and a PR from a fork is never batched. Right after the branch moves, GitHub briefly cannot say whether a PR can merge; before pinning or cutting a batch, lit reads a PR whose check passed again, 5 seconds apart and at most 6 times, instead of leaving it for the next batch. The label hands the PR to lit: if its native auto-merge is on and GitHub has not queued it yet, the batcher turns auto-merge off, says so in a comment on the PR, and batches it. Remove the label to merge a PR on its own: the next pass releases its pin, and a suspect whose pin is gone or moved leaves isolation, so the other suspects retry together. Each pass pins ready heads under `refs/heads/lit/ready/N`, builds one batch PR, enqueues it, and on a failure splits the batch to find the PR that broke it. Blame reads the failing tests' receipts from the batch's own merge-group runs, since the batch PR's status comes from the fast PR checks, so one red batch can name the PRs that broke it. Each failing test that only one member's changes could explain names that member, and every member named this way goes back in the same round. Members the receipts clear go back into the next multi-PR batch instead of being re-tested one by one, and only the members a failing test cannot tell apart are split further. A PR that fails alone, or that blame ejects, is recorded at `refs/heads/lit/rejected/N` at that head and skipped until it is pushed again. lit sends it back to its author in the same pass: one comment names the batch, the main commit it failed against, the failing check and the failing test files from the receipts, and the PR gets the `lit-returned` label, so an agent can watch for either. When the author pushes a new head, the next pass takes the PR back and removes the label. All state lives in refs under `refs/heads/lit/`, so a pass that stops anywhere is resumed by the next one.
+A PR is ready when it carries the label (default `lit-ready`), comes from a branch in the same repository, has no unresolved review threads, and has passed the check that `--context` names on its current head. Every other check on it has to be over and green as well, whether the branch requires it or not. The log says what holds a PR up. Only people with triage access can add a label, and a PR from a fork is never batched. Right after the branch moves, GitHub briefly cannot say whether a PR can merge; before pinning or cutting a batch, lit reads a PR whose check passed again, 5 seconds apart and at most 6 times, instead of leaving it for the next batch. The label hands the PR to lit: if its native auto-merge is on and GitHub has not queued it yet, the batcher turns auto-merge off, says so in a comment on the PR, and batches it. Remove the label to merge a PR on its own: the next pass releases its pin, and a suspect whose pin is gone or moved leaves isolation, so the other suspects retry together. Each pass pins ready heads under `refs/heads/lit/ready/N`, builds one batch PR, enqueues it, and on a failure splits the batch to find the PR that broke it. Blame reads the failing tests' receipts from the batch's own merge-group runs, since the batch PR's status comes from the fast PR checks, so one red batch can name the PRs that broke it. Each failing test that only one member's changes could explain names that member, and every member named this way goes back in the same round. Members the receipts clear go back into the next multi-PR batch instead of being re-tested one by one, and only the members a failing test cannot tell apart are split further. A PR that fails alone, or that blame ejects, is recorded at `refs/heads/lit/rejected/N` at that head and skipped until it is pushed again. lit sends it back to its author in the same pass: one comment names the batch, the main commit it failed against, the failing check and the failing test files from the receipts, and the PR gets the `lit-returned` label, so an agent can watch for either. When the author pushes a new head, the next pass takes the PR back and removes the label. All state lives in refs under `refs/heads/lit/`, so a pass that stops anywhere is resumed by the next one.
 
 ```sh
 lit intake OWNER/REPO --context "CI / tests" tick --label lit-ready
 ```
 
-`tick` returns while GitHub checks a batch, and the next call carries on. Run it on a schedule and when the required check finishes.
+`--context` (the action's `context` input) names a commit status that one of your workflows posts. A job of GitHub Actions is not one, although GitHub lists both alike. With lit v0.1.29 or later, name a job as `job:tests`, or every job of a workflow as `workflow:CI`.
+
+`tick` returns while GitHub checks a batch, and the next call carries on. Run it on a schedule and when the required check finishes. For a few seconds after each push to the branch GitHub does not say whether a PR can be merged (`UNKNOWN`). The binary then asks again for up to ten seconds before it leaves a ready PR out.
 
 Before enabling the batcher, create a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) named `lit-batcher`. Allow only the protected `main` branch and no tags. Store `LIT_APP_PRIVATE_KEY` only in that environment. Remove any repository copy and exclude this repository from access to any organization copy. A workflow on another branch can request a repository secret even if it never calls lit. Set `LIT_APP_CLIENT_ID` in the same environment. If your plan lacks these controls, keep the key in a trusted external coordinator.
 
@@ -210,12 +295,14 @@ jobs:
       - uses: CakeRepository/lit/actions/batcher@524de38e064c2eb6223948a5b6530d72e726b874  # installs lit v0.1.28
         with:
           token: ${{ steps.app.outputs.token }}
-          context: CI / tests
+          context: CI / tests  # a commit status; for a job of GitHub Actions see above
 ```
 
 On GitHub.com, [`deployment: false`](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/control-deployments) keeps scheduled passes out of the deployment history. Omit it on hosts that lack this option or when using custom deployment protection rules. The branch restriction must be enforced in the environment settings. The job condition alone cannot protect the key from a different workflow.
 
-When the pinned sources still need combined validation, the batcher opens their PR ready for checks. A pending optional full-suite result on a source sends the batch down this path immediately. Repositories that validate on PR events should handle `opened` as well as `ready_for_review`. Converting a batch to draft pauses admission.
+When the pinned sources still need combined validation, the batcher opens their PR ready for checks. Repositories that validate on PR events should handle `opened` as well as `ready_for_review`. Converting a batch to draft pauses admission.
+
+A batch lands once it has passed that check and GitHub would merge its PR. Another check that fails there, or still runs, stops the batch only if the branch requires it. Then lit splits the batch, and a PR that fails on its own goes back with the name of that check. So everything the branch requires has to be able to pass on the PR of a batch: a check of titles, for example, should leave out the branches that start with `codex/ci/lit-v1/`. When GitHub loses the run for a batch, or someone cancels it, nobody will ever say how it went. Once no run is left and nothing has happened for an hour, lit closes the batch and tests its PRs again. If that happens several times in a row, it waits two, four and then eight hours.
 
 With many agents, more PRs pass alone and fail together, and one batch of everything spends most of its runs halving. `--max-batch N` (the action's `max-batch` input) caps a fresh batch at the N lowest-numbered ready PRs; the rest stay pinned for the next one. `--max-batch auto` sizes each batch from the recent share of PRs that came back red, using Hwang's binary splitting: about one in ten red gives batches of 8, one in a hundred gives 64, and it starts at 32. The counts live in the intake's own record under `refs/heads/lit/active/BRANCH`. When a failed batch leaves suspect groups to re-test, rounds alternate: a ready PR that has not failed goes before the next suspect group, so it waits behind at most one failed round, and the suspect groups keep their order. While a suspect round is still checking, lit can validate and land one independent singleton. It first tries a never-failed PR, then a member of a waiting split. A split member needs a passing check on its exact combined tree. The coordinator excludes branches that carry unmerged commits from another suspect or a previously rejected head. It preserves an old rejected head under `refs/heads/lit/prior-rejections/HEAD` when a re-push clears the original hold. The active singleton is recorded under `refs/heads/lit/parallel/BRANCH` so a restarted coordinator can finish it. While the other lane's batch PR holds a merge-queue group, lit does not land directly on the branch, since that would restart the group's run; the batch goes through the queue or waits instead.
 
@@ -229,9 +316,11 @@ The merge queue tests a batch again after its PRs already passed, and in a busy 
 
 If a direct intake push fails, lit reads the edited refs from the remote in one request. When the target, pins and active record all match the intended changes, lit continues from the remote state without submitting the same work again. Another process could have made those changes, so lit does not post landing comments for this observation. A confirmed remote rejection with all the old values intact still sends the work through the queue. If the read fails, the values disagree, or the old values remain without an explicit remote rejection, the pass stops. Check the remote and run intake again once it can report the current refs. A successful push incurs no extra read.
 
-The file rule trusts that a change the branch made after a PR was tested cannot break it when the two touch different files, and that is not always so (a renamed function, a changed default). `--direct-drift none` (the action's `direct-drift: none`) drops that trust: a direct landing then takes one PR at a time, and only when the tree that lands is exactly the tree its full-suite status ran on, so every landed tree was tested as it is. Anything else is tested again as a batch. `--freshen` on a tick (the action's `freshen: true`) makes that the usual case: each labelled PR whose required check has not passed or failed yet, and whose head lacks the branch's tip, is brought up to date with the branch first (GitHub's update-branch, as the App), so its check runs on the tree that would land and the PR can land on the pass after it goes green. With `--direct-drift none`, where one PR lands directly per tip of the branch, it does so only for a PR that could land alone: no batch is in the air, and every other labelled PR is a draft, in conflict, sent back, failing its required check or not a PR against this branch from this repository. PRs that would share a batch are left behind, since the batch tests them on the branch anyway and an update would only start their checks over. A check that is already running on such an update is left to finish: lit restarts a running check once per pushed revision, and a PR that goes green behind the branch is tested again in a batch. A PR that is green, red, pinned or sent back, or that GitHub will not update (a conflict, a newer push), is left as it is. With `--direct-drift none`, a PR whose head already holds the branch's tip and passed the direct-landing status can land on its own. The branch fast-forwards to that exact head. In the first hour of a batch in flight it does so only if that throws away at most 20 PR-minutes, counted as the time the batch has flown times the other PRs aboard: 20 minutes of a batch with one other PR, about 3 minutes of a batch with seven. That is about what waiting for one more flight costs the PR that wanted to go alone. A PR that is alone aboard may always land. A batch still in flight after an hour is stuck rather than nearly done, and the limit no longer applies.
+The file rule trusts that a change the branch made after a PR was tested cannot break it when the two touch different files, and that is not always so (a renamed function, a changed default). `--direct-drift none` (the action's `direct-drift: none`) drops that trust: a direct landing then takes one PR at a time, and only when the tree that lands is exactly the tree its full-suite status ran on, so every landed tree was tested as it is. Anything else is tested again as a batch. `--freshen` on a tick (the action's `freshen: true`) makes that the usual case: each labelled PR whose required check has not passed or failed yet, and whose head lacks the branch's tip, is brought up to date with the branch first (GitHub's update-branch, as the App), so its check runs on the tree that would land and the PR can land on the pass after it goes green. With `--direct-drift none`, where one PR lands directly per tip of the branch, it does so only for a PR that could land alone: no batch is in the air, and every other labelled PR is a draft, in conflict, sent back, failing its required check or not a PR against this branch from this repository. PRs that would share a batch are left behind, since the batch tests them on the branch anyway and an update would only start their checks over. A check that is already running on such an update is left to finish: lit restarts a running check once per pushed revision, and a PR that goes green behind the branch is tested again in a batch. A PR that is green, red, pinned or sent back, or that GitHub will not update (a conflict, a newer push), is left as it is. With `--direct-drift none`, a PR whose head already holds the branch's tip and passed the direct-landing status can land on its own. The branch fast-forwards to that exact head.
 
-A direct landing can interrupt a batch built on the old tip. To keep a stream of ready PRs from restarting the same work over and over, lit remembers which PR numbers and head commits lost their turn. If the next batch includes any of those exact revisions, lit gives that batch up to one hour from its start to finish without another direct landing ahead of it. The reservation survives a coordinator restart. The batch advances as soon as its checks allow, and normal withdrawal, failure and review handling continue throughout. If checks stall past the hour, the ordinary rules for direct landings apply again. A different revision of the same PR gets no reservation.
+A direct landing starts over the batch in flight, because that batch was built on the old tip: one PR gains a round, and each other PR aboard loses one. So lit does it only if that throws away at most 20 PR-minutes, counted as the time the batch has flown times the other PRs aboard: 20 minutes of a batch with one other PR, about 3 minutes of a batch with seven. That is about what waiting for one more flight costs the PR that wanted to go alone. A PR that is alone aboard may always land. The wait ends when the batch lands, or as soon as a check fails that it has to pass. lit also looks at the jobs of the run that a commit status links to, so a failed job counts before that status says so. The PRs of the failed batch are then tested again in two parts instead of together. A check that is red on the waiting PR too, which passed, decides nothing. A batch counts as stuck rather than nearly done, and holds nobody, once none of its checks has begun or ended for an hour, or for twice as long as the longest one took on the waiting PR if that is more. The log names the batch a PR waits for.
+
+To keep a stream of ready PRs from restarting the same work over and over, lit remembers which PR numbers and head commits lost their turn. If the next batch includes any of those exact revisions, nothing lands ahead of it, however little that would throw away, unless a check of it fails or it is stuck. The reservation survives a coordinator restart. The batch advances as soon as its checks allow, and normal withdrawal, failure and review handling continue throughout. A different revision of the same PR gets no reservation.
 
 A batch holding a protected merge-queue group or isolating a suspect group keeps its existing protection regardless of age. If lit sees a group commit on the queued batch, it skips the search for a PR to land ahead of that batch for this pass. It checks again on the next pass.
 

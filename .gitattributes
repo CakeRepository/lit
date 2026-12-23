@@ -1,3 +1,4 @@
+install.sh text eol=lf
 actions/lib/*.sh text eol=lf
 actions/lib/*.sha256 text eol=lf
 tests/fixtures/*.sh text eol=lf

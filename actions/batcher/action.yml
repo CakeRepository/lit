@@ -1,17 +1,25 @@
 name: lit batcher
 description: >-
-  One pass of lit's batcher. Pins every open PR that carries the ready label and
-  passes the required check, groups them into one batch PR, and moves batches
-  through the merge queue without waiting. Run it on a schedule and after the
-  required check finishes; every pass resumes from refs in the repository.
+  One pass of lit's batcher. Takes every open PR that carries the ready label and
+  passes the required check, groups them into one batch, has that tested and lands
+  it: through GitHub's merge queue, or with "queue: lit" through lit's own, which
+  needs no paid plan (`lit init` writes a workflow for that one). Run it on a schedule
+  and after the required check finishes; every pass resumes from refs in the repository.
 inputs:
   token:
     description: >-
       Token that can push branches, open PRs and enqueue them. Use a GitHub App
-      token: pushes made with the workflow's own GITHUB_TOKEN start no checks.
+      token: pushes made with the workflow's own GITHUB_TOKEN start no checks. With
+      "queue: lit" and "dispatch", the workflow's own token is enough.
     required: true
   context:
-    description: Required status a PR head must pass to be batched, such as "CI / tests"
+    description: >-
+      Required status a PR head must pass to be batched, such as "CI / tests". Several, one per line,
+      must all pass. "job:NAME" is a GitHub Actions job, "workflow:NAME" every job of a workflow, and
+      with "queue: lit" "check:NAME" is whatever goes by that name, whoever reports it. Those three and
+      several at once need lit v0.1.29 or later, and those three a token with checks: read. Without
+      "queue: lit", no other workflow may have a job of that NAME, since the first one that ends could
+      then count for both.
     required: true
   label:
     description: Label that marks a PR as ready to land
@@ -75,6 +83,8 @@ inputs:
       (or skips wrappers already reachable from the branch): a check that re-verifies the sources of
       every wrapper between the branch and the group head fails a stacked batch whose predecessor
       landed first. Empty uses the binary's default (0); the option needs a lit release that has it.
+      With "queue: lit" none of that applies: "0", "1" or "2" batches may be tested behind the first,
+      and "auto", the default there, takes up to 2 while the ones ahead are likely to pass.
     default: ""
   flight-board:
     description: >-
@@ -87,6 +97,59 @@ inputs:
       "true" comments on each PR when its batch lands (how many other PRs flew with it and its
       intake-to-landed time) and opens a returned PR's note with a go-around line. Off unless
       set. Needs a lit release that has the option.
+    default: ""
+  queue:
+    description: >-
+      "github" (the default) moves batches through GitHub's merge queue. "lit" is lit's own queue,
+      which works in any repository, private and personal ones included: lit tests each batch on top
+      of the ones ahead of it and lands exactly what passed. Needs lit v0.1.29 or later. The inputs
+      from "dispatch" to "early-boarding" are for "lit" only.
+    default: ""
+  dispatch:
+    description: >-
+      File name of the workflow that tests a batch, such as "lit.yml". lit starts it with
+      workflow_dispatch on the batch's branch, and every job of that run has to pass. Empty opens a
+      pull request for each batch instead, which needs an App's token.
+    default: ""
+  needs:
+    description: >-
+      What became of the jobs that the job with this action needs: "${{ join(needs.*.result, ' ') }}".
+      With "dispatch" those jobs are the test of a batch, and this tells lit which failures GitHub
+      excuses (`continue-on-error`). Without it a job that is allowed to fail counts as failed until its
+      run is over.
+    default: ""
+  land:
+    description: >-
+      How a batch that passed gets onto the branch. "squash" and "merge" have GitHub merge each PR, so
+      the branch's rules keep applying. "push" (the default) pushes the tested commit in one go, which
+      a branch with rules only takes from an App that may bypass them. A branch that asks for a linear
+      history needs "squash".
+    default: ""
+  after:
+    description: >-
+      Workflows to start on the branch after a landing, by file name, one per line, such as
+      "deploy.yml". GitHub does not start them by itself for what the workflow's own token lands.
+      Each needs a workflow_dispatch trigger.
+    default: ""
+  pr-checks:
+    description: >-
+      Checks that are about a pull request itself, such as its title, one per line. A batch goes
+      without them, also where the branch requires them of a pull request. The name of a job stands
+      for all that its matrix or a workflow it calls makes of it. "ci.yml/NAME" is the job of one
+      workflow alone, and "*" stands for anything. A check that the branch requires needs its whole
+      name here.
+    default: ""
+  early-boarding:
+    description: >-
+      "false" tests a PR in a batch only once its own checks have passed. By default a batch may
+      leave while they still run, and lands when both have passed: sooner, for more CI minutes.
+    default: ""
+  version:
+    description: >-
+      lit release to run, such as "v0.1.29", in place of the one this action pins. Needs "checksums".
+    default: ""
+  checksums:
+    description: SHA-256 of the SHA256SUMS file of the release named by "version"
     default: ""
 runs:
   using: composite
@@ -107,6 +170,15 @@ runs:
         LIT_FLIGHT_BOARD: ${{ inputs.flight-board }}
         LIT_STACK_DEPTH: ${{ inputs.stack-depth }}
         LIT_FLIGHT_NOTES: ${{ inputs.flight-notes }}
+        LIT_QUEUE: ${{ inputs.queue }}
+        LIT_DISPATCH: ${{ inputs.dispatch }}
+        LIT_NEEDS: ${{ inputs.needs }}
+        LIT_LAND: ${{ inputs.land }}
+        LIT_AFTER: ${{ inputs.after }}
+        LIT_PR_CHECKS: ${{ inputs.pr-checks }}
+        LIT_EARLY_BOARDING: ${{ inputs.early-boarding }}
+        LIT_RELEASE: ${{ inputs.version }}
+        LIT_CHECKSUMS: ${{ inputs.checksums }}
       run: |
         set -euo pipefail
         # Give git the token only for this step and only for github.com, never in a config file.
@@ -114,7 +186,20 @@ runs:
         echo "::add-mask::$basic"
         export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
         export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
-        args=(intake "$LIT_REPOSITORY" --branch "$LIT_BRANCH" --context "$LIT_CONTEXT")
+        args=(intake "$LIT_REPOSITORY" --branch "$LIT_BRANCH")
+        while read -r check || [[ -n $check ]]; do
+          if [[ -n $check ]]; then args+=(--context "$check"); fi
+        done <<< "$LIT_CONTEXT"
+        while read -r check || [[ -n $check ]]; do
+          if [[ -n $check ]]; then args+=(--pr-check "$check"); fi
+        done <<< "$LIT_PR_CHECKS"
+        if [[ -n $LIT_QUEUE ]]; then args+=(--queue "$LIT_QUEUE"); fi
+        if [[ -n $LIT_DISPATCH ]]; then args+=(--dispatch "$LIT_DISPATCH"); fi
+        if [[ -n $LIT_LAND ]]; then args+=(--land "$LIT_LAND"); fi
+        while read -r workflow || [[ -n $workflow ]]; do
+          if [[ -n $workflow ]]; then args+=(--after "$workflow"); fi
+        done <<< "$LIT_AFTER"
+        case "$(printf '%s' "$LIT_EARLY_BOARDING" | tr '[:upper:]' '[:lower:]')" in false|off|0) args+=(--no-early-boarding) ;; esac
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
         if [[ -n $LIT_DIRECT_DRIFT ]]; then args+=(--direct-drift "$LIT_DIRECT_DRIFT"); fi

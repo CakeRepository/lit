@@ -56,6 +56,19 @@ jobs:
       # lit as root in a container must leave nothing the runner cannot remove.
       - name: Root hygiene
         run: scripts/root-hygiene.sh "$RUNNER_TEMP/lit-linux-amd64"
+  landing:
+    # Whole days of pull requests through lit's own merge queue and through GitHub's, against a
+    # stand-in for GitHub, and `lit init`. A job of its own, so that no other takes longer for it.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUST_VERSION: "1.97.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
+      - run: cargo build --locked
+      - run: LIT_BIN="$PWD/target/debug/lit" python3 -B -m unittest discover -s tests -p test_init.py -v
+      - run: LIT_BIN="$PWD/target/debug/lit" python3 -B tests/test_landing_days.py
   binary-other-os:
     # The binary's own tests on macOS and Windows, where it ships too.
     strategy:

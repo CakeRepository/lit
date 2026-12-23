@@ -5,6 +5,7 @@ usage: concurrent-merge intake [-h] [--branch BRANCH] --context CONTEXT
                                [--boarding-window MINUTES]
                                [--stack-depth 0|1|auto|plan]
                                [--no-flight-board] [--flight-notes]
+                               [--queue github|lit]
                                repository
 
 positional arguments:
@@ -45,3 +46,44 @@ options:
 
 Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen],
 withdraw N HEAD, report N
+
+lit's own merge queue (only in the binary; `lit init` sets it up):
+  --queue github|lit    lit: no merge queue of GitHub's. lit tests each batch on
+                        top of the ones ahead of it and lands exactly what
+                        passed. Its only action is tick. github, the default,
+                        batches ahead of GitHub's queue
+  --context CHECK       What a PR and a batch have to pass: NAME for a commit
+                        status that a workflow of the repository posts,
+                        job:NAME for one job and those that it needs,
+                        workflow:NAME for every job of a workflow, or
+                        check:NAME for whatever goes by that name, whoever
+                        reports it. Repeat it for several. Checks that the
+                        branch requires count without being named. The first
+                        three also work ahead of GitHub's queue
+  --direct-context CHECK
+                        What a batch has to pass, where a PR passes less
+  --pr-check NAME       A check about the PR itself, such as its title, that a
+                        batch goes without: the job or status of that name,
+                        with every job that its matrix or a workflow it calls
+                        makes of it. ci.yml/NAME is the job of one workflow
+                        alone, and * stands for anything. A check that the
+                        branch requires needs its whole name here. Repeat it
+                        for several
+  --dispatch FILE       The workflow that tests a batch, such as lit.yml, which
+                        lit starts on the batch's branch. This works with the
+                        workflow's own token. Without it lit opens a PR for
+                        each batch, which needs a GitHub App's token
+  --land push|merge|squash
+                        push (default): the tested commit itself. merge or
+                        squash: GitHub merges each PR, which lit allows only
+                        where that gives the tested tree
+  --after FILE          A workflow to start after a landing, for tokens whose
+                        pushes start none. Repeat it for several
+  --stack-depth auto|0|1|2
+                        How many batches may be tested behind the first one.
+                        auto, the default here: up to 2, for a new batch only
+                        while the ones ahead are at most 25% likely to fail,
+                        and for the parts of a batch that failed always, since
+                        that finds the cause soonest
+  --no-early-boarding   Wait for a PR's own checks before a batch takes it,
+                        which saves runs and takes longer

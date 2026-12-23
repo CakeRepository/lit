@@ -339,6 +339,7 @@ impl Intake<'_> {
     }
     fn advance(&mut self, refs: &Refs, lock: &str, row: &Value) -> Result<bool> {
         self.group_seen.set(false);
+        self.flying.set(None);
         let m = members(row.field("members")?)?;
         let remaining = span(row, "remaining")?;
         if row.get("individual").is_some_and(Value::truthy) {
@@ -365,6 +366,7 @@ impl Intake<'_> {
             Err(e) => return Err(e),
         };
         let n = batch.field("number")?.number()?;
+        self.flying.set(Some(n));
         let tip = row.field("tip")?.string()?;
         if string(&batch, "state") == Some("MERGED") {
             if self.staged_after(row).is_some() {
@@ -530,6 +532,10 @@ impl Intake<'_> {
         }
         let trusted = self.src.trusted(&pr, tip);
         let status = trusted.and_then(|t| string(t, "state"));
+        let failed = |s: Option<&Value>| {
+            let state = s.and_then(|s| string(s, "state"));
+            matches!(state, Some("FAILURE" | "ERROR"))
+        };
         let removed = if waiting_without_removal(&pr, status) {
             Vec::new()
         } else {
@@ -538,8 +544,25 @@ impl Intake<'_> {
         };
         let removal = removed.last();
         let reason = removal.and_then(|r| string(r, "reason"));
-        let red = matches!(status, Some("FAILURE" | "ERROR"));
-        let green = status == Some("SUCCESS") && merge == "CLEAN" && approved(&pr)?;
+        // The name of the check that failed, and the status that names its run: what lit asks for,
+        // the full test it would land the batch on, or something else that the branch requires.
+        let full = self.direct.as_deref();
+        let full = full.and_then(|c| Some((c, self.src.status(&pr, tip, c)?)));
+        let lost = if failed(trusted) {
+            Some((self.src.context.to_owned(), trusted.cloned()))
+        } else if let Some((context, full)) = full.filter(|(_, s)| failed(Some(s))) {
+            Some((context.to_owned(), Some(full.clone())))
+        } else if merge == "BLOCKED" {
+            self.lost(n, tip).map(|(name, page)| (name, Some(page)))
+        } else {
+            None
+        };
+        let red = lost.is_some();
+        let green = !red
+            && status == Some("SUCCESS")
+            && approved(&pr)?
+            // `UNSTABLE`: it can be merged, but a check that the branch does not require has not passed.
+            && (merge == "CLEAN" || (merge == "UNSTABLE" && self.enough(n, &pr, row)?));
         if self.staged_after(row).is_some() && (removal.is_some() || red) {
             return self.wait_reason(
                 n,
@@ -584,7 +607,11 @@ impl Intake<'_> {
             println!("Batch #{n} left admission: {reason}");
             log_round(row, now().ok().as_deref(), false);
             // A red PR status names the check that failed; a queue removal does not.
-            let check = red.then_some(self.src.context);
+            let check = lost.as_ref().map(|(name, _)| name.as_str());
+            if let Some(check) = check.filter(|c| *c != self.src.context) {
+                println!("Batch #{n}: {check} failed.");
+            }
+            let trusted = lost.as_ref().map_or(trusted, |(_, status)| status.as_ref());
             if reason == "failed_checks" && m.len() > 1 {
                 let (remove, pending, why, tests) =
                     self.blame(n, row, &m, trusted, None, remaining)?;
@@ -619,12 +646,36 @@ impl Intake<'_> {
             return Ok(true);
         }
         if green {
+            if merge == "UNSTABLE" {
+                println!(
+                    "Batch #{n} has a check that has not passed, which {} does not require.",
+                    self.src.branch
+                );
+            }
             if row.get("successor_of").is_none() {
                 if let Some(progress) = self.direct_batch(refs, lock, row, &pr, &m, &remaining)? {
                     return Ok(progress);
                 }
             }
             return self.checked(refs, lock, row, &pr, None);
+        }
+        let forsaken = match self.staged_after(row) {
+            None => self.forsaken(n, row, trusted.is_some())?,
+            Some(_) => None,
+        };
+        if let Some(age) = forsaken {
+            println!("Batch #{n}: nothing has happened to its checks for {} minutes and no run for it is left, but it has neither passed nor failed. Testing its PRs again.", age / 60);
+            let mut pending = remaining;
+            if row.get("isolating").is_some_and(Value::truthy) {
+                pending.insert(0, rows(&m));
+            }
+            let plan = object([
+                ("remove", rows(&[])),
+                ("pending", Value::Array(pending)),
+                ("silent", (direct::silences(row) + 1).into()),
+            ]);
+            self.change_record(lock, &with(row, "closing", plan)?)?;
+            return Ok(true);
         }
         self.wait_reason(
             n,
@@ -834,17 +885,57 @@ impl Intake<'_> {
             }
         }
     }
-    pub(super) fn tick(&mut self, label: &str) -> Result<()> {
+    /// The open PRs that carry the label.
+    pub(super) fn labelled(&self, label: &str) -> Result<Vec<u64>> {
         let rows = self.src.client.pages(&format!(
             "repos/{}/issues?state=open&labels={}&sort=created&direction=asc",
             self.src.repository,
             crate::propose::encode(label)
         ))?;
-        let numbers = rows
+        Ok(rows
             .iter()
             .filter(|r| r.get("pull_request").is_some())
             .map(|r| r.field("number")?.number())
-            .collect::<std::result::Result<Vec<_>, String>>()?;
+            .collect::<std::result::Result<Vec<_>, String>>()?)
+    }
+    /// Turns off GitHub's auto-merge on the labelled PRs that have it, and says so on each: lit
+    /// lands them (`how`). True when there was one.
+    pub(super) fn take_over(
+        &self,
+        numbers: &[u64],
+        sources: &guard::Pulled,
+        label: &str,
+        how: &str,
+    ) -> Result<bool> {
+        let mut any = false;
+        for n in numbers {
+            let pr = &sources[n].0;
+            if !pr.get("autoMergeRequest").is_some_and(Value::truthy)
+                || pr.get("isInMergeQueue") != Some(&Value::Bool(false))
+                || string(pr, "state") != Some("OPEN")
+                || string(pr, "baseRefName") != Some(self.src.branch)
+                || pr.get("isCrossRepository") != Some(&Value::Bool(false))
+                || pr
+                    .get("headRepository")
+                    .and_then(|r| string(r, "nameWithOwner"))
+                    != Some(self.src.repository)
+            {
+                continue;
+            }
+            self.src.query("mutation($pr:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$pr}){clientMutationId}}",object([("pr",pr.field("id")?.clone())]))?;
+            let note=format!("lit turned off auto-merge on this PR because it carries the \x60{label}\x60 label. {how} To merge it on its own instead, remove the label before turning auto-merge back on.");
+            self.src.client.post(
+                &format!("repos/{}/issues/{n}/comments", self.src.repository),
+                object([("body", Value::String(note))]),
+            )?;
+            println!("Took over #{n}: turned off its auto-merge so lit can batch it.");
+            any = true;
+        }
+        Ok(any)
+    }
+    pub(super) fn tick(&mut self, label: &str) -> Result<()> {
+        let numbers = self.labelled(label)?;
+        self.close_own_queue()?;
         match self.release_unlabelled(&numbers, label) {
             Ok(()) => (),
             Err(Error::Operation(e) | Error::Hold(e)) => {
@@ -856,28 +947,12 @@ impl Intake<'_> {
             println!("No open PRs carry the {} label.", repr(&label.into()));
         } else {
             let sources = self.src.pull_many(&numbers)?;
-            for n in &numbers {
-                let pr = &sources[n].0;
-                if !pr.get("autoMergeRequest").is_some_and(Value::truthy)
-                    || pr.get("isInMergeQueue") != Some(&Value::Bool(false))
-                    || string(pr, "state") != Some("OPEN")
-                    || string(pr, "baseRefName") != Some(self.src.branch)
-                    || pr.get("isCrossRepository") != Some(&Value::Bool(false))
-                    || pr
-                        .get("headRepository")
-                        .and_then(|r| string(r, "nameWithOwner"))
-                        != Some(self.src.repository)
-                {
-                    continue;
-                }
-                self.src.query("mutation($pr:ID!){disablePullRequestAutoMerge(input:{pullRequestId:$pr}){clientMutationId}}",object([("pr",pr.field("id")?.clone())]))?;
-                let note=format!("lit turned off auto-merge on this PR because it carries the \x60{label}\x60 label. lit will batch it with other ready PRs and merge it through the merge queue. To merge it on its own instead, remove the label before turning auto-merge back on.");
-                self.src.client.post(
-                    &format!("repos/{}/issues/{n}/comments", self.src.repository),
-                    object([("body", Value::String(note))]),
-                )?;
-                println!("Took over #{n}: turned off its auto-merge so lit can batch it.");
-            }
+            self.take_over(
+                &numbers,
+                &sources,
+                label,
+                "lit will batch it with other ready PRs and merge it through the merge queue.",
+            )?;
             if self.freshen {
                 self.freshen(&numbers, &sources)?;
             }
@@ -1309,6 +1384,11 @@ impl Intake<'_> {
         row: &Value,
     ) -> Result<bool> {
         let candidate = self.state(lock)?;
+        if candidate.get("members").is_none() && span(&candidate, "remaining")?.is_empty() {
+            // Up to v0.1.28 a landing could leave its red counts here. The lane is empty.
+            self.push(vec![(parallel.into(), lock.into(), String::new())])?;
+            return Ok(true);
+        }
         if candidate.get("successor_of").is_some() && string(row, "tip").is_none() {
             let mut promoted = candidate;
             let pending = span(row, "remaining")?;
@@ -1448,12 +1528,18 @@ impl Intake<'_> {
                 let all = self.prune(&refs, span(&row, "remaining")?, row.get("red"))?;
                 let first = all.first().map(members).transpose()?;
                 let rest: Vec<Value> = all.iter().skip(1).cloned().collect();
-                if companion.is_none()
-                    && first.is_some()
-                    && !row.get("after_fresh").is_some_and(Value::truthy)
-                {
+                let turn = first.is_some() && !row.get("after_fresh").is_some_and(Value::truthy);
+                // The PR in the parallel lane is taken. One that lit cannot read could be any.
+                let taken = match companion {
+                    None => Some(vec![]),
+                    Some(other) => self.state(other).ok().and_then(|other| {
+                        let aboard = other.get("members")?;
+                        members(aboard).ok()
+                    }),
+                };
+                if let Some(taken) = taken.filter(|_| turn) {
                     // Alternate: a ready PR that never failed goes before the next suspect group.
-                    let mut suspects = BTreeSet::new();
+                    let mut suspects: BTreeSet<_> = taken.into_iter().map(|(n, _)| n).collect();
                     for g in &all {
                         suspects.extend(members(g)?.into_iter().map(|(n, _)| n));
                     }

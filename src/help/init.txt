@@ -1,0 +1,46 @@
+usage: lit init [-h] [--repository OWNER/NAME] [--branch BRANCH]
+                [--test FILE]... [--pr-check NAME]... [--after FILE]...
+                [--land squash|merge|push] [--label LABEL]
+                [--dry-run] [--update]
+
+Gives the GitHub repository checked out here a merge queue. It writes
+.github/workflows/lit.yml, which runs lit on GitHub Actions with the workflow's
+own token: no server, no GitHub App and no paid plan. Put the label on a pull
+request, and lit tests it on top of the branch together with the others that are
+ready and lands exactly what passed.
+
+lit init reads the workflows and the rules of the branch first. Where lit could
+not land anything, or your tests would not see what it lands together, it says
+what is in the way and changes nothing. To the workflows that lit starts, your
+tests and those that follow a landing, it adds the triggers they need for that.
+It names every change, never commits or pushes, and changes nothing on GitHub.
+
+options:
+  -h, --help            show this help message and exit
+  --repository OWNER/NAME
+                        Default: where the remote `origin` points
+  --branch BRANCH       Branch the pull requests go into (default: the
+                        repository's default branch)
+  --test FILE           A workflow that a pull request and a batch have to
+                        pass, such as ci.yml. Repeat it for several. Needed
+                        when more than one runs for pull requests
+  --pr-check NAME       A job or status about the pull request itself, such as
+                        its title, that a batch goes without. ci.yml/NAME is
+                        the job of one workflow alone, and * stands for
+                        anything. A check that the branch requires needs its
+                        whole name here. Repeat it for several. Default: those
+                        that lit can tell are
+  --after FILE          Another workflow to start after each landing, such as
+                        deploy.yml. Repeat it for several. Those that run for
+                        every push to the branch are started anyway, unless
+                        lit init says otherwise
+  --land squash|merge|push
+                        How pull requests land. squash and merge have GitHub
+                        merge each one, so that the branch's rules apply; push
+                        needs a branch without rules (default: squash or merge,
+                        whichever the branch's history shows)
+  --label LABEL         Label that asks lit to land a pull request (default:
+                        lit-ready)
+  --dry-run             Print what would be written and change nothing
+  --update              Move the workflow that is there to this version of lit,
+                        and leave the rest of it alone

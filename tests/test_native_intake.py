@@ -82,8 +82,10 @@ class IntakeCLI(unittest.TestCase):
 
     def parity(self, *args, notes=False, expected_exit=0):
         """Run both implementations over the fixture. Landing comments are opt-in (`notes`), so
-        the other tests need no reply for them."""
-        (self.root / "intake-api.json").write_text(json.dumps(self.rules))
+        the other tests need no reply for them. A commit has no checks unless a test says so."""
+        silent = dict(method="POST", path="/graphql", query_contains="query AirGuard",
+                      reply=dict(data=dict(repository=dict(object=dict(statusCheckRollup=None)))))
+        (self.root / "intake-api.json").write_text(json.dumps([*self.rules, silent]))
         run = lit(self.root, {"LIT_GITHUB_API": "graphql"}, "parity", "--keep", "intake", REPO,
                   "--context", CONTEXT, "--repo-dir", "cache.git", *(["--flight-notes"] if notes else []), *args)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -313,10 +315,10 @@ class IntakeCLI(unittest.TestCase):
                       state=state, targetUrl=f"https://github.com/{REPO}/actions/runs/124")
         self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"].append(status)
 
-    def pinned_batch(self):
+    def pinned_batch(self, started=WHEN):
         for n, head in self.members:
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
-        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN))
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=started))
 
     def prepare_pipeline(self, *, replace_tail=False, create=True, **observed):
         self.pinned_batch()
@@ -478,7 +480,7 @@ class IntakeCLI(unittest.TestCase):
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
 
     def test_pending_batch_reads_an_empty_removal_page_with_its_status(self):
-        self.pinned_batch()
+        self.pinned_batch(datetime.now(timezone.utc).isoformat())
         fake = FakeGitHub(self.root, REPO)
         self.addCleanup(fake.close)
         git(fake.remote, "fetch", str(self.remote), "refs/heads/*:refs/heads/*")
@@ -662,6 +664,26 @@ class IntakeCLI(unittest.TestCase):
         self.assertEqual(self.landed_order(side), ["3", "1", "4", "2"])
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
 
+    def test_ready_prs_take_their_turn_while_the_parallel_lane_is_busy(self):
+        """#1 and #2 are left to be tested apart, #3 is on its way in the other lane, and #4 and #5 wait."""
+        repo, (_, head) = Repo(self.remote), self.extra_pr(3)
+        git(self.remote, "update-ref", "refs/heads/lit/ready/3", head)
+        self.failed_pair([4, 5])
+        snapshot = dict(base=self.base, changes=[dict(number=3, head=head, author="dev")])
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / "lane").batch(self.base, verified_changes(repo, snapshot), lambda _: "model")
+        self.lock(dict(base=self.base, tip=tip, members=[[3, head]], remaining=[], started=WHEN, direct="no full status"),
+                  parent=tip, ref="refs/heads/lit/parallel/main")
+        self.prs[78] = dict(self.pr(78, tip), isInMergeQueue=True)
+        self.pulls([78])
+        self.pulls([3])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=78, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+        ]))))
+        side = self.parity("--max-batch", "4", "--direct-context", "full", "drain", "--no-wait")
+        self.assertEqual(self.landed_order(side), ["4", "5", "1", "2"])
+        self.assertTrue(self.refs(side, "refs/heads/lit/parallel"))
+
     def test_the_suspect_half_goes_first_when_no_other_pr_is_ready(self):
         self.failed_pair([])
         side = self.parity("--max-batch", "1", "--direct-context", "full", "drain", "--no-wait")
@@ -674,7 +696,16 @@ class IntakeCLI(unittest.TestCase):
     def test_a_member_of_the_failed_batch_lands_while_its_sibling_is_still_checking(self):
         self.parallel_singleton(True)
 
-    def parallel_singleton(self, sibling):
+    def test_a_landing_in_the_parallel_lane_leaves_no_record_of_its_red_counts(self):
+        # One would hold both lanes up for good: it names no batch.
+        self.parallel_singleton(False, "--stack-depth", "auto")
+
+    def test_red_counts_that_an_older_version_left_in_the_parallel_lane_are_cleared(self):
+        self.lock(dict(remaining=[], red=[0, 1]), parent=self.base, ref="refs/heads/lit/parallel/main")
+        side = self.parity("drain", "--no-wait")
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+
+    def parallel_singleton(self, sibling, *options):
         self.pinned_batch()
         parent = self.members[0][1]
         if sibling:
@@ -697,7 +728,7 @@ class IntakeCLI(unittest.TestCase):
         self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
             dict(number=77, state="OPEN", headRefOid=self.tip, isCrossRepository=False, url="fixture")
         ]))))
-        side = self.parity("--direct-context", "full", "drain", "--no-wait")
+        side = self.parity("--direct-context", "full", *options, "drain", "--no-wait")
         remote = side / "intake-remote.git"
         self.assertEqual(self.landed_order(side), ["4"])
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
@@ -865,6 +896,7 @@ class IntakeCLI(unittest.TestCase):
         self.pulls([2])
         waiting = dict(position=1, state="AWAITING_CHECKS", headCommit=None)
         assigned = dict(waiting, headCommit=dict(oid=tip))
+        self.air(tip, ("trusted", "success", WHEN, None))
         # GitHub assigns the group after advance sees the queued PR without a group.
         # It is visible on the final wrapper lookup or a fresh read by number.
         guarded = dict(wrapper, isInMergeQueue=True, mergeQueueEntry=assigned)
@@ -896,6 +928,363 @@ class IntakeCLI(unittest.TestCase):
     def test_a_proven_pr_can_pass_a_stalled_retry_after_the_hold_expires(self):
         self.check_proven_pr_overtakes(queued=False, expired=True)
 
+    def air(self, commit, *checks, jobs=(), run=123, required=(), runs=(), unseen=0):
+        """What GitHub shows of the checks on `commit`, each a (name, state, begun, ended), and of the
+        `jobs` of the `run` its commit statuses name. A state in small letters is a commit status, and a
+        name with a slash another service's. The branch requires those in `required`. Each check is on a
+        page of its own. `runs` are those for the commit, each a (state, the states of its jobs). So many
+        more jobs of `run` are `unseen`, on another page."""
+        page = f"https://github.com/{REPO}/actions/runs/{run}"
+        nodes = [dict(context=name, state=state.upper(), createdAt=begun, targetUrl="fixture" if "/" in name else page,
+                      isRequired=name in required) if state.islower() else
+                 dict(name=name, status="COMPLETED" if ended else state, conclusion=state if ended else None,
+                      startedAt=begun, completedAt=ended, detailsUrl=page + "/job/1", isRequired=name in required)
+                 for name, state, begun, ended in checks]
+        n = next((n for n, pr in self.prs.items() if pr["headRefOid"] == commit), 77)
+        for i, node in enumerate(nodes):
+            more = dict(hasNextPage=i + 1 < len(nodes), endCursor=f"page-{i + 1}")
+            self.gql("query AirGuard", dict(repository=dict(object=dict(statusCheckRollup=dict(
+                contexts=dict(nodes=[node], pageInfo=more))))),
+                dict(o="owner", r="repo", oid=commit, n=n, after=f"page-{i}" if i else None))
+        self.get(f"actions/runs/{run}/jobs?per_page=100", dict(total_count=len(jobs) + unseen, jobs=[
+            dict(name=name, status="completed" if ended else state, conclusion=state if ended else None,
+                 started_at=begun, completed_at=ended) for name, state, begun, ended in jobs]))
+        self.get(f"actions/runs?head_sha={commit}&per_page=100",
+                 dict(workflow_runs=[dict(id=n, status=status) for n, (status, _) in enumerate(runs, 300)]))
+        for n, (_, states) in enumerate(runs, 300):
+            self.get(f"actions/runs/{n}/jobs?per_page=100", dict(jobs=[dict(name="test", status=s) for s in states]))
+
+    PENDING = ("trusted", "pending", "2023-11-14T22:12:00Z", None)
+
+    def aloft(self, started=WHEN):
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=started,
+                       direct="2 PRs aboard: an exact landing takes one PR whose full ran on the tree that lands"))
+
+    def flight_of_two(self, ready=3, started=WHEN):
+        """#1 and #2 are being tested together. #3 passed its full suite on main's tip."""
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        if ready == 3:
+            git(self.remote, "update-ref", "refs/heads/lit/ready/3", self.extra_pr(3)[1])
+            self.pulls([3])
+        git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
+        self.aloft(started)
+        self.full_suite(ready)
+        # A check time after the clock keeps the timing line out of the compared output.
+        self.prs[ready]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        self.pulls([1, 2])
+        self.batch_pr(77, self.base, self.tip)
+        return self.prs[ready]["headRefOid"]
+
+    def batch_pr(self, n, base, tip, new=False):
+        """The PR of the batch `tip`, whose check has not finished. A `new` one is only opened in this pass."""
+        self.prs[n] = self.pr(n, tip)
+        self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
+        self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        self.pulls([n])
+        row = dict(number=n, state="OPEN", headRefOid=tip, isCrossRepository=False, url="fixture")
+        reply = lambda *rows: dict(repository=dict(pullRequests=dict(nodes=list(rows))))
+        self.gql("pullRequests(baseRefName:", reply(row),
+                 dict(owner="owner", name="repo", base="main", head=f"codex/ci/lit-v1/{base}/{tip}"))
+        if new:
+            rule = self.rules[-1]
+            rule["replies"] = [dict(data=reply()), *[rule.pop("reply")] * 9]
+            self.gql("repository(owner:$o,name:$n){id}", dict(repository=dict(id="repo-id")))
+            self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
+        else:
+            self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/{n}", reply={}))
+
+    def rebatched(self, base, *members, n=79):
+        """The batch, PR `n`, that lit cuts from `members` once main is at `base`."""
+        repo = Repo(self.remote)
+        changes = [dict(number=n, head=head, author="dev") for n, head in members]
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            tip, _ = Engine(repo, self.root / f"again-{n}").batch(
+                base, verified_changes(repo, dict(base=base, changes=changes)), lambda _: "model")
+        self.batch_pr(n, base, tip, new=True)
+        if len(members) == 1:
+            self.pulls([members[0][0]])
+        return tip
+
+    def overtaken(self):
+        """Runs a pass and says where main is and what the records hold. None when nothing changed."""
+        before = git(self.remote, "show-ref")
+        # Last: the binary asks this in the same query as the batch PR itself.
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
+        remote = side / "intake-remote.git"
+        if git(remote, "show-ref") == before:
+            self.assertEqual(self.mutations(side), [])
+            return None
+        lanes = git(remote, "for-each-ref", "--format=%(refname)", "refs/heads/lit/active", "refs/heads/lit/parallel")
+        records = [json.loads(git(remote, "show", "-s", "--format=%B", lane)) for lane in lanes.splitlines()]
+        return git(remote, "rev-parse", "refs/heads/main"), *records
+
+    LEFT = "2023-11-14T22:00:00Z"  # 800 seconds ago, so 26 PR-minutes of a batch of two are at stake
+
+    def test_a_proven_pr_waits_behind_a_batch_of_two_while_its_checks_move(self):
+        # Landing #3 would start both over, for one PR that lands a round sooner.
+        self.flight_of_two(started=self.LEFT)
+        self.air(self.tip, self.PENDING)
+        self.assertIsNone(self.overtaken())
+        # However long that takes: a job of its run ended a few minutes ago.
+        self.aloft("2023-11-14T20:00:00Z")
+        self.rules = [rule for rule in self.rules if "AirGuard" not in rule.get("query_contains", "") and "/jobs?" not in rule["path"]]
+        self.air(self.tip, ("trusted", "pending", "2023-11-14T20:01:00Z", None),
+                 jobs=[("unit", "success", "2023-11-14T20:01:00Z", "2023-11-14T22:03:00Z"),
+                       ("browser", "in_progress", "2023-11-14T20:01:00Z", None)])
+        self.assertIsNone(self.overtaken())
+
+    def test_a_proven_pr_passes_a_batch_of_two_that_has_only_just_left(self):
+        three = self.flight_of_two()
+        again = self.rebatched(three, *self.members)
+        self.air(self.tip, ("unit", "QUEUED", WHEN, None), ("deploy", "SKIPPED", WHEN, WHEN))
+        main, record = self.overtaken()
+        self.assertEqual((main, record["base"], record["tip"]), (three, three, again))
+        self.assertEqual((record["members"], record["remaining"]), (self.members, []))
+        self.assertIs(record["retry_after_overtake"], True)
+
+    def test_a_proven_pr_passes_a_batch_of_two_that_shows_no_sign_of_life_for_an_hour(self):
+        three = self.flight_of_two(started="2023-11-14T20:00:00Z")
+        self.rebatched(three, *self.members)
+        self.air(self.tip, ("trusted", "pending", "2023-11-14T20:01:00Z", None),
+                 jobs=[("unit", "success", "2023-11-14T20:01:00Z", "2023-11-14T21:13:20Z"),
+                       ("browser", "in_progress", "2023-11-14T20:01:00Z", None),
+                       ("windows", "queued", "2023-11-14T22:13:00Z", None)])
+        self.assertEqual(self.overtaken()[0], three)
+
+    def test_a_batch_with_a_failed_check_holds_no_proven_pr_and_is_tested_apart(self):
+        # A job of the run behind the batch's pending status has failed, so the batch will not land.
+        three = self.flight_of_two(started=self.LEFT)
+        one, two = self.members
+        halves = self.rebatched(three, one), self.rebatched(three, two, n=80)
+        self.air(self.tip, self.PENDING, jobs=[("unit", "failure", WHEN, WHEN), ("browser", "in_progress", WHEN, None)])
+        self.air(three, ("full", "success", WHEN, None), run=124)
+        main, first, second = self.overtaken()
+        self.assertEqual((main, first["base"], second["base"]), (three, three, three))
+        # Not together again: that batch would fail the same way. Each half flies in a lane of its own.
+        self.assertEqual((first["tip"], second["tip"]), halves)
+        self.assertEqual((first["members"], second["members"]), ([one], [two]))
+        self.assertIs(first["isolating"], True)
+        self.assertNotIn("retry_after_overtake", first)
+
+    def test_a_job_that_is_red_on_the_proven_pr_as_well_ends_no_wait(self):
+        three = self.flight_of_two(started=self.LEFT)
+        self.air(self.tip, self.PENDING, jobs=[("nightly", "failure", WHEN, WHEN)])
+        self.air(three, ("full", "success", WHEN, None), jobs=[("nightly", "failure", WHEN, WHEN)], run=124)
+        self.assertIsNone(self.overtaken())
+
+    def test_a_red_check_that_nothing_requires_ends_no_wait(self):
+        # The batch lands all the same, so landing #3 now would throw its tests away.
+        self.flight_of_two(started=self.LEFT)
+        self.air(self.tip, self.PENDING, ("title", "FAILURE", WHEN, WHEN), ("coverage", "failure", WHEN, None))
+        self.assertIsNone(self.overtaken())
+
+    def silent_for_73_minutes(self, began):
+        """Nothing began or ended on the batch for that long. The test that runs there passed for #3 at 22:10,
+        where it `began` at that time."""
+        three = self.flight_of_two(started="2023-11-14T21:00:00Z")
+        started = ("trusted", "pending", "2023-11-14T21:00:20Z", None)
+        self.air(self.tip, started, jobs=[("suite", "in_progress", "2023-11-14T21:00:20Z", None)])
+        self.air(three, ("full", "success", WHEN, None), run=124,
+                 jobs=[("suite", "success", f"2023-11-14T{began}:00Z", "2023-11-14T22:10:00Z")])
+        return three
+
+    def test_a_long_test_that_runs_is_not_taken_for_a_stalled_one(self):
+        self.silent_for_73_minutes("21:20")
+        self.assertIsNone(self.overtaken())
+
+    def test_a_test_that_runs_for_twice_its_time_is_taken_for_a_stalled_one(self):
+        three = self.silent_for_73_minutes("21:40")
+        again = self.rebatched(three, *self.members)
+        main, record = self.overtaken()
+        self.assertEqual((main, record["tip"]), (three, again))
+
+    def checked_batch(self, merge, *checks, state="SUCCESS", full=None, started=WHEN, **more):
+        """The batch of #1 and #2, whose own check is `state`. GitHub calls it `merge` for its other `checks`."""
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=started,
+                       direct="#1 has no full status"))
+        self.batch_pr(77, self.base, self.tip)
+        self.prs[77]["mergeStateStatus"] = merge
+        posted = self.prs[77]["commits"]["nodes"][0]["commit"]["status"]["contexts"]
+        if state:
+            posted[0]["state"] = state
+            checks = ("trusted", state.lower(), started, None), *checks
+        else:
+            posted.clear()
+        if full:
+            self.full_suite(77, full)
+        self.pulls([1, 2])
+        self.air(self.tip, *checks, **more)
+
+    def judged(self, *options):
+        """Runs a pass over it."""
+        # Last: the binary asks the first one in the same query as the batch PR itself.
+        self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
+        self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
+        self.gql("enqueuePullRequest", dict(enqueuePullRequest={}), dict(pr="pr77", head=self.tip))
+        return self.parity(*options, "drain", "--no-wait")
+
+    TITLE = ("title", "FAILURE", WHEN, WHEN)
+
+    def test_a_batch_lands_although_a_check_that_nothing_requires_failed(self):
+        # GitHub calls it UNSTABLE, and would merge it.
+        self.checked_batch("UNSTABLE", self.TITLE, full="SUCCESS")
+        side = self.judged("--direct-context", "full")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/main"), self.tip)
+        self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    def test_a_batch_enters_the_queue_although_a_check_that_nothing_requires_failed(self):
+        for options in ((), ("--direct-context", "full")):
+            with self.subTest(options=options):
+                self.rules.clear()
+                self.checked_batch("UNSTABLE", self.TITLE)
+                side = self.judged(*options)
+                self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+
+    def test_a_batch_waits_for_what_may_bring_its_full_status_but_not_for_ever(self):
+        self.checked_batch("UNSTABLE", ("suites", "IN_PROGRESS", WHEN, None))
+        side = self.judged("--direct-context", "full")
+        self.assertEqual(self.mutations(side), [])
+        # The status is there, but its run still works on it, also after an hour.
+        begun = "2023-11-14T21:00:00Z"
+        for started, job in (WHEN, ("suites", "in_progress", WHEN, None)), (begun, ("suites", "in_progress", begun, None)):
+            self.rules.clear()
+            self.checked_batch("UNSTABLE", ("full", "pending", started, None), full="PENDING", started=started, jobs=[job])
+            side = self.judged("--direct-context", "full")
+            self.assertEqual(self.mutations(side), [])
+        # That run was cancelled, so nobody will answer.
+        self.rules.clear()
+        self.checked_batch("UNSTABLE", ("full", "pending", begun, None), full="PENDING", started=begun,
+                           jobs=[("suites", "cancelled", begun, begun)])
+        side = self.judged("--direct-context", "full")
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+        # Nothing began or ended for an hour.
+        self.rules.clear()
+        long_ago = "2023-11-14T21:13:20Z"
+        self.checked_batch("UNSTABLE", ("suites", "IN_PROGRESS", long_ago, None), started=long_ago)
+        side = self.judged("--direct-context", "full")
+        self.assertIn("enqueuePullRequest", json.dumps(self.mutations(side)))
+
+    def apart(self, *options, run=123):
+        """The batch of #1 and #2 is tested apart, on the main it had. What failed is in `run`."""
+        one, two = self.members
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[]))
+        self.get(f"actions/runs/{run}/artifacts?per_page=100&page=1", dict(artifacts=[]))
+        halves = self.rebatched(self.base, one), self.rebatched(self.base, two, n=80)
+        side = self.judged(*options)
+        remote = side / "intake-remote.git"
+        records = [json.loads(git(remote, "show", "-s", "--format=%B", f"refs/heads/lit/{lane}/main"))
+                   for lane in ("active", "parallel")]
+        self.assertEqual([r["tip"] for r in records], list(halves))
+        self.assertEqual([r["members"] for r in records], [[one], [two]])
+
+    def test_a_batch_that_failed_another_required_check_is_tested_apart(self):
+        # No wait mends that, however long its own check still runs.
+        for own in ("PENDING", "SUCCESS"):
+            with self.subTest(own=own):
+                self.rules.clear()
+                self.checked_batch("BLOCKED", ("lint", "FAILURE", WHEN, WHEN), state=own, required=("trusted", "lint"))
+                self.apart()
+
+    def test_a_batch_that_failed_the_full_suite_is_tested_apart(self):
+        self.checked_batch("UNSTABLE", full="FAILURE")
+        self.apart("--direct-context", "full", run=124)
+
+    def test_a_blocked_batch_waits_whatever_failed_that_nothing_requires(self):
+        self.checked_batch("BLOCKED", ("lint", "FAILURE", WHEN, WHEN), required=("trusted", "review"))
+        self.assertEqual(self.mutations(self.judged()), [])
+
+    LONG_AGO = "2023-11-14T21:10:00Z"
+
+    def forsaken(self, *checks, home=None, **more):
+        """The batch of #1 and #2 left 63 minutes ago, and nothing has begun or ended since. The run that posted
+        its status was cancelled. The one that did for #1 ran for the commit `home`."""
+        self.rules.clear()
+        ended = ("unit", "cancelled", self.LONG_AGO, self.LONG_AGO)
+        self.checked_batch("BLOCKED", *checks, **{"state": "PENDING", "started": self.LONG_AGO, "jobs": [ended], **more})
+        self.pulls([1])
+        self.get("actions/runs/123", dict(head_sha=home or self.members[0][1]))
+
+    def again(self, *groups, **fields):
+        """It is tested again, now on the main of today, `groups` one by one."""
+        batches = [self.rebatched(self.moved, *group, n=79 + i) for i, group in enumerate(groups)]
+        side = self.judged()
+        self.assertIn(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", body=dict(state="closed")), self.mutations(side))
+        records = [json.loads(git(side / "intake-remote.git", "show", "-s", "--format=%B", ref.split()[0])) for ref in
+                   self.refs(side, "refs/heads/lit/active").splitlines()]
+        self.assertEqual([(r["tip"], r["members"]) for r in records], [(batches[0], [list(m) for m in groups[0]])])
+        for name, value in fields.items():
+            self.assertEqual(records[0].get(name), value, name)
+
+    def test_a_batch_that_nobody_tests_any_more_is_tested_again(self):
+        self.moved = self.advance_main()
+        # Its run was cancelled, so its status stays pending. Another run never got a job.
+        self.forsaken(runs=[("completed", []), ("queued", [])])
+        self.again(self.members, silent=1, remaining=[])
+        # Lit's own check has passed, but another one that main requires was cancelled.
+        self.forsaken(("lint", "CANCELLED", self.LONG_AGO, self.LONG_AGO), state="SUCCESS", required=("trusted", "lint"))
+        self.again(self.members, silent=1)
+        # Nobody ever posted its status.
+        self.forsaken(state=None)
+        self.again(self.members, silent=1)
+        # The tests run from outside, so no run would show. None takes this long.
+        self.forsaken(state=None, home=self.base, started="2023-11-14T15:43:00Z")
+        self.again(self.members, silent=1)
+
+    def test_a_suspect_group_that_nobody_tests_any_more_stays_one(self):
+        self.moved = self.advance_main()
+        self.forsaken()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=self.LONG_AGO,
+                       isolating=True, silent=0))
+        self.again(self.members, silent=1, isolating=True)
+
+    def test_a_batch_is_not_given_up_while_something_may_still_happen_to_it(self):
+        ended = ("unit", "cancelled", self.LONG_AGO, self.LONG_AGO)
+        away = ("license/cla", "pending", self.LONG_AGO, None)
+        twice = [("lint", end, self.LONG_AGO, self.LONG_AGO) for end in ("CANCELLED", "SUCCESS")]
+        for why, (checks, case) in dict(
+                a_job_runs=([], dict(jobs=[ended, ("browser", "in_progress", self.LONG_AGO, None)])),
+                a_job_that_is_not_shown_may_run=([], dict(unseen=1)),
+                another_run_does=([], dict(runs=[("in_progress", ["completed", "queued"])])),
+                a_run_waits_for_its_turn=([], dict(runs=[("pending", [])])),
+                a_run_from_outside_may_still_test_it=([], dict(state=None, home=self.base)),
+                it_only_needs_a_person=([], dict(state="SUCCESS")),
+                it_needs_another_service=([away], dict(state="SUCCESS", required=("trusted", "license/cla"))),
+                it_passed_the_second_time=(twice, dict(state="SUCCESS", required=("trusted", "lint"))),
+                one_ended_lately=([], dict(jobs=[ended, ("browser", "success", self.LONG_AGO, WHEN)])),
+                it_left_lately=([], dict(started="2023-11-14T21:14:00Z"))).items():
+            with self.subTest(why):
+                self.forsaken(*checks, **case)
+                self.assertEqual(self.mutations(self.judged()), [])
+        # The one before it had the same fate, so this time it takes two hours.
+        self.forsaken()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=self.LONG_AGO, silent=1))
+        self.assertEqual(self.mutations(self.judged()), [])
+
+    def test_a_pr_that_fails_another_required_check_alone_goes_back_with_its_name(self):
+        one = self.members[0]
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            repo = Repo(self.remote)
+            alone, _ = Engine(repo, self.root / "alone").batch(
+                self.base, verified_changes(repo, dict(base=self.base, changes=[dict(number=1, head=one[1], author="dev")])),
+                lambda _: "model")
+        git(self.remote, "update-ref", "refs/heads/lit/ready/1", one[1])
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{alone}", alone)
+        self.lock(dict(base=self.base, tip=alone, members=[one], remaining=[], started=WHEN), parent=alone)
+        self.batch_pr(77, self.base, alone)
+        self.pulls([1])
+        self.air(alone, self.PENDING, ("lint", "failure", WHEN, None), required=("trusted", "lint"))
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[]))
+        self.get("actions/runs/123/artifacts?per_page=100&page=1", dict(artifacts=[]))
+        self.returned(1)
+        side = self.judged()
+        self.assertIn("Failed check: `lint`", json.dumps(self.mutations(side)))
+        self.assertEqual(self.refs(side, "refs/heads/lit/rejected"), f"refs/heads/lit/rejected/1 {one[1]}")
+
     def check_proven_pr_overtakes(self, queued, expired=False):
         # #1 flies alone and is still checking. #2 was brought up to date with main and passed its
         # full suite there: its head is the exact tree that would land, so it need not wait.
@@ -924,6 +1313,9 @@ class IntakeCLI(unittest.TestCase):
             self.prs[n] = self.pr(n, tip)
             self.prs[n]["commits"]["nodes"][0]["commit"]["status"]["contexts"][0]["state"] = "PENDING"
             self.prs[n]["mergeStateStatus"] = "BLOCKED"
+        # One PR gains a round and one loses one, also while its check runs.
+        self.air(first, ("trusted", "pending", "2023-11-14T21:13:20Z", None),
+                 jobs=[("suite", "in_progress", "2023-11-14T21:13:20Z", None)])
         if queued:
             self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1, headCommit=None))
         for numbers in ([1], [2], [77], [79]):
@@ -954,6 +1346,7 @@ class IntakeCLI(unittest.TestCase):
         git(self.remote, "update-ref", "refs/heads/lit/ready/3", three[1])
         self.full_suite(3)
         self.pulls([3])
+        self.air(again, self.PENDING)
         prior["reply"] = prior.pop("replies")[-1]
         before = git(self.remote, "show-ref")
         side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
@@ -1014,6 +1407,10 @@ class IntakeCLI(unittest.TestCase):
             self.gql("draft:$draft", dict(createPullRequest=dict(pullRequest=dict(url="fixture"))))
         self.gql("REMOVED_FROM_MERGE_QUEUE_EVENT", dict(repository=dict(pullRequest=dict(timelineItems=dict(nodes=[])))))
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
+        # Its test began when it left, still runs and shows nothing since.
+        begun = datetime.fromtimestamp(int(EPOCH) - age, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.air(first, ("trusted", "pending", begun, None), jobs=[("suite", "in_progress", begun, None)])
+        self.air(heads[2], ("full", "success", WHEN, None), run=124)
         before = git(self.remote, "show-ref")
         side = self.parity("--direct-context", "full", "--direct-drift", "none", "drain", "--no-wait")
         remote = side / "intake-remote.git"
@@ -1081,6 +1478,30 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual((record["base"], record["tip"], record["members"]), (two[1], again, [one]))
         self.assertIs(record["retry_after_overtake"], True)
+
+    def test_a_lone_pr_whose_check_failed_is_overtaken_and_then_tested_by_itself(self):
+        # With the others it would fail their batch.
+        one, two = self.members
+        with patch.dict(os.environ, SOURCE_DATE_EPOCH=EPOCH):
+            repo = Repo(self.remote)
+            first, _ = Engine(repo, self.root / "first").batch(
+                self.base, verified_changes(repo, dict(base=self.base, changes=[dict(number=1, head=one[1], author="dev")])),
+                lambda _: "model")
+        git(self.remote, "update-ref", f"refs/heads/codex/ci/lit-v1/{self.base}/{first}", first)
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.lock(dict(base=self.base, tip=first, members=[one], remaining=[], started=WHEN,
+                       direct="#1's full is PENDING"), parent=first)
+        self.full_suite(2)
+        self.prs[2]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["createdAt"] = "2099-01-01T00:00:00Z"
+        self.pulls([2])
+        self.batch_pr(77, self.base, first)
+        again = self.rebatched(two[1], one)
+        self.air(first, self.PENDING, jobs=[("unit", "failure", WHEN, WHEN), ("browser", "in_progress", WHEN, None)])
+        self.air(two[1], ("full", "success", WHEN, None), run=124)
+        main, record = self.overtaken()
+        self.assertEqual((main, record["tip"], record["members"]), (two[1], again, [one]))
+        self.assertIs(record["isolating"], True)
 
     def test_a_proven_pr_lands_alone_before_a_new_batch_is_cut(self):
         one, two = self.members

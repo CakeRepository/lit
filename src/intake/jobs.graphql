@@ -1,0 +1,4 @@
+fragment LitJobs on StatusCheckRollupContextConnection {
+ pageInfo{hasNextPage endCursor}
+ nodes{... on CheckRun{name status conclusion startedAt completedAt detailsUrl checkSuite{status conclusion app{slug databaseId} branch{name} workflowRun{event workflow{name resourcePath}}}}}
+ }
