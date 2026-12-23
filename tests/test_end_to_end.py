@@ -1610,6 +1610,71 @@ class FootprintRecordingCLI(unittest.TestCase):
                         "--receipt", "../receipt.json")
                 self.assertEqual(json.loads((root / "receipt.json").read_text())["reusable"], expected)
 
+    @unittest.skipUnless(shutil.which("strace"), "needs strace")
+    def test_affected_by_separates_a_change_from_what_the_branch_did_since(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "work"
+            git(root, "init", "-q", "-b", "main", "work")
+            (repo / "src").mkdir()
+            source = repo / "src/lib.ts"
+
+            def commit(left, right):
+                source.write_text(f"export function left() {{\n  return {left}\n}}\n"
+                                  f"export function right() {{\n  return {right}\n}}\n")
+                git(repo, "add", ".")
+                git(repo, "commit", "-qm", f"{left} {right}")
+                return git(repo, "rev-parse", "HEAD")
+
+            # left.test runs only left(), right.test only right().
+            for name in ("left.test", "right.test"):
+                (repo / name).write_text(name)
+            (repo / "worker").write_text(textwrap.dedent("""\
+                set -eu
+                for arg in "$@"; do
+                  case "$arg" in --coverage-dir=*) cover=${arg#*=};; *.test) unit=$arg;; esac
+                done
+                cat "$unit" src/lib.ts >/dev/null
+                case "$unit" in left.test) a=1; b=0;; *) a=0; b=1;; esac
+                mkdir -p "$cover"
+                printf 'SF:src/lib.ts\\nDA:2,%s\\nDA:5,%s\\nend_of_record\\n' "$a" "$b" > "$cover/lcov.info"
+                """))
+
+            def units(mode, glob="*.test", *options):
+                result = lit(repo, {}, "cached-units", "--store", "../store", "--job", "tests",
+                             "--each", "sh worker {lcov} {}", "--discover", glob, "--symbols", "src/*",
+                             "--mode", mode, "--log", "../test.log", "--receipt", "../receipt.json",
+                             "--list", "../list", *options)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return json.loads((root / "receipt.json").read_text())
+
+            def affected(base):
+                row = units("plan", "*.test", "--affected-by", base)
+                self.assertEqual((row["affected_by"], row["ran"]), (base, 0))
+                self.assertEqual((root / "list").read_text().split(), sorted(row["affected"]))
+                return sorted(row["affected"])
+
+            first = commit(1, 1)
+            self.assertEqual(units("shadow")["ran"], 2)
+            self.assertEqual(affected(first), [])
+            # The branch changes left() and only right.test is recorded again, so left.test's record is stale.
+            base = commit(2, 1)
+            units("shadow", "right.test")
+            self.assertEqual(affected(base), [])
+            commit(2, 2)
+            self.assertEqual(sorted(units("plan")["decisions"]), ["left.test", "right.test"])
+            self.assertEqual(affected(base), ["right.test"])
+            self.assertEqual(affected(first), ["left.test", "right.test"])
+            (repo / "new.test").write_text("new")
+            source.unlink()
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "a new test and a lost file")
+            self.assertEqual(affected(base), ["left.test", "new.test", "right.test"])
+            refused = lit(repo, {}, "cached-units", "--store", "../store", "--job", "tests", "--each", "true {}",
+                          "--discover", "*.test", "--mode", "enforce", "--affected-by", base)
+            self.assertEqual(refused.returncode, 2)
+            self.assertIn("Only plan names the units that a change affects", refused.stderr)
+
     @unittest.skipUnless(shutil.which("ssh-keygen"), "signed coverage round trip")
     def test_quorum_coverage_respects_both_executions_after_a_function_changes(self):
         with tempfile.TemporaryDirectory() as tmp:

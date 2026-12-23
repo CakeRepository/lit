@@ -178,8 +178,23 @@ def recorded_invocation(bundle, name):
     return [cwd, argv]
 
 
+def touched(before, after):
+    """{path: its blob in before, or None} for each path that differs between two trees.
+
+    A path that came or went also changes the listing of its directory."""
+    out = {}
+    for path in before.keys() | after.keys():
+        old, new = before.get(path), after.get(path)
+        if old == new or (old and new and old[1] == new[1] == "tree"):
+            continue
+        out[path] = old[2] if old and old[1] == "blob" else None
+        if path and not (old and new):
+            out.setdefault(os.path.dirname(path), None)
+    return out
+
+
 def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, template,
-         cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None, epochs=None):
+         cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None, epochs=None, since=None):
     membership = index or Index(directory)
     listed = Listings(entries)
     decisions, kept, loaded = {}, {}, {}
@@ -232,7 +247,7 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
     for name, d in decisions.items():
         if "reuse" in d:
             continue
-        reasons = []
+        reasons, affected = [], []
         for r in d["reasons"]:
             record = kept[name].get(r.get("path")) if r["kind"] == "changed" else None
             if record and record[0] not in versions:
@@ -244,8 +259,24 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
                 d.setdefault("unchanged_functions", []).append(r["path"])
                 continue
             reasons.append(r)
+            if since is None or r.get("path") not in since:
+                continue
+            # The record can predate since. What changed before that is not this change's doing.
+            oid = since[r["path"]] if record else None
+            if oid and oid not in versions:
+                versions[oid] = stored_symbols(directory, oid)
+            start = versions[oid] if oid else None
+            if not (start and all(name in start for name in record[1])
+                    and symbol_tables.unaffected(start, record[1], current.get(r["path"]), modules)):
+                affected.append(r)
+        if since is not None:
+            d["affected"] = affected[:10]
         d["reuse"] = not reasons
         d["reasons"] = reasons[:10]
+    if since is not None:
+        for d in decisions.values():
+            # Without a usable record nothing says what the unit reads.
+            d.setdefault("affected", list(d["reasons"]))
     return decisions
 
 
@@ -289,8 +320,16 @@ def cached_units(
     audit_book=None,
     host=True,
     shard_run=None,
+    affected_by=None,
 ):
-    """proofs: further stores, such as the one a pull request's own CI left at
+    """affected_by: a commit, in plan mode. Also name the units that the changes
+    from it to HEAD could affect, whatever else differs from their records: the
+    files those changes touch and a record read (a function the unit ran, where
+    the record knows that), and every unit without a usable record. A pull
+    request can run just these before anything else. It proves nothing about the
+    others: they may fail on what the branch changed since their records.
+
+    proofs: further stores, such as the one a pull request's own CI left at
     its head. A file whose inputs here match its record in any of them, not only
     in store, counts as passing, so a merge of two sides that each passed runs
     only the files that read changes from both. A store a pull request wrote is
@@ -327,6 +366,8 @@ def cached_units(
     validate_audit_rate(audit_rate)
     if mode not in MODES:
         raise ValueError("mode is shadow, enforce or plan")
+    if affected_by is not None and mode != "plan":
+        raise ValueError("Only plan names the units that a change affects")
     if shard_run is not None:
         validate_run(shard_run, mode)
         if batch and not any("{}" in part for part in batch):
@@ -352,13 +393,17 @@ def cached_units(
     if shards > 1 or shard_run is not None:
         names = sorted(set(names))
     env = dict(os.environ)
+    since = None
+    if affected_by is not None:
+        affected_by = repo.out("rev-parse", "--verify", "--end-of-options", affected_by + "^{commit}")
+        since = touched(footprint.tree_map(repo, affected_by), footprint.tree_map(repo, commit))
     epochs = {n: generation(directory, n) for n in names}
     decisions = plan(
         directory, names, commit, entries, workdir,
         epochs=epochs,
         template=template, cwd=cwd, symbols=symbols,
         allow_network=allow_network, listings=listings, env=env, host=host,
-        scratch=keep_empty, ignore_env=ignore_env,
+        scratch=keep_empty, ignore_env=ignore_env, since=since,
     )
     vouched = {}
     for other in proofs:
@@ -371,7 +416,7 @@ def cached_units(
             other_dir, waiting, commit, entries, workdir, index=current,
             template=template, cwd=cwd, symbols=symbols,
             allow_network=allow_network, listings=listings, env=env, host=host,
-            scratch=keep_empty, ignore_env=ignore_env,
+            scratch=keep_empty, ignore_env=ignore_env, since=since,
         )
         for n in waiting:
             if found[n]["reuse"]:
@@ -381,6 +426,8 @@ def cached_units(
     for n in names:
         if decisions[n]["reuse"] and generation(directory, n) != epochs[n]:
             decisions[n] = dict(reuse=False, reasons=[dict(kind="disproved")])
+            if since is not None:
+                decisions[n]["affected"] = list(decisions[n]["reasons"])
             vouched.pop(n, None)
     book = None
     if audit_book is not None:
@@ -547,6 +594,9 @@ def cached_units(
     if shard_run is not None:
         executed = batched["units"] if batched is not None else ran
         row.update(shard_run=shard_run, shard_executed=sorted(executed), shard_skipped=skipped)
+    if since is not None:
+        affected = {n: d.pop("affected") for n, d in decisions.items()}
+        row.update(affected_by=affected_by, affected={n: r for n, r in affected.items() if r})
     return dict(
         row,
         # A retry consumes the full failure set. Only history samples names.

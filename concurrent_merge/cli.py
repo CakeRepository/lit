@@ -566,16 +566,19 @@ def run_cached_units(args):
         batch=shlex.split(args.batch) if args.batch else None,
         batch_report=args.batch_report,
         proofs=args.proof_store, host=not args.no_host, audit_book=args.audit_book,
+        affected_by=args.affected_by,
     )
     if args.receipt:
         write_json(args.receipt, result)
     if args.list:
         args.list.write_text(
-            "".join(n + "\n" for n in sorted(result["decisions"])), encoding="utf8"
+            "".join(n + "\n" for n in sorted(result.get("affected", result["decisions"]))), encoding="utf8"
         )
     summary = {k: v for k, v in result.items()
-               if k not in ("decisions", "failed", "reusable", "shard_executed", "shard_skipped")}
+               if k not in ("affected", "decisions", "failed", "reusable", "shard_executed", "shard_skipped")}
     summary["failed"] = len(result["failed"])
+    if "affected" in result:
+        summary["affected"] = len(result["affected"])
     print(json.dumps(summary, indent=2))
     return result["exit_code"]
 
@@ -979,6 +982,11 @@ def main():
     store_units.add_argument("--no-host", action="store_true",
                              help="Do not compare files outside the checkout")
     store_units.add_argument("--mode", choices=("shadow", "enforce", "plan"), default="shadow")
+    store_units.add_argument(
+        "--affected-by", metavar="REV",
+        help="With --mode plan, also name the files that the changes from REV to HEAD could "
+        "affect, whatever else differs from their records; --list then writes those",
+    )
     store_units.add_argument("--audit-rate", type=float, default=0.1)
     store_units.add_argument("--allow-network", action="store_true")
     store_units.add_argument("--listings", choices=("exact", "names"), default="names")

@@ -59,11 +59,16 @@ pub(super) struct Decision {
     pub functions: Vec<String>,
     pub proof: Option<PathBuf>,
     pub signers: Vec<String>,
+    /// Why the changes under --affected-by could reach the unit. Empty without that option.
+    pub affected: Vec<Value>,
 }
 impl Decision {
     pub(super) fn miss(reason: &str) -> Self {
+        let reasons = vec![object([("kind", reason.into())])];
         Self {
-            reasons: vec![object([("kind", reason.into())])],
+            // Without a usable record nothing says what the unit reads.
+            affected: reasons.clone(),
+            reasons,
             prior: None,
             functions: vec![],
             proof: None,
@@ -100,12 +105,62 @@ impl Decision {
         Value::Object(v)
     }
 }
+/// The paths that differ between the commit of --affected-by and HEAD, each with its blob before.
+pub(super) struct Since {
+    pub commit: String,
+    before: BTreeMap<String, Option<String>>,
+}
+impl Since {
+    pub(super) fn new(repo: &Repo, revision: &str) -> Result<Self> {
+        let old = Workspace::new(repo, revision, None)?;
+        let new = Workspace::new(repo, "HEAD", None)?;
+        let mut before = BTreeMap::new();
+        for path in old.entries.keys().chain(new.entries.keys()) {
+            let (was, now) = (old.entries.get(path), new.entries.get(path));
+            if let (Some(a), Some(b)) = (was, now) {
+                let same = a.mode == b.mode && a.kind == b.kind && a.oid == b.oid;
+                if same || (a.kind == "tree" && b.kind == "tree") {
+                    continue;
+                }
+            } else if !path.is_empty() {
+                // A path that came or went also changes the listing of its directory.
+                let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                before.entry(parent.to_owned()).or_insert(None);
+            }
+            let blob = was.filter(|e| e.kind == "blob").map(|e| e.oid.string());
+            before.insert(path.clone(), blob.transpose()?.map(str::to_owned));
+        }
+        Ok(Self {
+            commit: old.commit,
+            before,
+        })
+    }
+}
+/// Whether the code a unit ran in this file is the same in a stored version and in the checkout.
+fn same_code(
+    dir: &Path,
+    versions: &mut BTreeMap<String, Option<Value>>,
+    tables: &mut symbols::Tables,
+    ctx: &symbols::Context,
+    oid: &str,
+    ran: &Value,
+) -> Result<bool> {
+    let file = symbol_path(dir, oid)?;
+    let version = versions
+        .entry(oid.to_owned())
+        .or_insert_with(|| paths::read(&file).ok());
+    match version {
+        Some(old) => tables.unaffected(ctx, old, ran),
+        None => Ok(false),
+    }
+}
 pub(super) fn from_store(
     dir: &Path,
     names: &[String],
     work: &mut Workspace,
     settings: &Settings,
     epochs: Option<&BTreeMap<String, u64>>,
+    since: Option<&Since>,
 ) -> Result<BTreeMap<String, Decision>> {
     let mut decisions = BTreeMap::new();
     let current = crate::proof::index::Index::read(dir);
@@ -186,11 +241,13 @@ pub(super) fn from_store(
         if let Some(Value::Object(untracked)) = bundle.get("untracked") {
             loaded.extend(untracked.keys().cloned());
         }
+        let covered = unit.get("symbol_coverage") == Some(&symbols::COVERAGE.into());
+        let mut affected = Vec::new();
         for r in reasons {
-            if r.get("kind") == Some(&"changed".into())
-                && unit.get("symbol_coverage") == Some(&symbols::COVERAGE.into())
-            {
-                let p = r.field("path")?.string()?;
+            let path = r.get("path").map(Value::string).transpose()?;
+            // The functions the unit ran in the changed file, with the version they were read from.
+            let mut functions_ran = None;
+            if let Some(p) = path.filter(|_| covered && r.get("kind") == Some(&"changed".into())) {
                 if let (Some(ran), Some(entry)) = (
                     unit.get("symbols").and_then(|s| s.get(p)),
                     bundle.field("tracked")?.get(p),
@@ -200,32 +257,40 @@ pub(super) fn from_store(
                         .get(1)
                         .ok_or("Missing tracked identity")?
                         .string()?;
-                    let version = symbol_path(dir, oid)?;
-                    if let Some(old) = versions
-                        .entry(oid.to_owned())
-                        .or_insert_with(|| paths::read(&version).ok())
-                        .as_ref()
-                    {
-                        let ctx = symbols::Context {
-                            work,
-                            root: &settings.root,
-                            path: p,
-                            loaded: &loaded,
-                        };
-                        if tables.unaffected(&ctx, old, ran)? {
-                            functions.push(p.to_owned());
-                            continue;
-                        }
+                    let ctx = symbols::Context {
+                        work,
+                        root: &settings.root,
+                        path: p,
+                        loaded: &loaded,
+                    };
+                    if same_code(dir, &mut versions, &mut tables, &ctx, oid, ran)? {
+                        functions.push(p.to_owned());
+                        continue;
                     }
+                    functions_ran = Some((ctx, ran));
+                }
+            }
+            if let Some(blob) = since.zip(path).and_then(|(s, p)| s.before.get(p)) {
+                // The record can predate the commit. What changed before that is not this change's doing.
+                let before = match (&functions_ran, blob) {
+                    (Some((ctx, ran)), Some(oid)) => {
+                        same_code(dir, &mut versions, &mut tables, ctx, oid, ran)?
+                    }
+                    _ => false,
+                };
+                if !before {
+                    affected.push(r.clone());
                 }
             }
             kept.push(r);
         }
+        affected.truncate(10);
         kept.truncate(10);
         decisions.insert(
             name.clone(),
             Decision {
                 reasons: kept,
+                affected,
                 functions,
                 proof: None,
                 signers: current.signers(name),

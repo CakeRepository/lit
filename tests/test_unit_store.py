@@ -74,6 +74,23 @@ class UnitStoreTests(unittest.TestCase):
         self.assertEqual(second["unsound"], [])
         self.assertEqual(second["first_reasons"], {"changed": 1, "reusable": 1})
 
+    def test_affected_by_names_only_what_the_change_itself_touches(self):
+        a, b, c = (f"tests/test_{n}.py" for n in "abc")
+        self.run_units()
+        # The branch moves on: a's record is stale, but not because of the change below.
+        self.commit({"src/a.py": "ok on main\n"})
+        base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=self.work, text=True).strip()
+        plan, ran = self.run_units(mode="plan", affected_by=base)
+        self.assertEqual((plan["affected"], ran), ({}, []))
+        self.assertEqual(list(plan["decisions"]), [a])
+        self.commit({"src/b.py": "ok, changed\n", c: TEST.format(name="b")})
+        plan, ran = self.run_units(mode="plan", affected_by=base)
+        self.assertEqual(plan["affected"], {
+            b: [dict(kind="changed", path="src/b.py")], c: [dict(kind="new")]})
+        self.assertEqual((sorted(plan["decisions"]), ran, plan["affected_by"]), ([a, b, c], [], base))
+        with self.assertRaisesRegex(ValueError, "Only plan"):
+            self.run_units(mode="enforce", affected_by=base)
+
     def test_disproved_unit_ignores_late_writer_and_preserves_a_newer_recovery(self):
         from concurrent_merge import unit_store
 
