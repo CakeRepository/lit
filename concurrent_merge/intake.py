@@ -23,7 +23,9 @@ from .intake_guard import (
     Ineligible,
     SourceResolution,
     at_work,
+    aboard,
     awaiting_check,
+    boards,
     batch_name,
     checks_in_the_air,
     eligibility,
@@ -395,7 +397,7 @@ class Intake:
     def __init__(
         self, repository, branch, context, repo, *, original_prs_only=False, max_batch=None,
         direct_context=None, boarding=0, flight_board=True, flight_notes=False, stack_depth=0,
-        exact=False, freshen=False,
+        exact=False, freshen=False, early=False,
     ):
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid GitHub repository")
@@ -408,6 +410,8 @@ class Intake:
         self.exact = exact
         # --freshen: a tick brings labelled PRs whose required check has not passed yet up to date.
         self.freshen = freshen
+        # --early-boarding: a batch may take a PR while its required check still runs, and lands when both have passed.
+        self.early = early
         # Seconds a lone ready PR waits for others still running the required check (0 is off).
         self.boarding = boarding
         self.flight_board = flight_board  # departures-board log lines
@@ -522,6 +526,10 @@ class Intake:
         if reachable.returncode:
             edits.append((history, "", old))
 
+    def clock(self):
+        """The time by which a check is still running and not stuck; None when a batch waits for each PR's check."""
+        return datetime.now(timezone.utc) if self.early else None
+
     def register(self, numbers):
         sources = settle(self.repository, pull_many(self.repository, numbers), self.context)
         # Read after any waiting above, so the leases are no older than they need to be.
@@ -531,15 +539,19 @@ class Intake:
             head = pr["headRefOid"] if pr else ""
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
-                print(f"Hold #{n}: {reason}", flush=True)
                 # A head lit already sent back is never close; test that first.
-                if (
-                    self.scout
-                    and refs.get(reject_ref(n)) != head
-                    and awaiting_check(self.repository, pr, head, self.context, reason, datetime.now(timezone.utc))
-                ):
-                    self.pending.append(n)
-                continue
+                fresh = refs.get(reject_ref(n)) != head
+                if fresh and boards(self.clock(), self.repository, pr, head, self.context, reason):
+                    print(f"#{n} boards while {self.context} still runs on it.", flush=True)
+                else:
+                    print(f"Hold #{n}: {reason}", flush=True)
+                    if (
+                        self.scout
+                        and fresh
+                        and awaiting_check(self.repository, pr, head, self.context, reason, datetime.now(timezone.utc))
+                    ):
+                        self.pending.append(n)
+                    continue
             held = refs.get(reject_ref(n))
             if held == head:
                 print(f"#{n} failed checks alone at {head[:12]}; waiting for a new push", flush=True)
@@ -609,7 +621,7 @@ class Intake:
               isolated_sibling=False, guard=(), successor_of=None, displaced=(), silent=0):
         self.fetch_commits([refs[self.target]])
         members = manifest(self.repo, batch_name(base, tip), tip, refs[self.target])
-        green = verify_sources(self.repository, self.branch, members, self.context)
+        green, _ = aboard(self.repository, self.branch, members, self.context, self.clock())
         record = dict(
             base=base,
             tip=tip,
@@ -677,7 +689,7 @@ class Intake:
             for ref, head in refs.items()
             if re.fullmatch(r"refs/heads/lit/ready/[1-9]\d*", ref)
         }
-        rows, greens = [], []
+        rows, greens, running = [], [], False
         requests = [
             (n, head)
             for n, head in (selected if selected is not None else sorted(pins.items()))
@@ -687,9 +699,11 @@ class Intake:
         for n, head in requests:
             pr, pin = sources[n]
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
-            if reason or pin != head:
+            early = bool(reason) and boards(self.clock(), self.repository, pr, head, self.context, reason)
+            if reason and not early or pin != head:
                 print(f"Hold #{n}: {reason or 'ready ref changed'}", flush=True)
                 continue
+            running = running or early
             rows.append(dict(number=n, head=head, author=pr["author"]["login"]))
             # Only a fresh cut that may board reads the status time.
             if boarding and self.boarding and self.pending:
@@ -703,6 +717,13 @@ class Intake:
             rows, greens = rows[:limit], greens[:limit]
         if not rows:
             return None
+        if running and self.exact and ready == 1:
+            # A batch would run the same tests on the same tree a second time.
+            head = rows[0]["head"]
+            self.fetch_commits([base, head])
+            if self.repo.run("merge-base", "--is-ancestor", base, head, check=False).returncode == 0:
+                print(f"Hold #{rows[0]['number']}: {self.context} is running on the tree that would land", flush=True)
+                return None
         if boarding and len(rows) == 1 and limit != 1 and self.hold_for_boarding(f"#{rows[0]['number']}", greens[0], ready):
             self.boarding_hold = True
             return None
@@ -737,7 +758,7 @@ class Intake:
             if len(rows) != 1 or rows[0]["headRefOid"] != record["tip"]:
                 raise Ineligible("The batch branch or PR was replaced")
             return rows[0]
-        verify_sources(self.repository, self.branch, record["members"], self.context)
+        aboard(self.repository, self.branch, record["members"], self.context, self.clock())
         numbers = ", ".join(f"#{n}" for n, _ in record["members"])
         body = (
             "lit collected the following ready source revisions before native queue admission. "
@@ -938,9 +959,7 @@ class Intake:
             self.finish(refs, lock, record, record["members"])
             return True
         try:
-            verify_sources(
-                self.repository, self.branch, record["members"], self.context
-            )
+            _, running = aboard(self.repository, self.branch, record["members"], self.context, self.clock())
         except Ineligible as error:
             # GitHub briefly reports UNKNOWN while recomputing mergeability.
             if "(UNKNOWN)" in str(error):
@@ -1038,6 +1057,9 @@ class Intake:
         # UNSTABLE: it can be merged, but a check that the branch does not require has not passed.
         green = (not red and status == "SUCCESS" and pr["reviewDecision"] in (None, "APPROVED")
                  and (merge == "CLEAN" or merge == "UNSTABLE" and self.enough(number, pr, record)))
+        if green and running:
+            return self.wait_reason(
+                number, record, f"batch checks passed; {self.context} still runs on {', '.join(f'#{n}' for n in running)}")
         if self.staged_after(record) and (removal or red):
             return self.wait_reason(number, record, "waiting for predecessor settlement before handling a failed admission")
         if record.get("stacked") and reason == "failed_checks" and not red:
@@ -2197,6 +2219,11 @@ def main(
         action="store_true",
         help="Bring labelled PRs whose required check has not passed yet up to date with the branch first",
     )
+    tick.add_argument(
+        "--early-boarding",
+        action="store_true",
+        help="Batch a labelled PR while its required check still runs; the batch lands once both have passed",
+    )
     withdraw = cmd.add_parser("withdraw", help="Withdraw an exact source request")
     withdraw.add_argument("number", type=int)
     withdraw.add_argument("head")
@@ -2218,6 +2245,7 @@ def main(
         repository, branch, context, repo, original_prs_only=original_prs_only, max_batch=max_batch,
         direct_context=direct_context, boarding=boarding_window * 60, flight_board=flight_board, flight_notes=flight_notes,
         stack_depth=stack_depth, exact=direct_drift == "none", freshen=getattr(args, "freshen", False),
+        early=getattr(args, "early_boarding", False),
     )
     if args.action == "withdraw":
         if not re.fullmatch(r"[0-9a-f]{40}", args.head):

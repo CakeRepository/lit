@@ -103,7 +103,7 @@ inputs:
       "github" (the default) moves batches through GitHub's merge queue. "lit" is lit's own queue,
       which works in any repository, private and personal ones included: lit tests each batch on top
       of the ones ahead of it and lands exactly what passed. Needs lit v0.1.30 or later. The inputs
-      from "dispatch" to "early-boarding" are for "lit" only.
+      from "dispatch" to "pr-checks" are for "lit" only.
     default: ""
   dispatch:
     description: >-
@@ -141,8 +141,10 @@ inputs:
     default: ""
   early-boarding:
     description: >-
-      "false" tests a PR in a batch only once its own checks have passed. By default a batch may
-      leave while they still run, and lands when both have passed: sooner, for more CI minutes.
+      Whether a batch may leave while the own checks of its PRs still run. It lands when both have
+      passed: sooner, for more CI minutes. With "queue: lit" that is the default, and "false" waits for
+      the PRs' own checks first. Ahead of GitHub's queue it is off unless "true", and needs a lit release
+      that has it.
     default: ""
   version:
     description: >-
@@ -199,7 +201,7 @@ runs:
         while read -r workflow || [[ -n $workflow ]]; do
           if [[ -n $workflow ]]; then args+=(--after "$workflow"); fi
         done <<< "$LIT_AFTER"
-        case "$(printf '%s' "$LIT_EARLY_BOARDING" | tr '[:upper:]' '[:lower:]')" in false|off|0) args+=(--no-early-boarding) ;; esac
+        case "$(printf '%s' "$LIT_EARLY_BOARDING" | tr '[:upper:]' '[:lower:]')" in false|off|0) if [[ $LIT_QUEUE == lit ]]; then args+=(--no-early-boarding); fi ;; esac
         if [[ -n $LIT_MAX_BATCH ]]; then args+=(--max-batch "$LIT_MAX_BATCH"); fi
         if [[ -n $LIT_DIRECT_CONTEXT ]]; then args+=(--direct-context "$LIT_DIRECT_CONTEXT"); fi
         if [[ -n $LIT_DIRECT_DRIFT ]]; then args+=(--direct-drift "$LIT_DIRECT_DRIFT"); fi
@@ -210,6 +212,7 @@ runs:
         if [[ -n $LIT_CACHE ]]; then args+=(--repo-dir "$LIT_CACHE"); fi
         args+=(tick --label "$LIT_LABEL")
         if [[ $(printf '%s' "$LIT_FRESHEN" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--freshen); fi
+        if [[ $LIT_QUEUE != lit && $(printf '%s' "$LIT_EARLY_BOARDING" | tr '[:upper:]' '[:lower:]') == true ]]; then args+=(--early-boarding); fi
         # GITHUB_ACTION_PATH, not github.action_path: in a container job only the env var
         # gives the path as the container sees it. The guard keeps lit from leaving anything in
         # the runner's actions folder: a container job runs as root, and one root-owned file there

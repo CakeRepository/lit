@@ -199,20 +199,36 @@ def awaiting_check(repository, pr, head, context, reason, now):
         return False
 
 
+def boards(now, repository, pr, head, context, reason):
+    """Whether a batch may take this PR although `reason` speaks against it: its required check is still running, and
+    the batch lands only once that has passed too. `now` is None without --early-boarding: never then."""
+    return now is not None and awaiting_check(repository, pr, head, context, reason, now)
+
+
 def verify_sources(repository, branch, members, context):
+    """When each member's required check passed. Ineligible when one may not land."""
+    return aboard(repository, branch, members, context)[0]
+
+
+def aboard(repository, branch, members, context, now=None):
+    """When the required check passed on each member of a batch, and the members on which it still runs. Ineligible when
+    one may not be in a batch at all."""
     if not members:
         raise Ineligible("A batch needs at least one pinned source")
     sources = pull_many(repository, (n for n, _ in members))
-    green = {}
+    green, running = {}, []
     for number, head in members:
         pr, pin = sources[number]
         if pin != head:
             raise Ineligible(f"#{number} readiness was withdrawn or replaced")
         reason = eligibility(repository, branch, pr, head, context)
+        if reason and boards(now, repository, pr, head, context, reason):
+            running.append(number)
+            continue
         if reason:
             raise Ineligible(f"#{number}: {reason}")
         green[number] = trusted_status(repository, pr, head, context)["createdAt"]
-    return green
+    return green, running
 
 
 def batch_name(base, tip):

@@ -773,7 +773,7 @@ def intake_options(parser):
         action="store_true",
         help="Comment on each source when its batch lands, and open a returned PR's note with a go-around line",
     )
-    parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen], withdraw N HEAD, report N"
+    parser.epilog = "Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen] [--early-boarding], withdraw N HEAD, report N"
     return parser
 
 

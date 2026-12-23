@@ -117,7 +117,7 @@ class SizedIntakeTests(unittest.TestCase):
         with (
             patch.object(api, "fetch_commits"),
             patch.object(intake, "manifest", return_value=[(3, "c"), (4, "d")]),
-            patch.object(intake, "verify_sources", return_value={}),
+            patch.object(intake, "aboard", return_value=({}, [])),
             patch.object(api, "record", return_value="lock"),
             patch.object(api, "push"),
         ):
@@ -132,7 +132,7 @@ class SizedIntakeTests(unittest.TestCase):
         with (
             patch.object(api, "fetch_commits"),
             patch.object(intake, "manifest", return_value=[[3, "c"]]),
-            patch.object(intake, "verify_sources", return_value={}),
+            patch.object(intake, "aboard", return_value=({}, [])),
             patch.object(api, "record", return_value="lock") as write,
             patch.object(api, "push"),
         ):
@@ -150,7 +150,7 @@ class SizedIntakeTests(unittest.TestCase):
         with (
             patch.object(api, "fetch_commits"),
             patch.object(intake, "manifest", return_value=[[1, "a"]]),
-            patch.object(intake, "verify_sources", return_value={}),
+            patch.object(intake, "aboard", return_value=({}, [])),
             patch.object(api, "record", return_value="lock") as write,
             patch.object(api, "push"),
         ):

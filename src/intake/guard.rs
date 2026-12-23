@@ -323,6 +323,8 @@ pub(super) struct Sources<'a> {
     pub context: &'a str,
     /// That check, and the one a direct landing needs.
     pub checks: &'a [Check],
+    /// `--early-boarding`: a batch may take a PR while the required check still runs on it.
+    pub early: bool,
     /// PRs whose merge state stayed unknown: this process has waited for them once.
     pub unsettled: RefCell<BTreeSet<u64>>,
     /// PR reads from this pass, kept while nothing lit does could change them (see `generation`).
@@ -1298,6 +1300,11 @@ impl Sources<'_> {
                     .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
         )
     }
+    /// Whether a batch may take this PR although `reason` speaks against it: its required check is
+    /// still running, and the batch lands only once that has passed too.
+    pub fn boards(&self, pr: &Value, head: &str, reason: &str) -> Result<bool> {
+        Ok(self.early && self.awaiting_check(pr, head, reason, &super::now()?)?)
+    }
     /// `sources` after reading again those only GitHub's recomputation may hold back: open, not a
     /// draft, merge state UNKNOWN and the required status passed on the head. A check still running
     /// is never waited for: a push starts a pass too, and the pushed PR reads UNKNOWN then. What is
@@ -1331,18 +1338,36 @@ impl Sources<'_> {
         }
         Ok(sources)
     }
+    /// When each member's required check passed. An error when one may not land.
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
+        let (green, running) = self.aboard(members)?;
+        match running.first() {
+            Some(n) => Err(hold(format!(
+                "#{n}: {} is still running on the pinned commit",
+                self.context
+            ))),
+            None => Ok(green),
+        }
+    }
+    /// When the required check passed on each member of a batch, and the members on which it still
+    /// runs. An error when one may not be in a batch at all.
+    pub fn aboard(&self, members: &[Member]) -> Result<(Value, Vec<u64>)> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
         }
         let sources = self.pull_fresh(&members.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
         let mut times = Map::new();
+        let mut running = Vec::new();
         for (n, head) in members {
             let (pr, pin) = &sources[n];
             if pin.as_ref() != Some(head) {
                 return Err(hold(format!("#{n} readiness was withdrawn or replaced")));
             }
             if let Some(reason) = self.eligibility(pr, head)? {
+                if self.boards(pr, head, &reason)? {
+                    running.push(*n);
+                    continue;
+                }
                 return Err(hold(format!("#{n}: {reason}")));
             }
             times.insert(
@@ -1350,7 +1375,7 @@ impl Sources<'_> {
                 self.trusted(pr, head).unwrap().field("createdAt")?.clone(),
             );
         }
-        Ok(Value::Object(times))
+        Ok((Value::Object(times), running))
     }
     pub fn timeline(&self, n: u64, kind: &str, fields: &str) -> Result<Vec<Value>> {
         let q=format!("query($o:String!,$r:String!,$n:Int!){{repository(owner:$o,name:$r){{pullRequest(number:$n){{timelineItems(last:1,itemTypes:[{kind}]){{nodes{{{fields}}}}}}}}}}}");
@@ -1534,6 +1559,7 @@ pub(super) mod tests {
             branch: "main",
             context: &checks[0].label,
             checks: &checks,
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
@@ -1662,6 +1688,7 @@ pub(super) mod tests {
             branch: "main",
             context: "",
             checks: &[],
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
@@ -1926,6 +1953,7 @@ pub(super) mod tests {
             branch: "main",
             context: "",
             checks: &[],
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
@@ -1978,6 +2006,7 @@ pub(super) mod tests {
             branch: "main",
             context: "trusted",
             checks: &[],
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
@@ -2004,6 +2033,7 @@ pub(super) mod tests {
             branch: "main",
             context: "trusted",
             checks: &[],
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),
@@ -2053,6 +2083,7 @@ pub(super) mod tests {
             branch: "main",
             context: "trusted",
             checks: &[],
+            early: false,
             unsettled: Default::default(),
             client: &client,
             seen: Default::default(),

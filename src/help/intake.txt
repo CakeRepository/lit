@@ -44,8 +44,12 @@ options:
   --flight-notes        Comment on each source when its batch lands, and open
                         a returned PR's note with a go-around line
 
-Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen],
-withdraw N HEAD, report N
+Then an action: ready N..., drain [--no-wait], tick [--label L] [--freshen]
+[--early-boarding], withdraw N HEAD, report N
+
+  --early-boarding      Batch a labelled PR while its required check still runs.
+                        The batch lands once both have passed (for tick; lit's
+                        own queue does so by itself)
 
 lit's own merge queue (only in the binary; `lit init` sets it up):
   --queue github|lit    lit: no merge queue of GitHub's. lit tests each batch on

@@ -206,6 +206,11 @@ esac
             "--context", "workflow:CI", "--context", "workflow:Unit: a & b", "--pr-check", "PR title", "--queue", "lit",
             "--dispatch", "lit.yml", "--land", "squash", "--after", "deploy.yml", "--after", "my docs.yml",
             "--no-early-boarding"])
+        # Ahead of GitHub's queue early boarding is off unless asked for; lit's own queue does it by itself.
+        for queue, early, flags in [("", "true", ["--early-boarding"]), ("", "false", []), ("", "", []), ("lit", "true", [])]:
+            with self.subTest(queue=queue, early=early):
+                args = asked(context="t", queue=queue, early_boarding=early)
+                self.assertEqual([a for a in args if "early" in a], flags)
 
     def test_a_workflow_can_name_the_release_itself(self):
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
