@@ -1,5 +1,5 @@
 usage: concurrent-merge [-h]
-                        {init,collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+                        {init,collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,backout,stage}
                         ...
 
 Batch reviewed GitHub PRs and test their combined Git tree.
@@ -7,7 +7,7 @@ Batch reviewed GitHub PRs and test their combined Git tree.
 To give a GitHub repository a merge queue, run `lit init` in a checkout of it.
 
 positional arguments:
-  {init,collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,stage}
+  {init,collect,intake,delivery,proof,preview,run,agree,trace,trace-units,select,cached-units,check-shards,dotnet-units,blame,score-bun,reuse,cached-run,cache-report,slowest-units,shadow,land,propose,backout,stage}
     init                Write the workflow that lands pull requests with lit's
                         own merge queue (lit init -h)
     collect             Snapshot the ready changes (the GitHub merge queue, or
@@ -52,6 +52,8 @@ positional arguments:
                         target
     propose             Open a tested batch as a draft PR through the existing
                         GitHub review process
+    backout             Find the landed change that broke tests which ran after it
+                        landed, and open a PR that takes it back out
     stage               Promote or roll back an approved snapshot in a bare Git repository
 
 options:

@@ -1,0 +1,34 @@
+usage: lit backout find --good REV --bad REV --test COMMAND [--workdir DIR]
+                        [--onto REV] [--repeat N] [--out FILE]
+       lit backout open FOUND --repository OWNER/NAME [--branch BRANCH]
+                        [--repo DIR] [--label LABEL] [--notes FILE] [--dry-run]
+
+Takes a landed change back out of a branch when tests that ran after it landed
+fail. `find` needs no credentials and `open` runs no test, so that code under
+test never sees a token.
+
+find: --good is the last commit whose tests all passed, --bad the one that
+failed, and COMMAND the failing tests, run by `sh -c` in the checkout at DIR.
+lit runs COMMAND on --bad again (N times, 2 by default) and on --good. Then it
+halves the changes that landed between them until one is left that fails while
+the commit before it passes, and checks that --onto (--bad by default) passes
+without that change. A batch counts as the pull requests in it. The checkout
+must have no uncommitted changes; ignored and untracked files stay, so tools
+installed there keep working. LIT_COMMIT names the commit under test.
+
+open: checks that the change really landed between the two commits, reverses it
+on the current tip of BRANCH, pushes that as lit/backout/... and opens a pull
+request that says why. Nothing lands by itself: with --label the pull request
+goes the way of any other. Running it again finds the same pull request.
+
+find exits 0 and prints the change when it found one. It exits 3 when there is
+nothing to take back, and says why:
+  flaky      COMMAND passed on --bad after all
+  older      COMMAND fails on --good too, so no change since then caused it
+  conflict   later changes build on the culprit, so Git can't reverse it alone
+  remains    COMMAND still fails without the culprit
+  backout    the culprit is itself a back-out
+Any other failure exits 2.
+
+options:
+  -h, --help            show this help message and exit

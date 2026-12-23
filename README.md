@@ -253,6 +253,21 @@ For a selection by label or review count, the binary rechecks the tested PRs. Wi
 
 To measure the time from a tested receipt to the push, run `python -m benchmarks.landing target/release/lit --open-prs 1000 --latency-ms 10`. The [benchmark](benchmarks/landing.py) uses a temporary Git remote and a local REST server with simulated latency. It excludes CI and time waiting in GitHub's merge queue.
 
+## Take a change back out
+
+Tests that take long can run after a change lands instead of before, if a change that breaks one goes back out by itself. When such a run fails, `lit backout find` gets the last commit whose run passed, the one that failed and a command that runs the failing tests.
+
+```sh
+lit backout find --good "$LAST_PASSED" --bad "$FAILED" --test "npm test -- billing.test.ts" --out found.json
+lit backout open found.json --repository owner/repo --label lit-ready
+```
+
+`find` runs the command on the failed commit again. A test that then passes was flaky, and nobody is blamed. Otherwise it halves the changes that landed in between, each pull request of a batch by itself, until one is left that fails while the commit before it passes. It also checks that the tests pass without that change. It exits 3 and says why when there is no change to take back: the tests also fail on the last good commit, later changes build on the culprit, or another change is broken too.
+
+`open` puts the reversal of that one change on the branch's current tip and opens a pull request for it, which lands like any other. It comments on the pull request that broke the tests. A back-out is never backed out again, and closing its pull request is final: running `open` again opens no second one.
+
+Run the two in separate jobs. `find` runs the code of the branch and needs no credentials. `open` needs a token that can push a branch and open a pull request, and runs none of that code: it takes from the report only which of the landed changes to reverse. As with every pull request that a workflow opens, its checks start only with a GitHub App's token.
+
 ## Batch ahead of GitHub's merge queue
 
 This is for repositories that keep GitHub's merge queue. For one without it, see [Land pull requests](#land-pull-requests).

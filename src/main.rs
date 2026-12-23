@@ -3,6 +3,7 @@
 mod agree;
 mod args;
 mod assembly;
+mod backout;
 mod cache_report;
 mod changes;
 mod collect;
@@ -69,6 +70,7 @@ const NATIVE: &[(&str, Native)] = &[
     ("shadow", footprint::shadow::command),
     ("land", land::command),
     ("propose", propose::command),
+    ("backout", backout::command),
     ("stage", stage::command),
 ];
 
