@@ -12,7 +12,7 @@ import time
 import zipfile
 
 from . import github
-from .blame import changed_paths, verdict
+from .blame import changed_paths, group_failures, verdict
 from .inputs import verified_changes
 from .intake_audit import audit
 from .proposal import create_pull, prior_pulls
@@ -153,15 +153,15 @@ def run_receipts(repository, run_id, directory, patterns=RECEIPT_ARTIFACTS):
         github.download_artifacts(repository, run_id, directory, patterns)
     except (github.GitHubError, OSError, zipfile.BadZipFile):
         return {}
-    failed = {}
+    reports = []
     for path in sorted(Path(directory).rglob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf8"))
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and isinstance(data.get("failed_reads"), dict) and "job" in data:
-            failed.update(data["failed_reads"])
-    return failed
+            reports.append(data["failed_reads"])
+    return group_failures(reports)
 
 
 def queue_runs(rows, branch, number, group=None):
@@ -1338,11 +1338,11 @@ class Intake:
             runs = []
         if not runs and group is None and run.isdigit():
             runs = [run]
-        failed = {}
+        reports = []
         for each in runs:
             with tempfile.TemporaryDirectory(prefix="lit-receipts-") as directory:
-                failed.update(run_receipts(self.repository, each, directory))
-        return failed
+                reports.append(run_receipts(self.repository, each, directory))
+        return group_failures(reports)
 
     def stacking_clause(self, record, successor, waiting):
         """What stacking does for the flight in the air; empty while --stack-depth is off or when it

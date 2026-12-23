@@ -106,6 +106,23 @@ class ChainTests(unittest.TestCase):
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_job_order_cannot_hide_a_failure_or_an_unexplained_read(self):
+        def collect(*observations):
+            def download(repository, run_id, directory, patterns):
+                for pos, path in enumerate(observations):
+                    row = dict(job="suite", failed_reads={"same.test": dict(tracked=[path])})
+                    (Path(directory) / f"{pos}.json").write_text(json.dumps(row))
+
+            with tempfile.TemporaryDirectory() as d, patch("concurrent_merge.github.download_artifacts", side_effect=download):
+                failed = run_receipts("o/r", "42", d)
+            self.assertEqual(list(failed), ["same.test"])
+            return split_failed(MEMBERS, [], failed, CHANGES)
+
+        a, b = "web/a.ts", "web/b.ts"
+        self.assertEqual(collect(a, b), collect(b, a, b))
+        self.assertEqual(collect(a, b)[:2], (MEMBERS[:2], []))
+        self.assertEqual(collect("other", a)[:2], ([], [MEMBERS[:2], MEMBERS[2:]]))
+
     def test_failed_reads_come_from_receipts_among_the_run_artifacts(self):
         def download(repository, run_id, directory, patterns):
             out = Path(directory)

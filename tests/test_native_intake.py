@@ -1400,7 +1400,10 @@ exec "$REAL_GIT" "$@"
     def test_a_running_group_with_a_published_receipt_identifies_the_failing_source(self):
         self.failed_batch(early=True, receipt_ready=True)
 
-    def failed_batch(self, early, receipt_ready=False, stacked=False):
+    def test_a_second_run_with_wider_reads_does_not_erase_the_specific_failure(self):
+        self.failed_batch(early=False, second_run=True)
+
+    def failed_batch(self, early, receipt_ready=False, stacked=False, second_run=False):
         from zipfile import ZipFile, ZIP_DEFLATED
         first = git(self.remote, "rev-parse", self.tip + "^1")
         git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
@@ -1445,9 +1448,19 @@ exec "$REAL_GIT" "$@"
         self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
         zip_path = f"repos/{REPO}/actions/artifacts/211/zip"
         # The batch PR keeps its fast status (run 123); the failing tests' receipts are in its merge-group run.
-        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=[
-            dict(id=456, head_branch=f"gh-readonly-queue/main/pr-77-{self.base}", head_sha=self.tip if receipt_ready else "group",
-                 status="in_progress" if early else "completed", run_attempt=1, created_at=WHEN)]))
+        run = dict(id=456, head_branch=f"gh-readonly-queue/main/pr-77-{self.base}", head_sha=self.tip if receipt_ready else "group",
+                   status="in_progress" if early else "completed", run_attempt=1, created_at=WHEN)
+        runs = [run]
+        if second_run:
+            runs.append(dict(run, id=457))
+            other = f"repos/{REPO}/actions/artifacts/212/zip"
+            self.get("actions/runs/457/artifacts?per_page=100&page=1", dict(artifacts=[
+                dict(name="lit-tests", expired=False, archive_download_url=other)]))
+            with ZipFile(self.root / "second.zip", "w", compression=ZIP_DEFLATED) as archive:
+                archive.writestr("suite/result.json", json.dumps(dict(job="other", failed_reads={
+                    "test_2": dict(tracked=["feature-1", "feature-2"])})))
+            self.rules.append(dict(method="GET", path="/" + other, file="second.zip"))
+        self.get("actions/runs?event=merge_group&per_page=100", dict(workflow_runs=runs))
         self.get("actions/runs/456/artifacts?per_page=100&page=1", dict(artifacts=[
             dict(name="lit-tests", expired=False, archive_download_url=zip_path)]))
         with ZipFile(self.root / "failed.zip", "w", compression=ZIP_DEFLATED) as archive:

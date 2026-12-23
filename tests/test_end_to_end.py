@@ -16,6 +16,7 @@ The PRs, all opened against the same main:
   #9 ivan   adds mod() after mul(), at the same place as #8
 """
 
+from contextlib import closing
 import json
 import os
 import shutil
@@ -155,6 +156,45 @@ def returned(attempts):
 
 def pending(attempts):
     return {p["number"] for a in attempts for p in a.get("pending", ())}
+
+
+class FailureAttribution(unittest.TestCase):
+    def test_one_name_can_describe_independent_failures(self):
+        with tempfile.TemporaryDirectory() as tmp, closing(Scenario(tmp)) as s:
+            args = ["blame", "--workdir", str(s.work), "--out", "result.json"]
+            for n, path in enumerate(("src/a", "lib/b", "docs/c"), 1):
+                s.pr(n, "writer", lambda: s.write(path, path))
+                args.extend(["--change", f"{n}={s.base}..{s.heads[n]}"])
+            unit = "same.test"
+            for name, reads in [
+                ("a", dict(tracked=["src/a"])), ("b", dict(absent=["lib/b"])),
+                ("again", dict(listings=["src"])), ("unknown", dict(incomplete=["trace lost"])),
+                ("base", dict(tracked=["other"])),
+                ("invalid", [dict(tracked=["src/a"])]),
+            ]:
+                (s.root / name).write_text(json.dumps(dict(job=name, failed_reads={unit: reads})))
+
+            def blame(*names):
+                s.lit(*args, *names)
+                return json.loads((s.root / "result.json").read_text())
+
+            single = blame("a")
+            self.assertEqual(single, dict(action="eject", eject=["1"], keep=["2", "3"],
+                                          bisect=[], rerun=[], suspects={unit: ["1"]}))
+            self.assertEqual(blame("again", "a", "a"), single)
+            both = blame("a", "b")
+            self.assertEqual(both, blame("b", "a", "b"))
+            self.assertEqual(both, dict(action="eject", eject=["1", "2"], keep=["3"], bisect=[],
+                                        rerun=[], suspects={unit: ["1", "2"]},
+                                        observations={unit: [["1"], ["2"]]}))
+            self.assertEqual(blame("a", "unknown")["keep"], ["2", "3"])
+            base = blame("base", "a", "base")
+            self.assertEqual(base, blame("base", "a"))
+            self.assertEqual(base["action"], "rerun-on-base")
+            self.assertEqual(base["rerun"], [unit])
+            self.assertEqual(base["eject"], [])
+            self.assertEqual(base["observations"], {unit: [[], ["1"]]})
+            self.assertEqual(blame("invalid", "a"), base)
 
 
 class PrefixValidation(unittest.TestCase):

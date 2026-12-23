@@ -26,54 +26,85 @@ fn observed(unit: &Value, key: &str) -> Result<BTreeSet<String>> {
         .map(strings)
         .unwrap_or_else(|| Ok(BTreeSet::new()))
 }
+/// Each key is a test name. Its value is an array of separately observed
+/// footprints, even for a single receipt. Never merge their paths.
+pub(crate) fn group_failures(
+    rows: impl IntoIterator<Item = (String, Value)>,
+) -> BTreeMap<String, Value> {
+    let mut grouped: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (unit, reads) in rows {
+        grouped.entry(unit).or_default().push(reads);
+    }
+    grouped
+        .into_iter()
+        .map(|(unit, rows)| (unit, Value::Array(rows)))
+        .collect()
+}
+
+fn hits(reads: &Value, changes: &BTreeMap<String, Vec<String>>) -> Result<Vec<String>> {
+    let mut seen = observed(reads, "tracked")?;
+    seen.extend(observed(reads, "absent")?);
+    let dirs = observed(reads, "listings")?;
+    let incomplete = reads.get("incomplete").is_some_and(Value::truthy);
+    let mut hits = Vec::new();
+    for (id, paths) in changes {
+        if incomplete
+            || paths.iter().any(|p| {
+                seen.contains(p)
+                    || dirs.contains("")
+                    || p.match_indices('/').any(|(i, _)| dirs.contains(&p[..i]))
+            })
+        {
+            hits.push(id.clone());
+        }
+    }
+    Ok(hits)
+}
+
 pub(crate) fn verdict(
     failed: BTreeMap<String, Value>,
     changes: &BTreeMap<String, Vec<String>>,
 ) -> Result<Value> {
     let mut suspects = BTreeMap::new();
+    let mut observations = BTreeMap::new();
     let mut unexplained = Vec::new();
-    for (unit, reads) in failed {
-        let mut seen = observed(&reads, "tracked")?;
-        seen.extend(observed(&reads, "absent")?);
-        let dirs = observed(&reads, "listings")?;
-        let incomplete = reads.get("incomplete").is_some_and(Value::truthy);
-        let mut hits = Vec::new();
-        for (id, paths) in changes {
-            if incomplete
-                || paths.iter().any(|p| {
-                    seen.contains(p)
-                        || dirs.contains("")
-                        || p.match_indices('/').any(|(i, _)| dirs.contains(&p[..i]))
-                })
-            {
-                hits.push(id.clone());
-            }
-        }
-        if hits.is_empty() {
+    let mut evidence = BTreeSet::new();
+    for (unit, executions) in failed {
+        let rows = executions
+            .array()?
+            .iter()
+            .map(|reads| hits(reads, changes))
+            .collect::<Result<BTreeSet<_>>>()?;
+        if rows.iter().any(Vec::is_empty) {
             unexplained.push(unit.clone());
         }
-        suspects.insert(unit, array(hits));
+        // The per-name union is for display only. A wider observation must
+        // never erase a singleton or an unexplained failure.
+        let union: BTreeSet<_> = rows.iter().flatten().cloned().collect();
+        if rows.len() > 1 {
+            observations.insert(
+                unit.clone(),
+                Value::Array(rows.iter().cloned().map(array).collect()),
+            );
+        }
+        suspects.insert(unit, array(union));
+        evidence.extend(rows);
     }
     let all: BTreeSet<_> = changes.keys().cloned().collect();
     let empty = Value::Array(vec![]);
     let (act, eject, bisect, keep) = if !unexplained.is_empty() {
         ("rerun-on-base", empty.clone(), array(all), empty)
     } else {
-        // A failing unit that only one change could have seen names that change for certain.
-        // Every unit those certain changes explain is accounted for; the changes the rest could
-        // have seen are still suspects, and every other change is cleared.
-        let mut certain = BTreeSet::new();
-        for unit in suspects.values() {
-            let unit = strings(unit)?;
-            if unit.len() == 1 {
-                certain.extend(unit);
-            }
-        }
+        let certain: BTreeSet<_> = evidence
+            .iter()
+            .filter(|row| row.len() == 1)
+            .flatten()
+            .cloned()
+            .collect();
         let mut doubt = BTreeSet::new();
-        for unit in suspects.values() {
-            let unit = strings(unit)?;
-            if unit.is_disjoint(&certain) {
-                doubt.extend(unit);
+        for row in evidence {
+            if !row.iter().any(|id| certain.contains(id)) {
+                doubt.extend(row);
             }
         }
         let keep = array(
@@ -87,14 +118,18 @@ pub(crate) fn verdict(
             ("bisect", array(certain), array(doubt), keep)
         }
     };
-    Ok(object([
-        ("action", act.into()),
-        ("eject", eject),
-        ("bisect", bisect),
-        ("keep", keep),
-        ("rerun", array(unexplained)),
-        ("suspects", Value::Object(suspects)),
-    ]))
+    let mut fields = BTreeMap::from([
+        ("action".into(), act.into()),
+        ("eject".into(), eject),
+        ("bisect".into(), bisect),
+        ("keep".into(), keep),
+        ("rerun".into(), array(unexplained)),
+        ("suspects".into(), Value::Object(suspects)),
+    ]);
+    if !observations.is_empty() {
+        fields.insert("observations".into(), Value::Object(observations));
+    }
+    Ok(Value::Object(fields))
 }
 fn blame(args: &Args<'_>) -> Result<Value> {
     let repo = Repo::new(Path::new(args.optional("--workdir").unwrap_or(".")))?;
@@ -128,7 +163,7 @@ fn blame(args: &Args<'_>) -> Result<Value> {
                 .collect(),
         );
     }
-    let mut failed = BTreeMap::new();
+    let mut failed = Vec::new();
     for file in &args.positional {
         match read(Path::new(file))?.get("failed_reads") {
             Some(Value::Object(units)) => failed.extend(units.clone()),
@@ -138,7 +173,7 @@ fn blame(args: &Args<'_>) -> Result<Value> {
             _ => (),
         }
     }
-    verdict(failed, &changes)
+    verdict(group_failures(failed), &changes)
 }
 
 fn bun_header(line: &str) -> Option<&str> {
