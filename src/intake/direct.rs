@@ -83,8 +83,6 @@ const LONGEST: i64 = 23_400;
 /// What the checks of a commit show so far.
 #[derive(Debug, Default)]
 struct Air {
-    /// One of them runs or ran, so there is work to lose.
-    begun: bool,
     /// When one of them last began or ended.
     moved: Option<String>,
     /// How many seconds the one took that took longest, of those that the commit cannot land without.
@@ -109,7 +107,6 @@ impl Air {
             *self.red.entry(name.to_owned()).or_default() |= needed;
         }
         if red || matches!(state.as_str(), "IN_PROGRESS" | "SUCCESS") {
-            self.begun = true;
             for t in times.into_iter().flatten() {
                 if self.moved.as_deref().is_none_or(|last| last < t) {
                     self.moved = Some(t.to_owned());
@@ -193,6 +190,10 @@ pub(super) fn overlap(branch: &str, members: &[Footprint], extra: &[String]) -> 
         .find(|p| !seen.contains_key(p))
         .map(|p| format!("the batch changes {p} outside its PRs"))
 }
+
+/// The most batch time a lone PR may throw away by landing first, in PR-seconds: the seconds the
+/// batch has flown times the other PRs aboard it.
+const OVERTAKE_LOSS: i64 = 1200;
 
 impl Intake<'_> {
     /// A lost reply to a direct push could turn into another submission.
@@ -679,21 +680,22 @@ impl Intake<'_> {
     }
 
     /// Whether the proven PR `n` at `head` may land ahead of the batch in flight `row`. Landing it
-    /// starts the batch over, so one PR gains a round and each PR aboard loses one: a batch of
-    /// two or more is left alone once a check of it runs, and a batch that already lost its turn
-    /// keeps it whatever its size. Not longer than it is worth: a batch that failed a check it has
-    /// to pass will not land, and one that shows no sign of life for an hour may never. A test that
-    /// takes longer shows none in between, so it is twice as long as the longest took for the PR.
+    /// starts the batch over, so one PR gains a round and each other PR aboard loses one. That may
+    /// throw away at most `OVERTAKE_LOSS`, 20 PR-minutes: how long the batch has flown times the
+    /// others aboard. That is 20 minutes of a batch with one other PR and about 3 minutes of a
+    /// batch with seven, about what waiting for one more flight costs the PR that wanted to go
+    /// alone. A batch that already lost its turn keeps it. Not longer than it is worth: a batch that
+    /// failed a check it has to pass will not land, and one that shows no sign of life for an hour
+    /// is stuck, not nearly done. A test that takes longer shows none in between, so it is twice as
+    /// long as the longest took for the PR.
     fn gate(&self, row: &Value, n: u64, head: &str) -> Result<Gate> {
-        let aboard = members(row.field("members")?)?.len();
+        let aboard = members(row.field("members")?)?;
+        let others = aboard.iter().filter(|(other, _)| *other != n).count() as i64;
         let retry = row.get("retry_after_overtake").is_some_and(Value::truthy);
         let tip = row.field("tip")?.string()?;
         let air = self.flying.get().map(|batch| self.air(tip, batch));
-        // Checks that cannot be read count as running.
-        let air = air.and_then(Result::ok).unwrap_or_else(|| Air {
-            begun: true,
-            ..Air::default()
-        });
+        // Checks that cannot be read say nothing.
+        let air = air.and_then(Result::ok).unwrap_or_default();
         let own = std::cell::OnceCell::new();
         let own = || own.get_or_init(|| self.air(head, n).unwrap_or_default());
         // One that is red on the waiting PR too, which passed all it has to, decides nothing.
@@ -705,10 +707,12 @@ impl Intake<'_> {
         if quiet.is_none_or(|age| age >= STALLED && age >= 2 * own().longest) {
             return Ok(Gate::Open);
         }
+        let flown = seconds(row.field("started")?.string()?, &now()?)?.max(0);
+        let s = if others == 1 { "" } else { "s" };
         Ok(if retry {
             Gate::Shut("is retrying after a direct landing".into())
-        } else if aboard > 1 && air.begun {
-            Gate::Shut(format!("has {aboard} PRs aboard and its checks run"))
+        } else if flown * others > OVERTAKE_LOSS {
+            Gate::Shut(format!("has {others} other PR{s} aboard and has flown {flown}s, and landing directly would start them over"))
         } else {
             Gate::Open
         })
@@ -799,7 +803,9 @@ impl Intake<'_> {
                 Gate::Open => (),
                 Gate::Red(check) => red = Some(check),
                 Gate::Shut(why) => {
-                    println!("#{n} passed its {context} on {branch}'s tip but waits: batch {t} {why}, and landing directly would start it over.");
+                    println!(
+                        "#{n} passed its {context} on {branch}'s tip but waits: batch {t} {why}."
+                    );
                     return Ok(false);
                 }
             }

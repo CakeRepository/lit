@@ -224,12 +224,12 @@ class InitTests(unittest.TestCase):
 
     def test_it_names_no_release_without_the_queue(self):
         release = self.server.answers["/repos/CakeRepository/lit/releases/latest"]
-        self.server.answers["/repos/CakeRepository/lit/commits/v0.1.26"] = dict(sha=COMMIT)
-        release["tag_name"] = "v0.1.26"
-        self.assertIn("v0.1.26, has no queue of its own yet", self.init(code=1))
+        self.server.answers["/repos/CakeRepository/lit/commits/v0.1.28"] = dict(sha=COMMIT)
+        release["tag_name"] = "v0.1.28"
+        self.assertIn("v0.1.28, has no queue of its own yet", self.init(code=1))
         self.assertEqual((self.place / "ci.yml").read_text(), CI)
-        self.server.answers["/repos/CakeRepository/lit/commits/v0.1.27"] = dict(sha=COMMIT)
-        release["tag_name"] = "v0.1.27"
+        self.server.answers["/repos/CakeRepository/lit/commits/v0.1.29"] = dict(sha=COMMIT)
+        release["tag_name"] = "v0.1.29"
         self.init()
 
     def test_a_repository_that_only_runs_some_actions(self):

@@ -105,7 +105,7 @@ esac
 set -eu
 while [[ "$1" != --output ]]; do shift; done
 case "${3#https://github.com/CakeRepository/lit/releases/download/}" in
-  v0.1.26/lit-* | v9.9.9/lit-*) cp "$LIT_FIXTURE_ASSET" "$2" ;;
+  v0.1.28/lit-* | v9.9.9/lit-*) cp "$LIT_FIXTURE_ASSET" "$2" ;;
   v9.9.9/SHA256SUMS) cp "$LIT_FIXTURE_SUMS" "$2" ;;
   *) exit 22 ;;
 esac
@@ -115,7 +115,7 @@ esac
         # test on developer machines without strace.
         (self.tools / "strace").write_text("#!/bin/sh\nexit 1\n")
         (self.tools / "strace").chmod(0o755)
-        manifest = self.root / "actions/lib/v0.1.26.sha256"
+        manifest = self.root / "actions/lib/v0.1.28.sha256"
         names = [line.split()[1] for line in manifest.read_text().splitlines()]
         self.assertEqual(len(set(names)), 6)
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
@@ -200,7 +200,7 @@ esac
 
     def test_a_workflow_can_name_the_release_itself(self):
         digest = hashlib.sha256(self.asset.read_bytes()).hexdigest()
-        names = [line.split()[1] for line in (self.root / "actions/lib/v0.1.26.sha256").read_text().splitlines()]
+        names = [line.split()[1] for line in (self.root / "actions/lib/v0.1.28.sha256").read_text().splitlines()]
         sums = self.tools / "sums"
         sums.write_text("".join(f"{digest}  {name}\n" for name in names))
         good = hashlib.sha256(sums.read_bytes()).hexdigest()

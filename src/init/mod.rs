@@ -24,7 +24,7 @@ const HOME: &str = "CakeRepository/lit";
 /// The step that runs lit, up to the commit it is pinned to.
 const STEP: &str = "uses: CakeRepository/lit/actions/batcher@";
 /// The last release without a queue of its own.
-const WITHOUT: [u64; 3] = [0, 1, 26];
+const WITHOUT: [u64; 3] = [0, 1, 28];
 /// How a workflow asks what it runs for. A batch has no pull request.
 const PULL: [&str; 23] = [
     "github.event_name",

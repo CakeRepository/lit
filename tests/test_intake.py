@@ -1,9 +1,10 @@
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from concurrent_merge.intake import Intake, UncertainPush
 from concurrent_merge.engine import Repo
@@ -703,6 +704,136 @@ class RejectionTests(unittest.TestCase):
         # The new push takes the PR back: the label lit put on it comes off.
         self.rest.assert_called_once_with("DELETE", "repos/owner/repo/issues/1/labels/lit-returned")
         self.assertEqual(out, [f"Took #1 back at {new[:12]}."])
+
+
+class UnknownMergeStateTests(unittest.TestCase):
+    """GitHub answers UNKNOWN for a while after the branch moves, while it recomputes mergeability."""
+
+    HEAD = "a" * 40
+    WAITING = "GitHub is still working out whether #1 can merge; reading them again in 5s."
+    HELD = "Hold #1: source review or branch requirements are incomplete (UNKNOWN)"
+
+    def source(self, merge, check):
+        status = dict(context="trusted", state=check, creator=dict(login="github-actions"),
+                      targetUrl="https://github.com/owner/repo/actions/runs/1")
+        return dict(state="OPEN", isDraft=False, isCrossRepository=False, headRefOid=self.HEAD, headRefName="topic",
+                    baseRefName="main", mergeStateStatus=merge, reviewDecision=None, isInMergeQueue=False,
+                    autoMergeRequest=None, unresolvedReview=False, headRepository=dict(nameWithOwner="owner/repo"),
+                    commits=dict(nodes=[dict(commit=dict(oid=self.HEAD, status=dict(contexts=[status])))]))
+
+    def register(self, states, check="SUCCESS"):
+        api = Intake("owner/repo", "main", "trusted", Mock())
+        reads = [{1: (self.source(state, check), None)} for state in states]
+        out = []
+        with (
+            patch.object(api, "refs", return_value={api.target: "c" * 40}),
+            patch(Intake.__module__ + ".pull_many", side_effect=reads[:1]),
+            patch(pull_many.__module__ + ".pull_many", side_effect=reads[1:]) as again,
+            patch.object(api, "fetch_commits"),
+            patch.object(api, "push") as push,
+            patch(pull_many.__module__ + ".time.sleep") as sleep,
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            try:
+                api.register([1])
+            except Ineligible:
+                pass
+        self.assertEqual(again.call_args_list, [call("owner/repo", [1])] * (len(states) - 1))
+        self.assertEqual(sleep.call_args_list, [call(5)] * (len(states) - 1))
+        return push, out
+
+    def test_a_source_unknown_twice_is_read_again_and_pinned(self):
+        push, out = self.register(["UNKNOWN", "UNKNOWN", "CLEAN"])
+        push.assert_called_once_with([("refs/heads/lit/ready/1", "", self.HEAD)])
+        self.assertEqual(out, [self.WAITING] * 2)
+
+    def test_a_source_still_unknown_after_the_bounded_reads_is_held(self):
+        push, out = self.register(["UNKNOWN"] * 7)
+        push.assert_not_called()
+        self.assertEqual(out, [self.WAITING] * 6 + [self.HELD])
+
+    def test_a_source_whose_check_is_still_running_is_not_waited_for(self):
+        push, out = self.register(["UNKNOWN"], check="PENDING")
+        push.assert_not_called()
+        self.assertEqual(out, [self.HELD])
+
+    def test_nothing_unknown_means_no_extra_read_and_no_pause(self):
+        push, out = self.register(["CLEAN"])
+        push.assert_called_once()
+        self.assertEqual(out, [])
+
+
+class OvertakeLossTests(unittest.TestCase):
+    """The line a proven PR gets while it waits; parity holds the binary to the same words."""
+
+    def overtake(self, aboard):
+        api = Intake("owner/repo", "main", "trusted", Mock(), direct_context="full", exact=True)
+        api.repo.run.return_value.returncode = 0
+        record = dict(tip="b" * 40, members=[[n, "c" * 40] for n in aboard], remaining=[],
+                      started=(datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat())
+        out = []
+        module = Intake.__module__
+        with (
+            patch.object(api, "pinned_ready", return_value=[(2, "a" * 40)]),
+            patch.object(api, "fetch_commits"),
+            patch.object(api, "holds_group") as holds,
+            patch(module + ".pull_many", return_value={2: ({}, "a" * 40)}),
+            patch(module + ".eligibility", return_value=None),
+            patch(module + ".trusted_status", return_value=dict(state="SUCCESS")),
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            self.assertIs(api.overtake({api.target: "d" * 40}, "lock", record), False)
+        holds.assert_not_called()
+        return out
+
+    def test_a_waiting_pr_is_told_how_much_it_would_throw_away(self):
+        for aboard, others in (([1], "1 other PR"), ([1, 3], "2 other PRs")):
+            [line] = self.overtake(aboard)
+            self.assertRegex(line, "^#2 passed its full on main's tip but waits: batch bbbbbbbbbbbb has "
+                             + others + r" aboard and has flown \d+s, and landing directly would start them over\.$")
+
+
+class FreshenLineTests(unittest.TestCase):
+    """The lines for PRs left behind; parity holds the binary to the same words."""
+
+    def freshen(self, states, flight=None, pinned=()):
+        api = Intake("owner/repo", "main", "trusted", Mock(), direct_context="full", exact=True)
+        api.repo.run.return_value.returncode = 1
+        prs = {n: (dict(state="OPEN", isDraft=False, baseRefName="main", isCrossRepository=False,
+                        headRefOid=str(n) * 40, headRepository=dict(nameWithOwner="owner/repo"),
+                        mergeStateStatus=state), None) for n, state in enumerate(states, 1)}
+        out = []
+        module = Intake.__module__
+        refs = {api.target: "d" * 40, api.active: "lock",
+                **{f"refs/heads/lit/ready/{n}": str(n) * 40 for n in pinned}}
+        with (
+            patch.object(api, "refs", return_value=refs),
+            patch.object(api, "state", return_value=dict(tip=flight) if flight else {}),
+            patch.object(api, "fetch_commits"),
+            patch(module + ".pull_many", return_value=prs),
+            patch(module + ".trusted_status", return_value=None),
+            patch(module + ".github.rest") as rest,
+            patch("builtins.print", side_effect=lambda *a, **k: out.append(a[0])),
+        ):
+            api.bring_up_to_date(list(prs))
+        return rest.call_count, out
+
+    def test_prs_sharing_a_batch_get_one_line_and_a_conflict_still_gets_its_own(self):
+        self.assertEqual(self.freshen(["BLOCKED", "DIRTY", "BLOCKED"]), (0, [
+            "Left #2 behind main: it conflicts with main, so GitHub cannot update it.",
+            "Left #1, #3 behind main: they share a batch, which tests them on main."]))
+        self.assertEqual(self.freshen(["BLOCKED", "BLOCKED"], pinned=[2]), (0, [
+            "Left #1 behind main: it shares a batch, which tests it on main."]))
+
+    def test_a_pr_in_conflict_is_not_company(self):
+        self.assertEqual(self.freshen(["BLOCKED", "DIRTY"]), (1, [
+            "Brought #1 up to date with main at dddddddddddd: its trusted now runs on the tree that would land.",
+            "Left #2 behind main: it conflicts with main, so GitHub cannot update it."]))
+
+    def test_a_lone_pr_is_told_which_batch_is_in_the_air(self):
+        self.assertEqual(self.freshen(["BLOCKED"], flight="b" * 40), (0, [
+            "Left #1 behind main: batch bbbbbbbbbbbb is in the air, so it cannot land alone."]))
+        self.assertEqual(self.freshen(["BLOCKED"])[0], 1)
 
 
 class ReturnTests(unittest.TestCase):

@@ -245,8 +245,9 @@ impl Intake<'_> {
         Ok(())
     }
     pub(super) fn register(&self, numbers: &[u64]) -> Result<()> {
+        let sources = self.src.settle(self.src.pull_many(numbers)?)?;
+        // Read after any waiting above, so the leases are no older than they need to be.
         let refs = self.refs()?;
-        let sources = self.src.pull_many(numbers)?;
         let mut edits = Vec::new();
         let mut admitted = 0;
         let mut returned = Vec::new();
@@ -367,9 +368,8 @@ impl Intake<'_> {
             .iter()
             .filter(|(n, h)| refs.get(&pin(*n)) == Some(h))
             .collect::<Vec<_>>();
-        let found = self
-            .src
-            .pull_many(&requests.iter().map(|(n, _)| *n).collect::<Vec<_>>())?;
+        let numbers = requests.iter().map(|(n, _)| *n).collect::<Vec<_>>();
+        let found = self.src.settle(self.src.pull_many(&numbers)?)?;
         let mut source = Vec::new();
         let mut green = Vec::new();
         for (n, h) in requests {

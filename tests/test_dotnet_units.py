@@ -68,13 +68,13 @@ class ProgramMap(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.root, ignore_errors=True)
 
-    def build(self, lib_source):
+    def build(self, lib_source, test_source=TESTS):
         work = Path(tempfile.mkdtemp(dir=self.root))
         (work / "Lib").mkdir()
         (work / "Tests").mkdir()
         (work / "Lib" / "Lib.cs").write_text(lib_source)
         (work / "Lib" / "Lib.csproj").write_text(PROJECT.format(major=MAJOR, extra=""))
-        (work / "Tests" / "Tests.cs").write_text(TESTS)
+        (work / "Tests" / "Tests.cs").write_text(test_source)
         (work / "Tests" / "Tests.csproj").write_text(PROJECT.format(
             major=MAJOR, extra='<ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>'))
         done = subprocess.run(["dotnet", "build", str(work / "Tests"), "-v", "q", "-nologo", "-o", str(work / "out")],
@@ -87,6 +87,35 @@ class ProgramMap(unittest.TestCase):
 
     def keys(self, units):
         return {name: unit["key"] for name, unit in units.items()}
+
+    def test_assembly_metadata_reaches_direct_indirect_and_dynamic_readers(self):
+        lib = """using System.Reflection;
+[assembly: AssemblyMetadata("Channel", "alpha")]
+""" + LIB + """
+public static class Release {
+    public static object Read() => typeof(Release).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>();
+}
+"""
+        tests = TESTS + """
+public class HelperTests { [Fact] public void Read() { Lib.Release.Read(); } }
+public class DirectTests { [Fact] public void Read() { _ = typeof(Lib.Config).Assembly.CustomAttributes; } }
+public class NameTests { [Fact] public void Read() { _ = typeof(Lib.Config).Assembly.GetName().Version; } }
+public class IdTests { [Fact] public void Read() { _ = typeof(Lib.Config).Module.ModuleVersionId; } }
+public class StaticTests { [Fact] public void Read() {
+    _ = System.Attribute.IsDefined(typeof(Lib.Config).Assembly, typeof(System.ObsoleteAttribute));
+} }
+public class ProviderTests { [Fact] public void Read() {
+    System.Reflection.ICustomAttributeProvider provider = typeof(Lib.Config).Assembly;
+    _ = provider.GetCustomAttributes(false);
+} }
+"""
+        before = self.keys(self.build(lib, tests))
+        after = self.keys(self.build(lib.replace('"alpha"', '"beta"'), tests))
+        self.assertEqual(set(before), set(after))
+        self.assertEqual({n for n in before if before[n] != after[n]}, {
+            "Tests.DirectTests", "Tests.HelperTests", "Tests.NameTests", "Tests.IdTests",
+            "Tests.StaticTests", "Tests.ProviderTests", "Tests.LookupTests",
+        })
 
     def test_a_change_reruns_only_the_classes_that_reach_it(self):
         base = self.build(LIB)
@@ -183,6 +212,54 @@ class Records(unittest.TestCase):
         return dotnet_units.run_dotnet_units(
             self.store, "t", self.work, self.work / "out" / "Tests.dll",
             ["python3", "runner.py", "{filter}"], mode=mode, jobs=2)
+
+    def test_changed_informational_version_cannot_hide_a_real_failure(self):
+        # Use a real .NET process for both the control and the filtered run. No test packages needed.
+        (self.work / "Lib/Lib.cs").write_text("""
+using System.Reflection;
+public static class Release {
+    public static string Version() => Assembly.GetExecutingAssembly()
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion;
+    public static int Value() => 7;
+}
+""")
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace(
+            "<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        (self.work / "Tests/Tests.cs").write_text("""
+namespace Probe;
+public sealed class FactAttribute : System.Attribute {}
+public class VersionTests { [Fact] public static bool Read() => Release.Version().StartsWith("good"); }
+public class OtherTests { [Fact] public static bool Read() => Release.Value() == 7; }
+class Program {
+    static int Main(string[] args) {
+        string filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("VersionTests.")) && !VersionTests.Read()) return 1;
+        if ((args.Length == 0 || filter.Contains("OtherTests.")) && !OtherTests.Read()) return 1;
+        return 0;
+    }
+}
+""")
+        lib = self.work / "Lib/Lib.csproj"
+        lib.write_text(lib.read_text().replace(
+            "<PropertyGroup>", "<PropertyGroup><InformationalVersion>good</InformationalVersion>"))
+        self.commit()
+
+        def run(mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll",
+                ["dotnet", "out/Tests.dll", "{filter}"], mode=mode, jobs=1)
+
+        self.assertEqual(run("sweep")["recorded"], 2)
+        self.assertEqual(run("enforce")["reused"], 2)
+        lib.write_text(lib.read_text().replace("good", "bad"))
+        self.commit()
+        control = subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work)
+        self.assertEqual(control.returncode, 1)
+        result = run("enforce")
+        self.assertEqual(result["run"], ["Probe.VersionTests"])
+        self.assertEqual(result["reused"], 1)
+        self.assertEqual(result["exit_code"], 1)
 
     @unittest.skipUnless(os.environ.get("LIT_BIN"), "compares the binary with the reference")
     def test_native_store_parity_and_reuse_after_a_data_change(self):

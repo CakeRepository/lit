@@ -35,6 +35,7 @@ from .intake_guard import (
     reject_ref,
     pull,
     pull_many,
+    settle,
     trusted_status,
     unfinished_runs,
     verify_sources,
@@ -138,6 +139,11 @@ def log_round(record, end, landed):
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+
+# The most batch time a lone PR may throw away by landing first, in PR-seconds: the seconds the batch
+# has flown times the other PRs aboard it.
+OVERTAKE_LOSS = 1200
 
 
 # Artifacts of a trusted run that can hold cached-units receipts (validate.yml uploads artifacts/validation/).
@@ -516,9 +522,11 @@ class Intake:
             edits.append((history, "", old))
 
     def register(self, numbers):
+        sources = settle(self.repository, pull_many(self.repository, numbers), self.context)
+        # Read after any waiting above, so the leases are no older than they need to be.
         refs, edits, returned = self.refs(), [], []
         admitted = 0
-        for n, (pr, _) in pull_many(self.repository, numbers).items():
+        for n, (pr, _) in sources.items():
             head = pr["headRefOid"] if pr else ""
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
             if reason:
@@ -673,7 +681,7 @@ class Intake:
             for n, head in (selected if selected is not None else sorted(pins.items()))
             if pins.get(n) == head
         ]
-        sources = pull_many(self.repository, (n for n, _ in requests))
+        sources = settle(self.repository, pull_many(self.repository, (n for n, _ in requests)), self.context)
         for n, head in requests:
             pr, pin = sources[n]
             reason = eligibility(self.repository, self.branch, pr, head, self.context)
@@ -1303,34 +1311,41 @@ class Intake:
         """(what the batch in flight `record` is doing that is worth waiting for, its failed check),
         for the proven PR `number` at `head` that could land ahead of it. Both None: it may land.
 
-        Landing it starts the batch over, so one PR gains a round and each PR aboard loses one: a
-        batch of two or more is left alone once a check of it runs, and a batch that already lost
-        its turn keeps it whatever its size. Not longer than it is worth: a batch that failed a check
-        it has to pass will not land, and one that shows no sign of life for an hour may never. A test
-        that takes longer shows none in between, so it is twice as long as the longest took for the PR."""
-        def read(commit, pr, unread):
+        Landing it starts the batch over, so one PR gains a round and each other PR aboard loses one.
+        That may throw away at most OVERTAKE_LOSS, 20 PR-minutes: how long the batch has flown times
+        the others aboard. That is 20 minutes of a batch with one other PR and about 3 minutes of a
+        batch with seven, about what waiting for one more flight costs the PR that wanted to go alone.
+        A batch that already lost its turn keeps it. Not longer than it is worth: a batch that failed
+        a check it has to pass will not land, and one that shows no sign of life for an hour is stuck,
+        not nearly done. A test that takes longer shows none in between, so it is twice as long as the
+        longest took for the PR."""
+        def read(commit, pr):
             try:
-                return self.air(commit, pr) if pr else unread
+                return self.air(commit, pr) if pr else Air()
             except self.UNREAD:
-                return unread
+                return Air()  # Checks that cannot be read say nothing.
 
-        air = read(record["tip"], self.flying, Air(begun=True))  # Checks that cannot be read count as running.
+        air = read(record["tip"], self.flying)
         red, own = {check for check, needed in air.red.items() if needed}, None
         if red:
             # One that is red on the waiting PR too, which passed all it has to, decides nothing.
-            own = read(head, number, Air())
+            own = read(head, number)
             red -= set(own.red)
         if red:
             return None, min(red)
         quiet = self.quiet(record, air)
         if quiet >= STALLED:
-            own = own or read(head, number, Air())
+            own = own or read(head, number)
             if quiet >= 2 * own.longest:
                 return None, None
         if record.get("retry_after_overtake"):
             return "is retrying after a direct landing", None
-        aboard = len(record["members"])
-        return f"has {aboard} PRs aboard and its checks run" if aboard > 1 and air.begun else None, None
+        others = sum(n != number for n, _ in record["members"])
+        flown = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(record["started"])).total_seconds()))
+        if flown * others <= OVERTAKE_LOSS:
+            return None, None
+        s = "" if others == 1 else "s"
+        return f"has {others} other PR{s} aboard and has flown {flown}s, and landing directly would start them over", None
 
     def overtake(self, refs, lock, record):
         """Land a ready PR on its own when nothing is left to test for it.
@@ -1390,7 +1405,7 @@ class Intake:
         if flight:
             busy, red = self.gate(record, n, h)
             if busy:
-                print(f"#{n} passed its {context} on {branch}'s tip but waits: batch {flight} {busy}, and landing directly would start it over.", flush=True)
+                print(f"#{n} passed its {context} on {branch}'s tip but waits: batch {flight} {busy}.", flush=True)
                 return False
             batch = self.holds_group(record)
             if batch:
@@ -1737,13 +1752,18 @@ class Intake:
         and whose head lacks the branch's tip, up to date with the branch (GitHub's update-branch),
         so the check starts over on the tree a direct landing would put on the branch. A check already
         running on such an update is left to finish: lit restarts a running check once per pushed
-        revision, and a PR that goes green behind the branch is tested again in a batch."""
+        revision, and a PR that goes green behind the branch is tested again in a batch.
+
+        With --direct-drift none only one PR lands directly per tip of the branch, so an update pays
+        only for a PR that could land alone: no batch is in the air, and no other labelled PR is still
+        in the running (open, not a draft, on this branch and repository, not in conflict, not sent back,
+        its required check not failed). The others are left: a batch tests them on the branch anyway."""
         refs = self.refs()
         target = refs.get(self.target)
         if not target:
             return
         sources = pull_many(self.repository, numbers)
-        pending = []
+        pending, running_for = [], 0
         for n, (pr, _) in sources.items():
             head = (pr or {}).get("headRefOid") or ""
             status = pr and trusted_status(self.repository, pr, head, self.context)
@@ -1755,11 +1775,15 @@ class Intake:
                 or pr["baseRefName"] != self.branch
                 or pr["isCrossRepository"] is not False
                 or (pr.get("headRepository") or {}).get("nameWithOwner") != self.repository
-                or head in (refs.get(pin_ref(n)), refs.get(reject_ref(n)))
-                or (status or {}).get("state") in ("SUCCESS", "FAILURE", "ERROR")
+                or head == refs.get(reject_ref(n))
+                or (status or {}).get("state") in ("FAILURE", "ERROR")
             ):
                 continue
-            pending.append((n, head, pr.get("mergeStateStatus") == "DIRTY", (status or {}).get("state") == "PENDING"))
+            dirty = pr.get("mergeStateStatus") == "DIRTY"
+            running_for += not dirty
+            if head == refs.get(pin_ref(n)) or (status or {}).get("state") == "SUCCESS":
+                continue
+            pending.append((n, head, dirty, (status or {}).get("state") == "PENDING"))
         # Keep the same fetch hints as the binary, checking ancestry individually here.
         heads = [head for _, head, dirty, _ in pending if not dirty]
         fetched = False
@@ -1769,6 +1793,12 @@ class Intake:
                 fetched = True
             except (RuntimeError, Ineligible, subprocess.CalledProcessError):
                 pass
+        flight = None
+        if self.exact and running_for == 1 and pending and self.active in refs:
+            tip = self.state(refs[self.active]).get("tip")
+            flight = tip and tip[:12]
+        shared = self.exact and running_for > 1
+        left = []
         for n, head, dirty, running in pending:
             if dirty:
                 print(f"Left #{n} behind {self.branch}: it conflicts with {self.branch}, so GitHub cannot update it.", flush=True)
@@ -1788,6 +1818,9 @@ class Intake:
                     flush=True,
                 )
                 continue
+            if shared or flight:
+                left.append(f"#{n}")
+                continue
             try:
                 github.rest("PUT", f"repos/{self.repository}/pulls/{n}/update-branch", body=dict(expected_head_sha=head))
             except github.GitHubError as error:
@@ -1798,6 +1831,15 @@ class Intake:
                 f"its {self.context} now runs on the tree that would land.",
                 flush=True,
             )
+        if left:
+            named = ", ".join(left)
+            if flight:
+                why = f"batch {flight} is in the air, so it cannot land alone."
+            elif len(left) == 1:
+                why = f"it shares a batch, which tests it on {self.branch}."
+            else:
+                why = f"they share a batch, which tests them on {self.branch}."
+            print(f"Left {named} behind {self.branch}: {why}", flush=True)
 
     def is_update_from(self, head, target):
         """Whether a head is itself an update from the branch: a merge with a parent already on the tip."""
@@ -1964,7 +2006,7 @@ class Intake:
     def advance_parallel(self, refs, parallel, lock, primary_lock, primary_record):
         record = self.state(lock)
         if "members" not in record and not record.get("remaining"):
-            # Up to v0.1.26 a landing could leave its red counts here. The lane is empty.
+            # Up to v0.1.28 a landing could leave its red counts here. The lane is empty.
             self.push([(parallel, lock, "")])
             return True
         if "successor_of" in record and "tip" not in primary_record:

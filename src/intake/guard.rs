@@ -3,7 +3,11 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 /// A pending status older than this (seconds) is stuck, not close.
 const PENDING_FRESH: i64 = 3600;
-/// Seconds between reads of a PR whose merge state GitHub is still working out.
+/// Right after the branch moves, GitHub answers UNKNOWN for open PRs while it recomputes whether
+/// they can merge. Such a PR is read again up to this many times, this many seconds apart.
+const SETTLE_READS: usize = 6;
+const SETTLE_PAUSE: u64 = 5;
+/// The same for the PR of a batch, whose own checks have passed: the seconds between reads.
 const SETTLING: [u64; 3] = [2, 3, 5];
 /// How many pull requests lit asks about at once.
 pub(super) const MANY: usize = 25;
@@ -466,7 +470,7 @@ impl Sources<'_> {
     /// Reads each PR and its ready pin from GitHub now, for a check that must not rest on an
     /// earlier read: admitting a batch and landing a PR on its own.
     pub fn pull_fresh(&self, numbers: &[u64]) -> Result<Pulled> {
-        let sources = self.settled(numbers, "")?;
+        let sources = self.read_many(numbers, "")?;
         let now = super::coordinator::generation();
         // A fresh verification may be the first read after a push. The direct
         // status and the required status should use the same fresh observation.
@@ -484,50 +488,42 @@ impl Sources<'_> {
     }
     /// Read the active batch PR and its latest removal together. Never reuse
     /// this observation across polls or add a timeline lookup to source PRs.
+    /// While GitHub works out whether a batch that passed can merge, it is asked again for a few
+    /// seconds, once per process for one that stays unknown.
     pub fn pull_batch(&self, n: u64) -> Result<Value> {
         const HISTORY: &str = " lastRemoval:timelineItems(last:1,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT]){nodes{__typename}}";
-        self.settled(&[n], HISTORY)?
-            .remove(&n)
-            .map(|(pr, _)| pr)
-            .ok_or_else(|| "Missing batch PR".into())
-    }
-    /// For a few seconds after a push to a PR or to its branch, GitHub answers that the PR's merge
-    /// state is UNKNOWN. A batch cut in those seconds leaves a ready PR behind for a whole round,
-    /// so ask again before believing it: only for a PR that nothing else holds back, and once per
-    /// process for one that stays unknown.
-    fn settled(&self, numbers: &[u64], extra: &'static str) -> Result<Pulled> {
-        let mut sources = self.read_many(numbers, extra)?;
-        let unknown = |sources: &Pulled| {
-            let given_up = self.unsettled.borrow();
-            sources
-                .iter()
-                .filter(|(n, (pr, _))| {
-                    !given_up.contains(n)
-                        && string(pr, "mergeStateStatus") == Some("UNKNOWN")
-                        && string(pr, "state") == Some("OPEN")
-                        && pr.get("isDraft") == Some(&Value::Bool(false))
-                        && pr.get("unresolvedReview") == Some(&Value::Bool(false))
-                        && approved(pr).unwrap_or(false)
-                        && string(pr, "headRefOid")
-                            .and_then(|head| self.trusted(pr, head))
-                            .and_then(|s| string(s, "state"))
-                            == Some("SUCCESS")
-                })
-                .map(|(n, _)| *n)
-                .collect::<Vec<_>>()
+        let read = || -> Result<Value> {
+            self.read_many(&[n], HISTORY)?
+                .remove(&n)
+                .map(|(pr, _)| pr)
+                .ok_or_else(|| "Missing batch PR".into())
         };
+        let mut pr = read()?;
+        if self.unsettled.borrow().contains(&n) {
+            return Ok(pr);
+        }
         for wait in SETTLING {
-            let again = unknown(&sources);
-            if again.is_empty() {
-                return Ok(sources);
+            if !self.unknown(&pr) {
+                return Ok(pr);
             }
             super::coordinator::pause(wait);
-            // All of them: a push or a review can change any while lit waits for one.
-            sources = self.read_many(numbers, extra)?;
+            pr = read()?;
         }
-        let still = unknown(&sources);
-        self.unsettled.borrow_mut().extend(still);
-        Ok(sources)
+        if self.unknown(&pr) {
+            self.unsettled.borrow_mut().insert(n);
+        }
+        Ok(pr)
+    }
+    /// Whether nothing but GitHub's work on its merge state may hold `pr` back: it is open, not a
+    /// draft, and the required status passed on its head.
+    fn unknown(&self, pr: &Value) -> bool {
+        string(pr, "state") == Some("OPEN")
+            && pr.get("isDraft") == Some(&Value::Bool(false))
+            && string(pr, "mergeStateStatus") == Some("UNKNOWN")
+            && string(pr, "headRefOid")
+                .and_then(|head| self.trusted(pr, head))
+                .and_then(|s| string(s, "state"))
+                == Some("SUCCESS")
     }
     fn read_many(&self, numbers: &[u64], extra: &'static str) -> Result<Pulled> {
         let (owner, name) = self.repository.split_once('/').unwrap();
@@ -1302,6 +1298,39 @@ impl Sources<'_> {
                     .is_some_and(|age| (0..PENDING_FRESH).contains(&age)),
         )
     }
+    /// `sources` after reading again those only GitHub's recomputation may hold back: open, not a
+    /// draft, merge state UNKNOWN and the required status passed on the head. A check still running
+    /// is never waited for: a push starts a pass too, and the pushed PR reads UNKNOWN then. What is
+    /// still UNKNOWN after the last read is returned as it is.
+    pub fn settle(&self, sources: Pulled) -> Result<Pulled> {
+        self.settle_with(sources, |numbers| {
+            super::coordinator::pause(SETTLE_PAUSE);
+            self.pull_fresh(numbers)
+        })
+    }
+    fn settle_with(
+        &self,
+        mut sources: Pulled,
+        mut reread: impl FnMut(&[u64]) -> Result<Pulled>,
+    ) -> Result<Pulled> {
+        for _ in 0..SETTLE_READS {
+            let unknown: Vec<u64> = sources
+                .iter()
+                .filter(|(_, (pr, _))| self.unknown(pr))
+                .map(|(n, _)| *n)
+                .collect();
+            if unknown.is_empty() {
+                break;
+            }
+            let named = unknown.iter().map(|n| format!("#{n}")).collect::<Vec<_>>();
+            println!(
+                "GitHub is still working out whether {} can merge; reading them again in {SETTLE_PAUSE}s.",
+                named.join(", ")
+            );
+            sources.extend(reread(&unknown)?);
+        }
+        Ok(sources)
+    }
     pub fn verify(&self, members: &[Member]) -> Result<Value> {
         if members.is_empty() {
             return Err(hold("A batch needs at least one pinned source"));
@@ -1965,6 +1994,55 @@ pub(super) mod tests {
         assert!(src.pull_fresh(&[7]).is_err());
         super::super::coordinator::PUSHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         assert!(src.pull_many(&[7]).is_err());
+    }
+    /// Only an open PR with a passed check is read again while UNKNOWN, a bounded number of times.
+    #[test]
+    fn only_a_passed_unknown_source_is_read_again_and_only_so_often() {
+        let client = Client::unreachable();
+        let src = Sources {
+            repository: "o/r",
+            branch: "main",
+            context: "trusted",
+            checks: &[],
+            unsettled: Default::default(),
+            client: &client,
+            seen: Default::default(),
+        };
+        let head = "a".repeat(40);
+        let one = |state: &str, merge: &str| -> Pulled {
+            [(7, (pr(state, merge, "null", &head), None))]
+                .into_iter()
+                .collect()
+        };
+        // Returns what is left and how often it was read again, `clean_at` being the read that
+        // answers CLEAN.
+        let settle = |sources: Pulled, clean_at: usize| {
+            let mut reads = 0;
+            let left = src
+                .settle_with(sources, |numbers| {
+                    assert_eq!(numbers, [7]);
+                    reads += 1;
+                    Ok(one(
+                        "SUCCESS",
+                        if reads == clean_at {
+                            "CLEAN"
+                        } else {
+                            "UNKNOWN"
+                        },
+                    ))
+                })
+                .unwrap();
+            let why = src.eligibility(&left[&7].0, &head).unwrap();
+            (why, reads)
+        };
+        assert_eq!(settle(one("SUCCESS", "UNKNOWN"), 2), (None, 2));
+        let held = "source review or branch requirements are incomplete (UNKNOWN)";
+        assert_eq!(
+            settle(one("SUCCESS", "UNKNOWN"), 0),
+            (Some(held.into()), SETTLE_READS)
+        );
+        assert_eq!(settle(one("PENDING", "UNKNOWN"), 1), (Some(held.into()), 0));
+        assert_eq!(settle(one("SUCCESS", "CLEAN"), 1), (None, 0));
     }
     /// Only a running required check, with nothing else wrong, counts as close to ready.
     #[test]
