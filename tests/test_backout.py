@@ -131,6 +131,111 @@ class BackoutTests(unittest.TestCase):
         self.assertEqual((code, (self.work / "a.txt").read_text()), (2, "mine\n"))
         self.assertIn("uncommitted", error)
 
+    def test_history_cannot_replace_untracked_ignored_or_nested_files(self):
+        good = self.commit({"local": "old", "ignored": "old", "nested": "old"}, "historical files")
+        for name in ("local", "ignored", "nested"):
+            (self.work / name).unlink()
+        culprit = self.pull(9, {"numbers.txt": "3\n"})
+        (self.work / ".git/info/exclude").write_text("ignored\n")
+        (self.work / "nested").mkdir()
+        files = [self.work / name for name in ("local", "ignored", "nested/data")]
+        for path in files:
+            path.write_bytes(b"local data\x00")
+        code, report, err = self.find(good=good)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(report["culprit"], culprit)
+        self.assertEqual([p.read_bytes() for p in files], [b"local data\x00"] * 3)
+        self.assertEqual(git(self.work, "symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual(git(self.work, "rev-parse", "HEAD"), culprit)
+
+    def test_each_trial_starts_from_only_its_commit(self):
+        culprit = self.pull(1, {"numbers.txt": "3\n"})
+        (self.work / "private").write_text("caller only")
+        code, report, err = self.find(test=(
+            'test "$(git rev-parse HEAD)" = "$LIT_COMMIT" && test -z "$(git remote)" '
+            '&& test ! -e private && test ! -e prior || exit 127; '
+            'pwd >> "$SEEN"; touch prior; test "$(cat numbers.txt)" = 2'))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(report["culprit"], culprit)
+        paths = self.seen.read_text().splitlines()
+        self.assertEqual(len(set(paths)), 4)
+        self.assertFalse(any(Path(p).exists() for p in paths))
+        self.assertFalse((self.work / "prior").exists())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX signal reporting")
+    def test_an_interrupted_trial_leaves_the_callers_branch_and_index_alone(self):
+        self.pull(1, {"numbers.txt": "3\n"})
+        index = self.work / ".git/index"
+        before = index.read_bytes()
+        # Simulate a test runner modifying tracked files before it stops.
+        run = lit(self.work, {"SEEN": str(self.seen)}, "backout", "find", "--good", self.good,
+                  "--bad", "main", "--test", 'pwd > "$SEEN"; echo changed > numbers.txt; git add numbers.txt; kill -TERM $$')
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("killed", run.stderr)
+        self.assertEqual(git(self.work, "symbolic-ref", "HEAD"), "refs/heads/main")
+        self.assertEqual((self.work / "numbers.txt").read_text(), "3\n")
+        self.assertEqual(index.read_bytes(), before)
+        self.assertFalse(Path(self.seen.read_text().strip()).exists())
+
+    def test_nested_workdir_in_a_linked_checkout_preserves_detached_head(self):
+        (self.work / "pkg").mkdir()
+        good = self.commit({"pkg/value": "2\n"}, "subproject")
+        bad = self.pull(1, {"pkg/value": "3\n"})
+        linked = self.root / "linked tree"
+        git(self.work, "worktree", "add", "--quiet", "--detach", str(linked), good)
+        run = lit(self.root, {}, "backout", "find", "--workdir", str(linked / "pkg"), "--good", good,
+                  "--bad", bad, "--test", 'test "$(cat value)" = 2')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["culprit"], bad)
+        self.assertEqual(git(linked, "rev-parse", "HEAD"), good)
+        self.assertEqual(git(linked, "branch", "--show-current"), "")
+
+    def test_a_missing_subproject_is_an_error_not_a_failing_test(self):
+        (self.work / "pkg").mkdir()
+        bad = self.pull(1, {"pkg/value": "3\n"})
+        run = lit(self.root, {}, "backout", "find", "--workdir", str(self.work / "pkg"),
+                  "--good", self.good, "--bad", bad, "--test", "exit 1")
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual((self.work / "pkg/value").read_text(), "3\n")
+        self.assertEqual(git(self.work, "branch", "--show-current"), "main")
+
+    @unittest.skipUnless(os.name == "posix", "requires symlinks in the checkout")
+    def test_a_historical_symlink_does_not_redirect_the_test_directory(self):
+        target = self.root / "elsewhere"
+        target.mkdir()
+        (self.work / "pkg").symlink_to(target, target_is_directory=True)
+        good = self.commit({}, "earlier layout")
+        (self.work / "pkg").unlink()
+        (self.work / "pkg").mkdir()
+        bad = self.pull(1, {"pkg/value": "3\n"})
+        run = lit(self.root, {"SEEN": str(self.seen)}, "backout", "find", "--workdir", str(self.work / "pkg"),
+                  "--good", good, "--bad", bad, "--test", 'pwd >> "$SEEN"; exit 1')
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("redirected", run.stderr)
+        self.assertEqual(len(self.seen.read_text().splitlines()), 2)
+        self.assertNotIn(str(target), self.seen.read_text())
+
+    def test_staged_work_stays_staged_and_the_command_does_not_run(self):
+        self.pull(1, {"a.txt": "new\n"})
+        (self.work / "a.txt").write_text("staged\n")
+        git(self.work, "add", "a.txt")
+        code, _, err = self.find()
+        self.assertEqual(code, 2)
+        self.assertIn("uncommitted", err)
+        self.assertEqual(git(self.work, "show", ":a.txt"), "staged")
+        self.assertEqual(self.seen.read_text(), "")
+
+    def test_git_environment_cannot_redirect_the_trial_checkout(self):
+        bad = self.pull(1, {"numbers.txt": "3\n"})
+        for name, path in (("GIT_WORK_TREE", self.work), ("GIT_DIR", self.work / ".git"),
+                           ("GIT_INDEX_FILE", self.work / ".git/index")):
+            with self.subTest(name=name):
+                proc = lit(self.work, {name: str(path)}, "backout", "find", "--good", self.good,
+                           "--bad", bad, "--test", "exit 0")
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(name, proc.stderr)
+        self.assertEqual(git(self.work, "branch", "--show-current"), "main")
+
     def test_open_pushes_the_reversal_of_that_change_alone_and_asks_for_a_review_like_any_other(self):
         culprit = self.pull(1, {"numbers.txt": "3\n", "new.txt": "x\n"})
         self.assertEqual(self.find()[0], 0)
