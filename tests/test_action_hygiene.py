@@ -203,6 +203,8 @@ esac
         names = [line.split()[1] for line in (self.root / "actions/lib/v0.1.28.sha256").read_text().splitlines()]
         sums = self.tools / "sums"
         sums.write_text("".join(f"{digest}  {name}\n" for name in names))
+        if AS_ROOT:
+            os.chown(sums, RUNNER_UID, RUNNER_UID)
         good = hashlib.sha256(sums.read_bytes()).hexdigest()
         for version, checksums, said in [
             ("v9.9.9", good, "fixture intake"),
