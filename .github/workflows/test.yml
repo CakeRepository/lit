@@ -68,6 +68,7 @@ jobs:
       - run: rustup toolchain install "$RUST_VERSION" --profile minimal && rustup default "$RUST_VERSION"
       - run: cargo build --locked
       - run: LIT_BIN="$PWD/target/debug/lit" python3 -B -m unittest discover -s tests -p test_init.py -v
+      - run: LIT_BIN="$PWD/target/debug/lit" python3 -B -m unittest discover -s tests -p test_backout.py -v
       - run: LIT_BIN="$PWD/target/debug/lit" python3 -B tests/test_landing_days.py
   binary-other-os:
     # The binary's own tests on macOS and Windows, where it ships too.

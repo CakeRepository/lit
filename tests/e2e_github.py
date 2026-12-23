@@ -46,6 +46,8 @@ class FakeGitHub:
         self.calls = []
         self.graphql = None
         self.drafts = {}
+        self.labels = {}  # number -> labels added
+        self.comments = []  # (number, body)
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,6 +61,15 @@ class FakeGitHub:
                     row["html_url"] = f"https://github.com/{fake.repository}/pull/100"
                     fake.drafts[row["head"]] = row
                     self._send(201, row)
+                    return
+                parts = self.path.removeprefix(f"/repos/{fake.repository}/issues/").split("/")
+                if len(parts) == 2 and parts[1] in ("labels", "comments"):
+                    row = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                    if parts[1] == "labels":
+                        fake.labels.setdefault(int(parts[0]), []).extend(row["labels"])
+                    else:
+                        fake.comments.append((int(parts[0]), row["body"]))
+                    self._send(201, {})
                     return
                 if self.path == "/graphql" and fake.graphql:
                     request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
