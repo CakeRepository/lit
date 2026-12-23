@@ -361,6 +361,12 @@ lit select units.json --workdir . --discover 'web/*.test.*' --strip web/ \
 
 With `--each`, every unit runs as its own command under its own trace, one after another. Alternatively, `--pattern REGEX --test COMMAND` traces one command and starts a unit at each process whose argument list matches the pattern, so any runner that starts one process per file works unchanged. A unit runs when it failed when recorded, when any input it read differs, or when a file matched by `--discover` has no footprint. Files that an earlier unit of the same recording wrote, such as bytecode or transpiler caches, are listed as shared state and are not treated as inputs. Running a selected subset still breaks any test that depends on what another file did first.
 
+### When the same test fails in several jobs
+
+Give `lit blame` all the failing jobs' receipts for the same combined tree. Two jobs can run the same test file against different inputs. If one execution could see only change A and another could see only change B, lit names both changes. A failure explained by neither change still calls for a check on the base. Intake uses the same evidence and falls back to splitting the batch when a failure is unexplained.
+
+Receipt order and repeated copies do not affect the decision. In the `--out` report, `suspects` lists all changes visible to each test. When executions of a test have different sets of suspects, `observations` also shows those sets separately, including an empty list for an unexplained failure. The receipt format and the names used for reruns stay the same.
+
 ### Changing the unit command
 
 `cached-units` checks the checkout-relative `--cwd` and the argument list that `--each` expands to for each file. Changing the executable, a test selector, an argument boundary or the working directory invalidates a previous pass even when the job name and source files stay the same. Shell quoting that produces identical arguments keeps the record eligible. An `invocation` miss reports no argument values. The same comparison applies to every `--proof-store`.

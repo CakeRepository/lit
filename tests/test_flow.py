@@ -1,6 +1,7 @@
+import itertools
 import unittest
 
-from concurrent_merge.blame import suspects, verdict
+from concurrent_merge.blame import group_failures, suspects, verdict
 from concurrent_merge.flow import Change, simulate
 
 
@@ -40,6 +41,18 @@ class BlameTests(unittest.TestCase):
     def test_an_incomplete_trace_suspects_every_change(self):
         failed = {"t": dict(tracked=[], incomplete=["used io_uring"])}
         self.assertEqual(suspects(failed, {"1": {"x"}, "2": {"y"}})["t"], ["1", "2"])
+
+    def test_reusing_a_name_preserves_the_decision_for_every_three_trace_combination(self):
+        changes = {c: {c} for c in "abc"}
+        reads = [dict(tracked=[c for i, c in enumerate(changes) if mask & (1 << i)]) for mask in range(8)]
+        for rows in itertools.product(reads, repeat=3):
+            separate = verdict({str(i): row for i, row in enumerate(rows)}, changes)
+            together = group_failures({"same": row} for row in rows)
+            result = verdict(together, changes)
+            for field in ("action", "eject", "bisect", "keep"):
+                self.assertEqual(result[field], separate[field], rows)
+            replay = group_failures({"same": row} for row in (*reversed(rows), rows[0]))
+            self.assertEqual(result, verdict(replay, changes), rows)
 
 
 class FlowTests(unittest.TestCase):

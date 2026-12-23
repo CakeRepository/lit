@@ -153,9 +153,9 @@ pub(super) fn decided(m: &[Member], pending: &[Value]) -> Result<usize> {
     }
     Ok(m.iter().filter(|(n, _)| !waiting.contains(n)).count())
 }
-fn receipts(client: &Client, repository: &str, run: &str) -> Result<Map> {
+fn receipts(client: &Client, repository: &str, run: &str) -> Result<Vec<(String, Value)>> {
     let endpoint = format!("repos/{repository}/actions/runs/{run}/artifacts");
-    let mut records = BTreeMap::new();
+    let mut records = Vec::new();
     for page in 1.. {
         let response = client.get(&format!("{endpoint}?per_page=100&page={page}"))?;
         let artifacts = response.field("artifacts")?.array()?;
@@ -190,10 +190,10 @@ fn receipts(client: &Client, repository: &str, run: &str) -> Result<Map> {
                 if raw.len() as u64 != size {
                     return Err("Incomplete artifact member".into());
                 }
-                if let Ok(row) = crate::json_paths::parse(&raw) {
-                    if row.get("job").is_some() {
-                        if let Some(Value::Object(failed)) = row.get("failed_reads") {
-                            records.insert((name.to_owned(), path), failed.clone());
+                if let Ok(Value::Object(mut row)) = crate::json_paths::parse(&raw) {
+                    if row.contains_key("job") {
+                        if let Some(Value::Object(failed)) = row.remove("failed_reads") {
+                            records.extend(failed);
                         }
                     }
                 }
@@ -203,7 +203,7 @@ fn receipts(client: &Client, repository: &str, run: &str) -> Result<Map> {
             break;
         }
     }
-    Ok(records.into_values().flatten().collect())
+    Ok(records)
 }
 /// Ids of the completed runs of batch `n`'s newest merge group, oldest first. A batch that
 /// fails in the merge queue keeps its fast PR status, and the run behind that status never
@@ -315,11 +315,11 @@ impl Intake<'_> {
                 runs.push(id.to_owned());
             }
         }
-        let mut failed = Map::new();
+        let mut failed = Vec::new();
         for id in &runs {
             failed.extend(receipts(self.src.client, self.src.repository, id).unwrap_or_default());
         }
-        failed
+        crate::reports::group_failures(failed)
     }
 }
 #[cfg(test)]
