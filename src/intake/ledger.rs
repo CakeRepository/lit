@@ -213,18 +213,20 @@ impl Intake<'_> {
         let record = json::parse(&self.repo.text(&["show", "-s", "--format=%B", lock], None)?)?;
         if let Some(tip) = string(&record, "tip") {
             let base = record.field("base")?.string()?;
-            if !self
+            // A tick inspects both lanes for withdrawn pins, then advances both.
+            // Reuse only the graph walk. Each lock still has to match its manifest.
+            if let Some(i) = self
                 .verified
-                .as_ref()
-                .is_some_and(|(b, t, _)| b == base && t == tip)
+                .iter()
+                .position(|(b, t, _)| b == base && t == tip)
             {
-                self.verified = Some((
-                    base.into(),
-                    tip.into(),
-                    manifest(&self.repo, &batch_name(base, tip), tip, base)?,
-                ));
+                self.verified.swap(0, i);
+            } else {
+                let graph = manifest(&self.repo, &batch_name(base, tip), tip, base)?;
+                self.verified.truncate(1);
+                self.verified.insert(0, (base.into(), tip.into(), graph));
             }
-            if self.verified.as_ref().unwrap().2 != members(record.field("members")?)? {
+            if self.verified[0].2 != members(record.field("members")?)? {
                 return Err(hold(
                     "Stored source list disagrees with the batch commit graph",
                 ));

@@ -101,6 +101,31 @@ class PlanLineTests(unittest.TestCase):
         quiet = said(lambda: api(stack_depth=1, flight_board=False).in_flight(refs, self.record, successor))
         self.assertEqual(len(quiet), 1)
 
+    def test_an_independent_flight_occupies_the_other_lane_even_with_stacking_off(self):
+        refs = {**self.refs, "refs/heads/lit/ready/5": "5" * 40, "refs/heads/lit/parallel/main": "lock"}
+        peer = dict(tip="d" * 40, members=[[5, "5" * 40]])
+        for mode in (0, 1, "auto", "plan"):
+            intake = api(stack_depth=mode)
+            lines = said(lambda: intake.in_flight(refs, self.record, parallel=peer))
+            self.assertIn("1 ready PR waits for it (#4); flight dddddddddddd is checking #5 in parallel.", lines[0])
+            self.assertEqual(lines[1], "Flight board [main] | flight dddddddddddd | #5 in parallel")
+            self.assertTrue(lines[2].endswith("| 1 at the gate"))
+            self.assertEqual(said(lambda: intake.plan_stack(refs, self.record, 77)), [])
+        quiet = said(lambda: api(flight_board=False).in_flight(refs, self.record, parallel=peer))
+        self.assertEqual(quiet, [lines[0]])
+        previous = dict(peer, successor_of=dict(number=77, headRefOid="c" * 40))
+        resumed = said(lambda: api().in_flight(refs, self.record, parallel=previous))
+        self.assertIn("1 ready PR waits for it (#4); flight dddddddddddd is stacked behind it", resumed[0])
+        self.assertTrue(resumed[2].endswith("| 1 at the gate"))
+
+    def test_an_unreadable_parallel_lane_has_no_speculative_count_or_stack(self):
+        refs = {**self.refs, "refs/heads/lit/parallel/main": "bad"}
+        intake = api(stack_depth="plan")
+        lines = said(lambda: intake.in_flight(refs, self.record))
+        self.assertIn("ready count unavailable", lines[0])
+        self.assertNotIn("at the gate", "".join(lines))
+        self.assertNotIn("would stack", "".join(lines))
+
     def test_only_a_stacked_successor_counts_as_one_not_an_isolated_sibling(self):
         intake = api(stack_depth=1)
         sibling = dict(tip="d" * 40, members=[[5, "x"]])
