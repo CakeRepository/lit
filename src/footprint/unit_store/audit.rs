@@ -29,15 +29,19 @@ impl Audits {
             if !seen.insert(name) {
                 continue;
             }
-            if !decisions[name].reuse() {
+            // Remote units still occupy their original audit positions.
+            let Some(decision) = decisions.get(name) else {
+                rng.sample();
+                continue;
+            };
+            if !decision.reuse() {
                 // A peer recording a new hit cannot shift later audit draws.
-                if config.shards > 1 {
+                if config.shards > 1 || config.partition.is_some() {
                     rng.sample();
                 }
                 continue;
             }
             let mut rate = config.audit_rate;
-            let decision = &decisions[name];
             if decision.proof.is_some()
                 && config.audit_book.is_some()
                 && !decision.signers.is_empty()

@@ -532,6 +532,23 @@ Each `cached-units` receipt estimates the work behind all `predicted_reusable` u
 
 Repeated runs with the same assignment inputs keep the original split, even when durations change. A new commit gets a new plan. A damaged plan stops the run. Keep plans in place while workers are active. To recover or rebalance, start all workers together with a fresh store or clear the job's `shards/` directory while idle. Single-worker runs and `--mode plan` do not publish assignments.
 
+#### Splitting a suite across independent stores
+
+Two machines can both run a valid local plan and jointly miss a test. For example, if the first machine falls back to a plain runner while the second balances work by its own cached times, each can assign the same test to the other.
+
+For `shadow` or `enforce`, give every machine the same complete unit list and a fixed JSON assignment. Generate the assignment from the same inputs and algorithm as the fallback runner, before consulting any local records. For example, with `a.sh`, `b.sh`, `c.sh` in `suite.txt` (one per line), `groups.json` could contain `[["c.sh"], ["a.sh", "b.sh"]]`.
+
+```sh
+# Run both workers on each machine. They share a local store.
+lit cached-units --store "$store" --job suite --mode enforce --each 'sh {}' \
+  --units-file suite.txt --partition-file groups.json --partition "$machine/2" \
+  --shard "$worker/2" --receipt "$out/$machine-$worker.json"
+```
+
+`--partition I/N` checks that there are N lists and each distinct unit appears exactly once. Only list I reaches the local planner. `--shard` balances work within that list and pins refer to its first worker. Audit draws keep their positions in the sorted full suite, including misses and units owned elsewhere. A host with no units can have an empty list. A batch command must include `{}`.
+
+A local receipt reports `units` for this machine, `population` for the suite, `partition` and the assignment digest `partition_plan`. A valid file on each machine alone cannot establish agreement. Supply one immutable assignment, require every machine to succeed, and use its exact list for any fallback. When collecting receipts, compare the assignment digests and check every partition separately with its local unit list. `check-shards` verifies one shared-store group at a time.
+
 #### Checking one attempt across workers
 
 Two attempts can share an assignment even if different workers fail each time. Collecting just the successful receipt from each attempt can give the right total while neither attempt passed. To catch this, have the coordinator choose a fresh public `--shard-run` ID **before** launching the workers. Give every worker that ID and use a new one on every retry. Keep the expected commit, complete unit list, pin list and receipts outside the test commands' write access.

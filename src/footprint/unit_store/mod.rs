@@ -66,6 +66,7 @@ struct Settings {
     shard: usize,
     shards: usize,
     shard_run: Option<String>,
+    partition: Option<shards::Partition>,
     pinned: BTreeSet<String>,
     affected_by: Option<String>,
 }
@@ -88,15 +89,29 @@ impl Settings {
         if !template.iter().any(|s| s.contains("{}")) {
             return Err("The unit command needs {} where the unit name goes".into());
         }
-        let (i, n) = a
-            .optional("--shard")
-            .unwrap_or("1/1")
-            .split_once('/')
-            .and_then(|(i, n)| Some((i.parse::<i64>().ok()?, n.parse::<i64>().ok()?)))
-            .ok_or_else(|| err("argument --shard: use I/N, for example 2/4".into()))?;
-        if i < 1 || i > n {
-            return Err(err("argument --shard: I must be between 1 and N".into()));
-        }
+        let spec = |flag: &str, value: &str| -> Result<(usize, usize)> {
+            let (i, n) = value
+                .split_once('/')
+                .and_then(|(i, n)| Some((i.parse::<i64>().ok()?, n.parse::<i64>().ok()?)))
+                .ok_or_else(|| err(format!("argument {flag}: use I/N, for example 2/4")))?;
+            if i < 1 || i > n {
+                return Err(err(format!("argument {flag}: I must be between 1 and N")));
+            }
+            Ok((i as usize, n as usize))
+        };
+        let (i, n) = spec("--shard", a.optional("--shard").unwrap_or("1/1"))?;
+        let partition = match (a.optional("--partition"), a.optional("--partition-file")) {
+            (None, None) => None,
+            (Some(value), Some(file)) => {
+                let (index, count) = spec("--partition", value)?;
+                Some(shards::Partition {
+                    index,
+                    count,
+                    file: file.into(),
+                })
+            }
+            _ => return Err("Give --partition and --partition-file together".into()),
+        };
         let mut ignore = Vec::new();
         if !a.has("--strict-env") {
             ignore.extend(RUN_ENV.iter().map(|s| (*s).into()));
@@ -108,14 +123,18 @@ impl Settings {
             .map(|s| trace_cli::template(&marked(s)))
             .transpose()?;
         let mode = a.optional("--mode").unwrap_or("shadow");
+        if partition.is_some() && !matches!(mode, "shadow" | "enforce") {
+            return Err("Partitions require shadow or enforce mode".into());
+        }
         if let Some(run) = a.optional("--shard-run") {
             shards::validate_run(run, mode)?;
-            if batch
+        }
+        if (a.has("--shard-run") || partition.is_some())
+            && batch
                 .as_ref()
                 .is_some_and(|parts| !parts.iter().any(|p| p.contains("{}")))
-            {
-                return Err("A shard run needs {} in the batch command".into());
-            }
+        {
+            return Err("A shard run needs {} in the batch command".into());
         }
         if !matches!(mode, "shadow" | "enforce" | "plan") {
             return Err(err(format!("argument --mode: invalid choice: '{mode}' (choose from 'shadow', 'enforce', 'plan')")));
@@ -172,8 +191,9 @@ impl Settings {
             network: a.has("--allow-network"),
             names_mode: listings == "names",
             audit_rate: cache::parse_audit_rate(rate).map_err(err)?,
-            shard: (i - 1) as usize,
-            shards: n as usize,
+            shard: i - 1,
+            shards: n,
+            partition,
             shard_run: a.optional("--shard-run").map(str::to_owned),
             affected_by: affected_by.map(str::to_owned),
             pinned: a
@@ -407,10 +427,16 @@ fn execute(config: &Settings) -> Result<Value> {
     digests::load(&db);
     let mut work = Workspace::new(&repo, "HEAD", Some(&config.root))?;
     let mut units = config.units(&work);
-    if config.shards > 1 || config.shard_run.is_some() {
+    if config.shards > 1 || config.shard_run.is_some() || config.partition.is_some() {
         units = sort_names(units);
         units.dedup();
     }
+    let (population, partition_plan) = if let Some(partition) = &config.partition {
+        let (mine, digest) = partition.select(&units)?;
+        (Some(std::mem::replace(&mut units, mine)), Some(digest))
+    } else {
+        (None, None)
+    };
     let epochs = units
         .iter()
         .map(|n| Ok((n.clone(), crate::store::unit_generation(&dir, n)?)))
@@ -456,7 +482,12 @@ fn execute(config: &Settings) -> Result<Value> {
             *decision = plan::Decision::miss("disproved");
         }
     }
-    let mut audits = audit::Audits::new(config, &units, &decisions, &work.commit)?;
+    let mut audits = audit::Audits::new(
+        config,
+        population.as_deref().unwrap_or(&units),
+        &decisions,
+        &work.commit,
+    )?;
     let to_run = match config.mode.as_str() {
         "shadow" => units.clone(),
         "plan" => Vec::new(),
@@ -554,6 +585,7 @@ fn execute(config: &Settings) -> Result<Value> {
     // sample or one worker's traces cannot stand in for the suite.
     let measured = config.mode == "shadow"
         && config.shards == 1
+        && config.partition.is_none()
         && predicted.iter().all(|n| {
             matches!(
                 ran.get(*n).and_then(|u| u.get("seconds")),
@@ -639,6 +671,16 @@ fn execute(config: &Settings) -> Result<Value> {
         fields.insert("shard_plan".into(), Value::String(digest.clone()));
         fields.insert("shard_reused".into(), (skipped.len() as u64).into());
     }
+    if let (Some(group), Some(digest), Some(all), Value::Object(fields)) =
+        (&config.partition, partition_plan, population, &mut row)
+    {
+        fields.insert(
+            "partition".into(),
+            Value::String(format!("{}/{}", group.index, group.count)),
+        );
+        fields.insert("partition_plan".into(), Value::String(digest));
+        fields.insert("population".into(), (all.len() as u64).into());
+    }
     cache::append(&dir.join("ledger.jsonl"), &row)?;
     digests::flush(&db)?;
     let Value::Object(mut result) = row else {
@@ -707,6 +749,8 @@ fn run(argv: &[String]) -> Result<i32> {
             "--receipt",
             "--list",
             "--shard",
+            "--partition",
+            "--partition-file",
             "--shard-run",
             "--pin-file",
             "--symbols",

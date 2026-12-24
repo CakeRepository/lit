@@ -538,6 +538,8 @@ def run_cached_units(args):
         ]
     elif not args.discover:
         raise ValueError("Give --units-file or --discover")
+    if (args.partition is None) != (args.partition_file is None):
+        raise ValueError("Give --partition and --partition-file together")
     result = cached_units(
         args.workdir or Path.cwd(),
         args.job,
@@ -556,6 +558,8 @@ def run_cached_units(args):
         shard=args.shard[0] - 1,
         shards=args.shard[1],
         shard_run=args.shard_run,
+        partition=args.partition,
+        partition_groups=json.loads(args.partition_file.read_text(encoding="utf8")) if args.partition_file else None,
         pinned=[
             line.strip()
             for line in (args.pin_file.read_text(encoding="utf8").splitlines() if args.pin_file else [])
@@ -1001,6 +1005,14 @@ def main():
         default=(1, 1),
         metavar="I/N",
         help="Run only shard I of N of the files that must run, balanced by recorded seconds",
+    )
+    store_units.add_argument(
+        "--partition", type=shard_spec, metavar="I/N",
+        help="Plan partition I of N before dividing it among local shards",
+    )
+    store_units.add_argument(
+        "--partition-file", type=Path, metavar="FILE",
+        help="JSON array of unit lists covering the whole suite exactly once",
     )
     store_units.add_argument(
         "--shard-run", metavar="ID",

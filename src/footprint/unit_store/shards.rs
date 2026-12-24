@@ -7,6 +7,34 @@ fn digest(value: Value) -> String {
     crate::sha256::hex(paths::sorted(&value, false).as_bytes())
 }
 
+pub(super) struct Partition {
+    pub index: usize,
+    pub count: usize,
+    pub file: PathBuf,
+}
+
+impl Partition {
+    pub fn select(&self, population: &[String]) -> Result<(Vec<String>, String)> {
+        let plan = paths::read(&self.file)?;
+        let groups = plan.array()?;
+        if groups.len() != self.count {
+            return Err("Expected one unit list per partition".into());
+        }
+        let mut names = Vec::new();
+        for group in groups {
+            names.extend(strings(group)?.into_iter().map(str::to_owned));
+        }
+        if sort_names(names) != population {
+            return Err("Partitions must cover every unit exactly once".into());
+        }
+        let mine = strings(&groups[self.index - 1])?
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Ok((sort_names(mine), digest(plan)))
+    }
+}
+
 pub(super) fn validate_run(id: &str, mode: &str) -> Result<()> {
     if id.len() > 128
         || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)

@@ -64,6 +64,16 @@ class UnitStoreTests(unittest.TestCase):
         )
         return result, sorted(self.marker.read_text().split())
 
+    def test_partition_uses_the_global_position_even_after_a_remote_miss(self):
+        self.run_units()
+        a, b = "tests/test_a.py", "tests/test_b.py"
+        self.commit({"src/a.py": "ok again\n"})
+        draws = iter([0.9, 0.05])
+        result, ran = self.run_units(mode="enforce", partition=(2, 2), partition_groups=[[a], [b]],
+                                     audit_rate=0.1, rng=draws.__next__)
+        self.assertEqual((result["predicted_reusable"], result["audited"], ran), (1, 1, ["b"]))
+        self.assertEqual(list(draws), [])
+
     def test_shadow_runs_everything_and_scores_each_skip(self):
         first, ran = self.run_units()
         self.assertEqual((first["predicted_reusable"], ran), (0, ["a", "b"]))

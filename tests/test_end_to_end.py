@@ -1256,6 +1256,81 @@ class FootprintRecordingCLI(unittest.TestCase):
                 measured += json.loads(path.read_text())["units"][name]["seconds"]
             self.assertEqual(shadow["seconds_predicted_reusable"], round(measured, 1))
 
+    def test_independent_stores_keep_one_owner_and_the_original_audit_draws(self):
+        from concurrent_merge.shards import machine_units
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            names = [f"{i:02}.test" for i in range(12)]
+            groups = [names[1::2][::-1], names[::2], []]
+            (root / "groups").write_text(json.dumps(groups))
+            for name in names:
+                (work / name).write_text("exit 0\n")
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "independent stores")
+
+            def run(store, worker, *args, mode="enforce"):
+                result = lit(root, {}, "cached-units", "--store", store, "--job", "tests",
+                             "--workdir", "work", "--each", "sh {}", "--discover", "*.test",
+                             "--mode", mode, "--audit-rate", "0.5", "--shard-run", "example",
+                             "--shard", worker, "--receipt", "receipt", "--log", "output", *args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return json.loads((root / "receipt").read_text())
+
+            run("warm", "1/1", mode="shadow")
+            # A miss must occupy its original draw, even on a single-worker host.
+            (work / names[1]).write_text("echo changed\n")
+            git(work, "commit", "-qam", "one updated unit")
+            for store in ("global", "left", "right"):
+                shutil.copytree(root / "warm", root / store)
+            baseline = [run("global", f"{i}/2") for i in (1, 2)]
+            expected = sorted(n for row in baseline for n in row["shard_executed"])
+            self.assertIn(names[1], expected)
+            self.assertEqual(baseline[0]["predicted_reusable"], len(names) - 1)
+            executed = []
+            for i, (store, workers) in enumerate([("left", 1), ("right", 3), ("empty", 1)], 1):
+                part = f"{i}/3"
+                rows = [run(store, f"{k}/{workers}", "--partition", part, "--partition-file", "groups")
+                        for k in range(1, workers + 1)]
+                owned, digest = machine_units(names, groups, (i, 3))
+                accounted = []
+                for row in rows:
+                    self.assertEqual((row["population"], row["units"]), (len(names), len(owned)))
+                    self.assertEqual((row["partition"], row["partition_plan"]), (part, digest))
+                    executed.extend(row["shard_executed"])
+                    accounted.extend(row["shard_executed"] + row["shard_skipped"])
+                self.assertEqual(sorted(accounted), owned)
+            self.assertEqual(sorted(executed), expected)
+            # A cold replacement may run more, but can never take a peer's unit.
+            cold = run("cold", "1/1", "--partition", "2/3", "--partition-file", "groups")
+            self.assertEqual(cold["shard_executed"], sorted(groups[1]))
+
+    def test_invalid_partition_stops_before_any_unit_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "work")
+            work = root / "work"
+            for name in ("a.test", "b.test"):
+                (work / name).write_text("touch ran\n")
+            git(work, "add", ".")
+            git(work, "commit", "-qm", "two units")
+            a, b = ["a.test"], ["b.test"]
+            select = ["--partition", "1/2", "--partition-file", "groups"]
+            for groups, options in [
+                ([a, a], select), ([a, []], select), ([a, b + a], select), ([a, ["x"]], select),
+                ([a, b, []], select), ([a, 3], select), (None, select),
+                ([a, b], select[:2]), ([a, b], select[2:]), ([a, b], select + ["--mode", "plan"]),
+                ([a, b], select + ["--batch", "true"]), ([a, b], ["--partition", "3/2", *select[2:]]),
+            ]:
+                with self.subTest(groups=groups, options=options):
+                    (root / "groups").write_text(json.dumps(groups))
+                    result = lit(root, {}, "cached-units", "--store", "store", "--job", "tests",
+                                 "--workdir", "work", "--each", "sh {}", "--discover", "*.test",
+                                 "--receipt", "receipt", *options)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((work / "ran").exists() or (root / "receipt").exists())
+
     def test_check_shards_requires_a_retry_after_batch_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
