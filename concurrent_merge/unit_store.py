@@ -25,7 +25,7 @@ import time
 from .cache import validate_audit_rate
 from .engine import Repo, write_json
 from .proof_index import Index, generation, invalidate, unit_path
-from .shards import allocation, shard_of, validate_run
+from .shards import allocation, machine_units, shard_of, validate_run
 from . import footprint, line_coverage
 from . import symbols as symbol_tables
 from .footprint import (
@@ -356,9 +356,15 @@ def cached_units(
     audit_book=None,
     host=True,
     shard_run=None,
+    partition=None,
+    partition_groups=None,
     affected_by=None,
 ):
-    """affected_by: a commit, in plan mode. Also name the units that the changes
+    """partition: optional one-based (index, count) selecting a group from
+    partition_groups, a list of unit lists covering the full suite once.
+    Workers sharing one store use shard and shards inside that group.
+
+    affected_by: a commit, in plan mode. Also name the units that the changes
     from it to HEAD could affect, whatever else differs from their records: the
     files those changes touch and a record read (a function the unit ran, where
     the record knows that), and every unit without a usable record. A pull
@@ -404,8 +410,13 @@ def cached_units(
         raise ValueError("mode is shadow, enforce or plan")
     if affected_by is not None and mode != "plan":
         raise ValueError("Only plan names the units that a change affects")
+    if (partition is None) != (partition_groups is None):
+        raise ValueError("Give --partition and --partition-file together")
+    if partition is not None and mode not in ("shadow", "enforce"):
+        raise ValueError("Partitions require shadow or enforce mode")
     if shard_run is not None:
         validate_run(shard_run, mode)
+    if shard_run is not None or partition is not None:
         if batch and not any("{}" in part for part in batch):
             raise ValueError("A shard run needs {} in the batch command")
     if not any("{}" in part for part in template):
@@ -426,8 +437,11 @@ def cached_units(
     entries = workspace(repo, commit, workdir)
     if names is None:
         names = discover_units(entries, discover or [], strip)
-    if shards > 1 or shard_run is not None:
+    if shards > 1 or shard_run is not None or partition is not None:
         names = sorted(set(names))
+    population = names
+    if partition is not None:
+        names, partition_plan = machine_units(population, partition_groups, partition)
     env = dict(os.environ)
     since = None
     if affected_by is not None:
@@ -477,11 +491,13 @@ def cached_units(
 
     # A new hit on an earlier unit must not shift another worker's audit draw.
     audited = set()
-    for n, decision in decisions.items():
-        if decision["reuse"]:
+    # Keep every unit's original draw across independent stores, even when
+    # there is just one local worker. Never plan or trace another group's units.
+    for n in (population if partition is not None else decisions):
+        if n in decisions and decisions[n]["reuse"]:
             if rng() < rate(n):
                 audited.add(n)
-        elif shards > 1:
+        elif shards > 1 or partition is not None:
             rng()
     if mode == "shadow":
         to_run = list(names)
@@ -561,7 +577,7 @@ def cached_units(
     predicted = [n for n in names if decisions[n]["reuse"]]
     # Only an unsharded shadow run measures the whole prediction. An audit
     # sample or one worker's traces cannot stand in for the suite.
-    measured = mode == "shadow" and shards == 1 and all(
+    measured = mode == "shadow" and shards == 1 and partition is None and all(
         ran.get(n, {}).get("seconds") is not None for n in predicted
     )
     row = dict(
@@ -619,6 +635,9 @@ def cached_units(
         for n, u in sorted(ran.items())
         if u["exit_code"] == 0 and u["incomplete"]
     }
+    if partition is not None:
+        row.update(partition=f"{partition[0]}/{partition[1]}", partition_plan=partition_plan,
+                   population=len(population))
     if shard_plan is not None:
         row["shard_plan"] = shard_plan
         row["shard_reused"] = len(skipped)

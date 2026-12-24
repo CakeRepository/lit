@@ -14,6 +14,7 @@ usage: concurrent-merge cached-units [-h] --store STORE --job JOB
                                      [--ignore-env PATTERN] [--strict-env]
                                      [--log LOG] [--receipt RECEIPT]
                                      [--list LIST] [--shard I/N]
+                                     [--partition I/N] [--partition-file FILE]
                                      [--shard-run ID] [--pin-file PIN_FILE]
                                      [--symbols PATTERN] [--scratch DIR]
 
@@ -53,6 +54,11 @@ options:
   --list LIST           Write the files that had to run here
   --shard I/N           Run only shard I of N of the files that must run,
                         balanced by recorded seconds
+  --partition I/N       Plan partition I of N before dividing it among local
+                        shards
+  --partition-file FILE
+                        JSON array of unit lists covering the whole suite
+                        exactly once
   --shard-run ID        Fresh public attempt ID shared by all workers for
                         check-shards
   --pin-file PIN_FILE   Unit names, one per line, that always run on shard 1

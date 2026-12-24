@@ -34,6 +34,18 @@ def _digest(data):
     return sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def machine_units(names, groups, partition):
+    """Validate the whole assignment before any store can influence local work."""
+    index, count = partition
+    if not (1 <= index <= count and isinstance(groups, list) and len(groups) == count):
+        raise ValueError("Expected one unit list per partition")
+    if not all(isinstance(g, list) and all(isinstance(n, str) for n in g) for g in groups):
+        raise ValueError("Expected one unit list per partition")
+    if sorted(n for group in groups for n in group) != names:
+        raise ValueError("Partitions must cover every unit exactly once")
+    return sorted(groups[index - 1]), _digest(groups)
+
+
 def validate_run(run, mode):
     if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", run):
         raise ValueError("Invalid shard run ID")
