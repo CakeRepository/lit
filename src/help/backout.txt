@@ -30,7 +30,11 @@ goes the way of any other. Running it again finds the same pull request.
 order. Give it where a pull request that merged BRANCH into itself can land
 without a merge of its own: its first parent is then its own earlier commit, not
 the landing before it. On GitHub:
-  gh api "repos/OWNER/NAME/activity?ref=BRANCH&per_page=100" --jq '.[].after'
+  gh api --paginate "repos/OWNER/NAME/activity?ref=BRANCH&per_page=100" --jq '.[].after'
+Give both commands the same trusted list, including good, bad and all
+intervening tips. If an interval spans several commits that lit cannot
+separate into pull requests, it stops. Check that history by hand.
+open checks the report's before commit against the reconstructed landing.
 Without it every landing between the commits has to be on the first-parent line.
 
 find exits 0 and prints the change when it found one. It exits 3 when there is
