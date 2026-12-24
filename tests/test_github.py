@@ -123,6 +123,11 @@ class RequestTests(Env):
         self.assertEqual(caught.exception.message, "Not Found")
         self.assertIsInstance(caught.exception, RuntimeError)
 
+    def test_an_error_object_is_not_an_empty_list_of_labelled_issues(self):
+        with patch.object(github, "rest", return_value={}):
+            with self.assertRaisesRegex(github.GitHubError, "Expected a GitHub list"):
+                list(github.rest_pages("repos/o/r/issues"))
+
     def test_rest_pages_stop_on_a_short_page(self):
         pages = [list(range(100)), list(range(5))]
         urls = []

@@ -919,6 +919,28 @@ class BatcherTests(unittest.TestCase):
         release.assert_called_once_with([4, 7], "lit-ready")
         drain.assert_called_once_with(wait=False)
 
+    def test_failed_withdrawal_stops_the_tick_before_admission(self):
+        intake = Intake("owner/repo", "main", "trusted", Mock())
+        with (
+            patch.object(intake, "labelled", return_value=[]),
+            patch.object(intake, "release_unlabelled", side_effect=RuntimeError("lease changed")),
+            patch.object(intake, "drain") as drain,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "lease changed"):
+                intake.tick("lit-ready")
+        drain.assert_not_called()
+
+    def test_another_label_cannot_withdraw_a_flight(self):
+        intake = Intake("owner/repo", "main", "trusted", Mock())
+        with (
+            patch.object(intake, "refs", return_value={intake.active: "lock"}),
+            patch.object(intake, "state", return_value=dict(members=[[1, "a" * 40]], ready_label="ship")),
+            patch.object(intake, "push") as push,
+        ):
+            with self.assertRaisesRegex(Ineligible, "original readiness label"):
+                intake.release_unlabelled([], "lit-ready")
+        push.assert_not_called()
+
     def test_tick_still_resumes_the_intake_when_nothing_new_is_ready(self):
         intake = Intake("owner/repo", "main", "trusted", Mock())
         with (

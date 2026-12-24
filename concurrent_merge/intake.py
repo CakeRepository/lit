@@ -420,6 +420,7 @@ class Intake:
         self.flight_notes = flight_notes  # comments on landed and returned PRs
         # Flights stacked behind the one in the air: 0 off, 1 one successor, "auto" 1 while red is rare.
         self.stack_depth = stack_depth
+        self.scan = None  # Only a tick claims flights on the strength of a label.
         self.scout = False  # a tick sets it so `register` notes PRs whose required check is running
         self.pending = []
         self.boarding_hold = False
@@ -580,7 +581,7 @@ class Intake:
         tree = self.repo.out("rev-parse", parent + "^{tree}")
         # Record messages determine commit IDs. Match the native writer even after a later
         # transition adds a field to a record read from an older coordinator.
-        order = ("base", "tip", "members", "remaining", "started", "source_green_at",
+        order = ("base", "tip", "members", "remaining", "started", "source_green_at", "ready_label",
                  "originals", "individual", "red", "conflict_retry", "closing")
         value = {k: value[k] for k in (*order, *sorted(value.keys() - set(order))) if k in value}
         return self.repo.out(
@@ -630,6 +631,8 @@ class Intake:
             started=now(),
             source_green_at=green,
         )
+        if self.scan is not None:
+            record["ready_label"] = self.scan[0]
         if red:
             record["red"] = red
         if displaced and set(map(tuple, displaced)).intersection(map(tuple, members)):
@@ -693,7 +696,7 @@ class Intake:
         requests = [
             (n, head)
             for n, head in (selected if selected is not None else sorted(pins.items()))
-            if pins.get(n) == head
+            if self.in_scan(n) and pins.get(n) == head
         ]
         sources = settle(self.repository, pull_many(self.repository, (n for n, _ in requests)), self.context)
         for n, head in requests:
@@ -750,7 +753,7 @@ class Intake:
                 changes = [p for p in changes if p["number"] != error.number]
         return None
 
-    def batch_pr(self, record):
+    def batch_pr(self, record, withdrawn=False):
         name = batch_name(record["base"], record["tip"])
         rows = prior_pulls(self.repository, self.branch, name)
         rows = [p for p in rows if not p["isCrossRepository"]]
@@ -758,6 +761,8 @@ class Intake:
             if len(rows) != 1 or rows[0]["headRefOid"] != record["tip"]:
                 raise Ineligible("The batch branch or PR was replaced")
             return rows[0]
+        if withdrawn:
+            raise Ineligible("Source readiness was withdrawn")
         aboard(self.repository, self.branch, record["members"], self.context, self.clock())
         numbers = ", ".join(f"#{n}" for n, _ in record["members"])
         body = (
@@ -915,12 +920,16 @@ class Intake:
         self.group_seen, self.flying = False, None
         if record.get("individual"):
             return self.advance_individual(refs, lock, record)
-        if "successor_of" not in record:
+        # A Git ref just deleted by the tick may still appear in GraphQL.
+        withdrawn = "ready_label" in record and any(
+            refs.get(pin_ref(n)) != h or not self.in_scan(n) for n, h in record["members"]
+        )
+        if not withdrawn and "successor_of" not in record:
             progress = self.direct(refs, lock, record)
             if progress is not None:
                 return progress
         try:
-            row = self.batch_pr(record)
+            row = self.batch_pr(record, withdrawn)
         except Ineligible as error:
             if "(UNKNOWN)" in str(error):
                 return False
@@ -957,6 +966,10 @@ class Intake:
         if row["state"] == "CLOSED":
             print(f"Batch #{number} closed; releasing its pins.", flush=True)
             self.finish(refs, lock, record, record["members"])
+            return True
+        if withdrawn:
+            print(f"Withdrawing batch #{number}: source readiness was withdrawn or replaced", flush=True)
+            self.plan_close(lock, record, [], record["remaining"])
             return True
         try:
             _, running = aboard(self.repository, self.branch, record["members"], self.context, self.clock())
@@ -1394,7 +1407,7 @@ class Intake:
             return False
         flight = record["tip"][:12] if "tip" in record else None
         aboard = {n for n, _ in record.get("members", [])} if flight else set()
-        pins = self.pinned_ready(refs)
+        pins = [(n, h) for n, h in self.pinned_ready(refs) if n in aboard or self.in_scan(n)]
         found = None
         for group in ([p for p in pins if p[0] not in aboard], [p for p in pins if p[0] in aboard]):
             if not group:
@@ -1538,6 +1551,10 @@ class Intake:
             return ""
         verb = "would stack" if self.stack_depth == "plan" else "stacks"
         return f"; a ready PR {verb} behind it once GitHub assigns it a protected group"
+
+    def in_scan(self, number):
+        """Don't claim a replacement or concurrent pin that wasn't in this tick's scan."""
+        return self.scan is None or number in self.scan[1]
 
     def pinned_ready(self, refs, exclude=()):
         """The pinned ready PRs, lowest number first, that are not in `exclude`."""
@@ -1756,7 +1773,13 @@ class Intake:
             f"repos/{self.repository}/issues",
             dict(state="open", labels=label, sort="created", direction="asc"),
         )
-        return [row["number"] for row in rows if "pull_request" in row]
+        numbers = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("number")) is not int:
+                raise github.GitHubError("Expected an issue number")
+            if "pull_request" in row:
+                numbers.append(row["number"])
+        return numbers
 
     def take_over(self, numbers, label):
         """The label hands a PR to lit, so lit owns its merge. Turn off native auto-merge on a
@@ -1886,10 +1909,7 @@ class Intake:
         """One pass of the batcher: pin every ready labelled PR, then move the intake as far as
         it can go without waiting. A scheduler (cron, a CI trigger) calls this again later."""
         numbers = self.labelled(label)
-        try:
-            self.release_unlabelled(numbers, label)
-        except (RuntimeError, Ineligible, subprocess.CalledProcessError) as error:
-            print(f"Could not release unlabelled pins: {error}", flush=True)
+        self.release_unlabelled(numbers, label)
         if numbers:
             self.take_over(numbers, label)
             if self.freshen:
@@ -1903,9 +1923,11 @@ class Intake:
                 self.scout = False
         else:
             print(f"No open PRs carry the {label!r} label.", flush=True)
+        self.scan = label, set(numbers)
         try:
             self.drain(wait=False)
         finally:
+            self.scan = None
             self.pending = []
 
     def drain(self, wait=True):
@@ -1978,7 +2000,7 @@ class Intake:
 
     def release_unlabelled(self, labelled, label):
         """Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
-        A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business."""
+        Preserve named and older flights without a recorded label, and leave replacement heads alone."""
         if self.original_prs_only:
             return
         refs = self.refs()
@@ -1989,8 +2011,14 @@ class Intake:
             record = self.state(refs[lane])
             if "originals" in record:
                 return
-            aboard.update(n for n, _ in record.get("members", ()))
-        gone = [(n, h) for n, h in self.pinned_ready(refs, aboard) if n not in set(labelled)]
+            origin = record.get("ready_label")
+            if origin is not None and origin != label:
+                raise Ineligible("Resume the batch with its original readiness label")
+            for n, h in record.get("members", ()):
+                if origin is None or refs.get(pin_ref(n)) != h:
+                    aboard.add(n)
+        labelled = set(labelled)
+        gone = [(n, h) for n, h in self.pinned_ready(refs, aboard) if n not in labelled]
         if not gone:
             return
         self.push([(pin_ref(n), h, "") for n, h in gone])
