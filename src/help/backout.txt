@@ -22,7 +22,7 @@ exit 127 if setup fails. LIT_COMMIT names the commit under test. The clone
 shares Git objects. Use a disposable runner without credentials.
 
 open: checks that the change really landed between the two commits, reverses it
-on the current tip of BRANCH, pushes that as lit/backout/... and opens a pull
+on the current tip of BRANCH, pushes that as back-out/... and opens a pull
 request that says why. Nothing lands by itself: with --label the pull request
 goes the way of any other. Running it again finds the same pull request.
 

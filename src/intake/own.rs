@@ -2206,7 +2206,7 @@ impl Intake<'_> {
             return match why {
                 _ if here && flag(pr, "isDraft") => out("it is still a draft".into(), false),
                 _ if why.contains("another repository") => out("it comes from another repository, and lit lands only what is in this one. Merge it by hand".into(), true),
-                _ if name.starts_with(guard::PREFIX) || name.starts_with("lit/") => out(format!("its branch `{}` has a name of the kind that lit gives its own. Open it again from a branch with another name", clean(name)), true),
+                _ if guard::reserved(name) => out(format!("its branch `{}` has a name of the kind that lit gives its own. Open it again from a branch with another name", clean(name)), true),
                 _ => out(why.replacen("source", "it", 1), why.contains("review threads")),
             };
         }

@@ -14,6 +14,8 @@ use crate::{
     github::Client,
     json::{self, object, Value},
 };
+#[cfg(test)]
+pub(crate) use guard::reserved;
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},

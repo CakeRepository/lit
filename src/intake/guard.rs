@@ -15,6 +15,10 @@ pub(super) const MANY: usize = 25;
 static PULLS: AtomicUsize = AtomicUsize::new(MANY);
 static TESTS: AtomicUsize = AtomicUsize::new(10);
 pub(super) const PREFIX: &str = "codex/ci/lit-v1/";
+/// Whether lit gives such a name to the branch of a batch or to a record of its own: no batch takes one along.
+pub(crate) fn reserved(branch: &str) -> bool {
+    branch.starts_with(PREFIX) || branch.starts_with("lit/")
+}
 pub(super) fn pin(n: u64) -> String {
     format!("refs/heads/lit/ready/{n}")
 }
@@ -1230,8 +1234,7 @@ impl Sources<'_> {
                 || pr.field("isCrossRepository")?.boolean()?
             {
                 "source is from another repository"
-            } else if pr.field("headRefName")?.string()?.starts_with(PREFIX)
-                || pr.field("headRefName")?.string()?.starts_with("lit/")
+            } else if reserved(pr.field("headRefName")?.string()?)
                 || string(pr, "headRefOid") != Some(head)
             {
                 "source revision changed or is an intake branch"
