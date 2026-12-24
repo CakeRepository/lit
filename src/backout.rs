@@ -84,7 +84,7 @@ fn line(repo: &Repo, after: &str, tip: &str) -> Result<Vec<(String, Vec<String>)
         let parents: Vec<_> = fields.collect();
         if parents.first() != Some(&expected) {
             return Err(format!(
-                "{after} is not on the first-parent line of {tip}, so no list of landings leads from one to the other"
+                "{after} is not on the first-parent line of {tip}, so no list of landings leads from one to the other (--tips can say where the branch pointed)"
             ));
         }
         expected = commit.clone();
@@ -96,9 +96,78 @@ fn line(repo: &Repo, after: &str, tip: &str) -> Result<Vec<(String, Vec<String>)
     Ok(found)
 }
 
-/// The changes that landed after `good` up to `bad`, oldest first. GitHub's merge of a batch adds
-/// nothing to the batch's own tree, so the pull requests in it count one by one.
-fn landed(repo: &Repo, good: &str, bad: &str) -> Result<Vec<Change>> {
+/// Whether `old` is `new` or one of its ancestors.
+fn contains(repo: &Repo, new: &str, old: &str) -> Result<bool> {
+    let known = repo.output(&["merge-base", "--is-ancestor", old, new], None)?;
+    Ok(known.status.success())
+}
+
+/// The changes that landed after `good` up to `bad`, oldest first.
+///
+/// `tips` are commits that the branch pointed at. A pull request that has merged the branch into
+/// itself can land as it is: then the landing before it is a second parent, and only the tips say
+/// where one landing ends and the next begins. Without tips the first parents have to.
+fn landed(repo: &Repo, good: &str, bad: &str, tips: &[String]) -> Result<Vec<Change>> {
+    let between = repo.text(
+        &[
+            "rev-list",
+            "--topo-order",
+            "--reverse",
+            &format!("{good}..{bad}"),
+        ],
+        None,
+    )?;
+    if tips.is_empty() || between.is_empty() || !contains(repo, bad, good)? {
+        return on_line(repo, good, bad);
+    }
+    let mut changes = Vec::new();
+    let mut from = good;
+    for tip in between.lines() {
+        if tip != bad && !tips.iter().any(|t| t == tip) {
+            continue;
+        }
+        // Where the branch was reset, some old tips lie beside its history.
+        if !contains(repo, tip, from)? || !contains(repo, bad, tip)? {
+            continue;
+        }
+        let mut inner = on_line(repo, from, tip).unwrap_or_default();
+        let mut named = inner.len() == 1;
+        if inner.len() > 1 {
+            named = true;
+            for change in &inner {
+                named = named && pull_request(&message(repo, &change.commit)?).is_some();
+            }
+        }
+        if !named {
+            // Commits that name no pull request of their own are one that landed as it is.
+            inner = vec![Change {
+                commit: tip.into(),
+                before: from.into(),
+            }];
+        }
+        changes.extend(inner);
+        from = tip;
+    }
+    Ok(changes)
+}
+
+/// The commits that `--tips` names, one a line.
+fn tips(args: &Args) -> Result<Vec<String>> {
+    let Some(path) = args.optional("--tips") else {
+        return Ok(Vec::new());
+    };
+    let raw = files::read(Path::new(path))?;
+    let text = String::from_utf8(raw).map_err(|e| format!("{path}: {e}"))?;
+    let tips: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    match tips.iter().find(|t| !snapshot::valid_oid(t)) {
+        Some(other) => Err(format!("{path}: {other} is not a full commit ID")),
+        None => Ok(tips),
+    }
+}
+
+/// The changes along first parents. GitHub's merge of a batch adds nothing to the batch's own
+/// tree, so the pull requests in it count one by one.
+fn on_line(repo: &Repo, good: &str, bad: &str) -> Result<Vec<Change>> {
     let mut changes = Vec::new();
     for (commit, parents) in line(repo, good, bad)? {
         let before = parents[0].clone();
@@ -182,12 +251,16 @@ fn without(repo: &Repo, change: &Change, onto: &str) -> Result<Option<String>> {
 }
 
 /// The back-out as a commit on `onto`, or None when Git can't reverse the change there.
-fn reversal(repo: &Repo, change: &Change, onto: &str) -> Result<Option<String>> {
+fn reversal(
+    repo: &Repo,
+    change: &Change,
+    number: Option<u64>,
+    onto: &str,
+) -> Result<Option<String>> {
     let Some(tree) = without(repo, change, onto)? else {
         return Ok(None);
     };
-    let text = message(repo, &change.commit)?;
-    let name = pull_request(&text).map_or_else(
+    let name = number.map_or_else(
         || format!("{:.12}", change.commit),
         |n| format!("pull request #{n}"),
     );
@@ -200,27 +273,27 @@ fn reversal(repo: &Repo, change: &Change, onto: &str) -> Result<Option<String>> 
 }
 
 fn is_backout(repo: &Repo, change: &Change) -> Result<bool> {
-    let heads = repo.text(&["rev-list", "--parents", "-1", &change.commit], None)?;
-    let mut fields = heads.split_whitespace();
-    let own = fields.next().unwrap_or_default();
     // A merged pull request says so in its own commits, a squashed one in the landing's message.
-    let head = fields.nth(1);
-    for c in std::iter::once(own).chain(head) {
-        if trailer(&message(repo, c)?, TRAILER).is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let own = repo.text(
+        &[
+            "log",
+            "--format=%B",
+            &format!("{}..{}", change.before, change.commit),
+        ],
+        None,
+    )?;
+    Ok(trailer(&own, TRAILER).is_some())
 }
 
 /// Decide with `passes` alone, which tests one commit.
 fn search(
     repo: &Repo,
     (good, bad, onto): (&str, &str, &str),
+    tips: &[String],
     repeat: u64,
     passes: &mut dyn FnMut(&str) -> Result<bool>,
 ) -> Result<Outcome> {
-    let changes = landed(repo, good, bad)?;
+    let changes = landed(repo, good, bad, tips)?;
     if changes.is_empty() {
         return Err("Nothing landed between --good and --bad".into());
     }
@@ -246,7 +319,8 @@ fn search(
     if is_backout(repo, &culprit)? {
         return Ok(Outcome::Backout(culprit));
     }
-    let Some(fixed) = reversal(repo, &culprit, onto)? else {
+    let number = pull_request(&message(repo, &culprit.commit)?);
+    let Some(fixed) = reversal(repo, &culprit, number, onto)? else {
         return Ok(Outcome::Conflict(culprit));
     };
     Ok(if passes(&fixed)? {
@@ -296,6 +370,7 @@ fn find(arguments: &[String]) -> Result<i32> {
             "--good",
             "--bad",
             "--onto",
+            "--tips",
             "--test",
             "--workdir",
             "--repeat",
@@ -365,7 +440,8 @@ fn find(arguments: &[String]) -> Result<i32> {
         ]));
         Ok(code == 0)
     };
-    let outcome = search(&repo, (&good, &bad, &onto), repeat, &mut passes)?;
+    let tips = tips(&args)?;
+    let outcome = search(&repo, (&good, &bad, &onto), &tips, repeat, &mut passes)?;
     let (name, change) = match outcome {
         Outcome::Found(c) => ("found", Some(c)),
         Outcome::Flaky => ("flaky", None),
@@ -400,10 +476,31 @@ fn find(arguments: &[String]) -> Result<i32> {
     Ok(if name == "found" { 0 } else { 3 })
 }
 
+/// The merged pull request whose own last commit this is. Only for its name: without an answer the
+/// back-out names the commit.
+fn landed_as_it_is(client: &Client, repository: &str, branch: &str, commit: &str) -> Option<u64> {
+    let answer = client
+        .get(&format!("repos/{repository}/commits/{commit}/pulls"))
+        .ok()?;
+    answer.array().ok()?.iter().find_map(|pr| {
+        let at = |side: &str, key: &str| pr.field(side).ok()?.field(key).ok()?.string().ok();
+        let merged = pr.field("merged_at").ok()?.string().is_ok();
+        (merged && at("head", "sha") == Some(commit) && at("base", "ref") == Some(branch))
+            .then(|| pr.field("number").ok()?.number().ok())?
+    })
+}
+
 fn open(arguments: &[String]) -> Result<i32> {
     let args = Args::with_options(
         arguments,
-        &["--repository", "--branch", "--repo", "--label", "--notes"],
+        &[
+            "--repository",
+            "--branch",
+            "--repo",
+            "--tips",
+            "--label",
+            "--notes",
+        ],
         &["--dry-run"],
         &[],
     )?;
@@ -438,28 +535,37 @@ fn open(arguments: &[String]) -> Result<i32> {
     )?;
     let tip = commit(&repo, "FETCH_HEAD")?;
     // The report comes from a job that ran the code under test, so it only picks among landings.
-    line(&repo, &bad, &tip)?;
-    let change = landed(&repo, &good, &bad)?
+    let tips = tips(&args)?;
+    if tips.is_empty() {
+        line(&repo, &bad, &tip)?;
+    } else if !tips.contains(&bad) || !contains(&repo, &tip, &bad)? {
+        return Err(format!(
+            "{branch} never pointed at {bad}, or no longer has it"
+        ));
+    }
+    let change = landed(&repo, &good, &bad, &tips)?
         .into_iter()
         .find(|c| c.commit == culprit)
         .ok_or("The change that find named did not land between its two commits")?;
     if is_backout(&repo, &change)? {
         return Err("The change is itself a back-out".into());
     }
-    let own = message(&repo, &culprit)?;
-    let number = pull_request(&own);
+    let client = Client::new();
+    let number = match pull_request(&message(&repo, &culprit)?) {
+        Some(n) => Some(n),
+        None => landed_as_it_is(&client, repository, branch, &culprit),
+    };
     let head = match number {
         Some(n) => format!("lit/backout/{n}-{culprit:.12}"),
         None => format!("lit/backout/{culprit:.12}"),
     };
-    let client = Client::new();
     for pr in propose::prior(&client, repository, branch, &head)? {
         if !pr.field("isCrossRepository")?.boolean()? {
             println!("{}", pr.field("url")?.string()?);
             return Ok(0);
         }
     }
-    let Some(fixed) = reversal(&repo, &change, &tip)? else {
+    let Some(fixed) = reversal(&repo, &change, number, &tip)? else {
         return Err(format!(
             "{branch} moved on and now builds on the change; take it back by hand"
         ));

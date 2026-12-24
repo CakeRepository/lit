@@ -274,6 +274,61 @@ class BackoutTests(unittest.TestCase):
         self.assertEqual(self.github.drafts, {})
         self.assertIsNone(self.github.ref(f"refs/heads/lit/backout/1-{culprit[:12]}"))
 
+    def as_it_is(self, number, fork, *files):
+        """Land a pull request that left main at fork and merged main into itself since, without a merge of its own."""
+        git(self.work, "checkout", "-q", "-B", f"pr{number}", fork)
+        for n, changed in enumerate(files):
+            self.commit(changed, f"part {n}")
+        git(self.work, "merge", "-q", "--no-ff", "main", "-m", f"Merge branch 'main' into pr{number}")
+        git(self.work, "checkout", "-q", "main")
+        git(self.work, "merge", "-q", "--ff-only", f"pr{number}")
+        return git(self.work, "rev-parse", "main")
+
+    def tips(self, *commits):
+        path = self.root / "tips.txt"
+        path.write_text("".join(f"{c}\n" for c in reversed(commits)))
+        return "--tips", str(path)
+
+    def test_a_pull_request_that_landed_as_it_is_after_the_culprit_does_not_hide_it(self):
+        culprit = self.pull(1, {"numbers.txt": "3\n"})
+        code, report, _ = self.find()
+        self.assertEqual((code, report["culprit"]), (0, culprit))
+        last = self.as_it_is(2, self.good, {"more.txt": "x\n"})
+        self.assertEqual(git(self.work, "rev-parse", "main^2"), culprit)
+        refused = self.open()
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("first-parent line", refused.stderr)
+        # A commit that main never pointed at is no landing, whoever names it.
+        self.assertEqual(self.open(*self.tips(self.good, last)).returncode, 2)
+        self.assertEqual(self.github.drafts, {})
+        opened = self.open(*self.tips(self.good, culprit, last))
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        head = git(self.github.remote, "rev-parse", f"refs/heads/lit/backout/1-{culprit[:12]}")
+        self.assertEqual(git(self.github.remote, "show", f"{head}:numbers.txt"), "2")
+        self.assertEqual(git(self.github.remote, "show", f"{head}:more.txt"), "x")
+
+    def test_a_culprit_that_landed_as_it_is_is_taken_back_whole(self):
+        first = self.pull(1, {"a.txt": "x\n"})
+        culprit = self.as_it_is(2, self.good, {"numbers.txt": "3\n"}, {"more.txt": "x\n"})
+        last = self.pull(3, {"b.txt": "x\n"})
+        code, report, error = self.find(*self.tips(self.good, first, culprit, last))
+        self.assertEqual((code, report and report["culprit"]), (0, culprit), error)
+        self.assertNotIn("pull_request", report)
+        opened = self.open(*self.tips(self.good, first, culprit, last), "--dry-run")
+        self.assertIn(f"Back out {culprit[:12]}", opened.stdout)
+        opened = self.open(*self.tips(self.good, first, culprit, last))
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        head = git(self.github.remote, "rev-parse", f"refs/heads/lit/backout/{culprit[:12]}")
+        names = git(self.github.remote, "ls-tree", "--name-only", head).split()
+        self.assertEqual((names, git(self.github.remote, "show", f"{head}:numbers.txt")),
+                         (["a.txt", "b.txt", "numbers.txt", "other.txt"], "2"))
+
+    def test_tips_are_full_commit_ids(self):
+        self.pull(1, {"numbers.txt": "3\n"})
+        code, _, error = self.find(*self.tips("main"))
+        self.assertEqual(code, 2)
+        self.assertIn("not a full commit ID", error)
+
     def test_a_dry_run_writes_nothing(self):
         self.pull(1, {"numbers.txt": "3\n"})
         self.assertEqual(self.find()[0], 0)
