@@ -323,6 +323,66 @@ class BackoutTests(unittest.TestCase):
         self.assertEqual((names, git(self.github.remote, "show", f"{head}:numbers.txt")),
                          (["a.txt", "b.txt", "numbers.txt", "other.txt"], "2"))
 
+    def test_partial_tips_cannot_combine_a_bad_landing_with_a_later_innocent_one(self):
+        first = self.pull(1, {"numbers.txt": "3\n"})
+        last = self.as_it_is(2, self.good, {"unrelated.txt": "keep\n"})
+        code, report, error = self.find(*self.tips(self.good, last))
+        self.assertEqual((code, report), (2, None), error)
+        self.assertIn("--tips", error)
+        self.assertEqual(self.seen.read_text(), "")
+        self.assertFalse(self.found.exists())
+        code, report, error = self.find(*self.tips(self.good, first, last))
+        self.assertEqual((code, report["culprit"], report["before"]), (0, first, self.good), error)
+
+    def test_losing_an_intermediate_tip_after_find_cannot_widen_the_backout(self):
+        first = self.pull(1, {"unrelated.txt": "keep\n"})
+        last = self.as_it_is(2, self.good, {"numbers.txt": "3\n"})
+        self.assertEqual(self.find(*self.tips(self.good, first, last))[0], 0)
+        self.assertEqual(self.open(*self.tips(self.good, last)).returncode, 2)
+        self.assertEqual(self.github.drafts, {})
+        self.assertEqual(self.open(*self.tips(self.good, first, last)).returncode, 0)
+
+    def test_empty_or_truncated_tips_do_not_fall_back_to_first_parents(self):
+        last = self.pull(1, {"numbers.txt": "3\n"})
+        for tips in ((), (self.good,), (last,)):
+            with self.subTest(tips=tips):
+                code, report, error = self.find(*self.tips(*tips))
+                self.assertEqual((code, report), (2, None), error)
+                self.assertIn("--tips", error)
+                self.assertFalse(self.found.exists())
+
+    def test_a_report_cannot_select_a_different_parent_or_drop_it_with_tips(self):
+        first = self.pull(1, {"unrelated.txt": "keep\n"})
+        last = self.pull(2, {"numbers.txt": "3\n"})
+        tips = self.tips(self.good, first, last)
+        _, report, _ = self.find(*tips)
+        for parent in (self.good, "HEAD", None):
+            self.found.write_text(json.dumps({**report, "before": parent}))
+            self.assertEqual(self.open(*tips).returncode, 2)
+        legacy = {k: v for k, v in report.items() if k != "before"}
+        self.found.write_text(json.dumps(legacy))
+        self.assertEqual(self.open(*tips).returncode, 2)
+        self.assertEqual(self.github.drafts, {})
+        # Released reports without a parent are still usable in first-parent mode.
+        self.assertEqual(self.open("--dry-run").returncode, 0)
+
+    def test_tips_can_still_expand_named_landings_inside_a_batch(self):
+        first = self.pull(1, {"numbers.txt": "3\n"})
+        last = self.pull(2, {"unrelated.txt": "keep\n"})
+        code, report, error = self.find(*self.tips(self.good, last))
+        self.assertEqual((code, report["culprit"], report["before"]), (0, first, self.good), error)
+
+
+    def test_a_gap_in_an_unnamed_linear_history_needs_more_evidence(self):
+        first = self.commit({"unrelated.txt": "keep\n"}, "one")
+        last = self.commit({"numbers.txt": "3\n"}, "two")
+        code, report, error = self.find(*self.tips(self.good, last))
+        self.assertEqual((code, report), (2, None), error)
+        self.assertIn("--tips", error)
+        self.assertFalse(self.found.exists())
+        code, report, error = self.find(*self.tips(self.good, first, last))
+        self.assertEqual((code, report["culprit"], report["before"]), (0, last, first), error)
+
     def test_tips_are_full_commit_ids(self):
         self.pull(1, {"numbers.txt": "3\n"})
         code, _, error = self.find(*self.tips("main"))

@@ -262,7 +262,9 @@ lit backout find --good "$LAST_PASSED" --bad "$FAILED" --test "(npm ci || exit 1
 lit backout open found.json --repository owner/repo --label lit-ready
 ```
 
-A pull request that has merged the branch into itself can land as it is, without a merge of its own. The landing before it is then a second parent. Where that happens, give both commands `--tips` with the commits that the branch pointed at, so lit can tell where one landing ends and the next begins. On GitHub, `gh api "repos/owner/repo/activity?ref=main&per_page=100" --jq '.[].after'` lists them.
+A pull request that has merged the branch into itself can land as it is, without a merge of its own. The landing before it is then a second parent. Where that happens, give both commands `--tips` with the commits that the branch pointed at, so lit can tell where one landing ends and the next begins. On GitHub, `gh api --paginate "repos/owner/repo/activity?ref=main&per_page=100" --jq '.[].after'` lists them.
+
+Use the same trusted list for both commands. Include the last passing commit, the failing commit and every branch tip in between. A page of recent activity may leave out a landing. If an interval spans several commits and lit cannot separate the pull requests, it stops instead of undoing the entire interval. Check the history manually if the tips are unavailable. The report records the commit immediately before the change as `before`. The job that opens the pull request reconstructs that boundary independently and checks it against the report.
 
 Each test attempt runs in a fresh temporary clone, including retries. The source branch, index and local files stay in place. Commit tracked changes before starting. With `--workdir` set to a subdirectory, the command runs in that same subdirectory of each clone. Include dependency setup in the command because ignored files such as `node_modules` stay behind. Use exit 127 when setup fails so lit reports an error instead of blaming a change. The clones share Git objects with the source and provide no security boundary. Run tests on a disposable worker without credentials.
 

@@ -99,7 +99,13 @@ fn line(repo: &Repo, after: &str, tip: &str) -> Result<Vec<(String, Vec<String>)
 /// Whether `old` is `new` or one of its ancestors.
 fn contains(repo: &Repo, new: &str, old: &str) -> Result<bool> {
     let known = repo.output(&["merge-base", "--is-ancestor", old, new], None)?;
-    Ok(known.status.success())
+    match known.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Could not check whether {old} is an ancestor of {new}"
+        )),
+    }
 }
 
 /// The changes that landed after `good` up to `bad`, oldest first.
@@ -108,44 +114,53 @@ fn contains(repo: &Repo, new: &str, old: &str) -> Result<bool> {
 /// itself can land as it is: then the landing before it is a second parent, and only the tips say
 /// where one landing ends and the next begins. Without tips the first parents have to.
 fn landed(repo: &Repo, good: &str, bad: &str, tips: &[String]) -> Result<Vec<Change>> {
+    if tips.is_empty() {
+        return on_line(repo, good, bad);
+    }
+    let tips: std::collections::BTreeSet<_> = tips.iter().map(String::as_str).collect();
+    if !tips.contains(good) || !tips.contains(bad) || !contains(repo, bad, good)? {
+        return Err("--tips must cover both ends of one history, from good through bad".into());
+    }
     let between = repo.text(
         &[
             "rev-list",
+            "--parents",
             "--topo-order",
             "--reverse",
             &format!("{good}..{bad}"),
         ],
         None,
     )?;
-    if tips.is_empty() || between.is_empty() || !contains(repo, bad, good)? {
-        return on_line(repo, good, bad);
-    }
     let mut changes = Vec::new();
     let mut from = good;
-    for tip in between.lines() {
-        if tip != bad && !tips.iter().any(|t| t == tip) {
+    for row in between.lines() {
+        let mut fields = row.split_whitespace();
+        let tip = fields.next().ok_or("Empty commit row")?;
+        if !tips.contains(tip) {
             continue;
         }
-        // Where the branch was reset, some old tips lie beside its history.
-        if !contains(repo, tip, from)? || !contains(repo, bad, tip)? {
-            continue;
-        }
-        let mut inner = on_line(repo, from, tip).unwrap_or_default();
-        let mut named = inner.len() == 1;
-        if inner.len() > 1 {
-            named = true;
-            for change in &inner {
-                named = named && pull_request(&message(repo, &change.commit)?).is_some();
-            }
-        }
-        if !named {
-            // Commits that name no pull request of their own are one that landed as it is.
-            inner = vec![Change {
+        // A direct landing can have the previous tip as a second parent.
+        // An arbitrary ancestor is insufficient: a missing tip would fold
+        // another landing into the reversal, even if the tests then passed.
+        let parents: Vec<_> = fields.collect();
+        if parents.first() != Some(&from) && parents.contains(&from) {
+            changes.push(Change {
                 commit: tip.into(),
                 before: from.into(),
-            }];
+            });
+        } else {
+            let inner = on_line(repo, from, tip)?;
+            if inner.len() > 1 {
+                for change in &inner {
+                    if pull_request(&message(repo, &change.commit)?).is_none() {
+                        return Err(format!(
+                            "Cannot separate landings between {from} and {tip} with these --tips"
+                        ));
+                    }
+                }
+            }
+            changes.extend(inner);
         }
-        changes.extend(inner);
         from = tip;
     }
     Ok(changes)
@@ -159,6 +174,9 @@ fn tips(args: &Args) -> Result<Vec<String>> {
     let raw = files::read(Path::new(path))?;
     let text = String::from_utf8(raw).map_err(|e| format!("{path}: {e}"))?;
     let tips: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    if tips.is_empty() {
+        return Err(format!("{path}: empty --tips file"));
+    }
     match tips.iter().find(|t| !snapshot::valid_oid(t)) {
         Some(other) => Err(format!("{path}: {other} is not a full commit ID")),
         None => Ok(tips),
@@ -458,6 +476,7 @@ fn find(arguments: &[String]) -> Result<i32> {
     ];
     if let Some(change) = &change {
         report.push(("culprit", change.commit.as_str().into()));
+        report.push(("before", change.before.as_str().into()));
         if let Some(n) = pull_request(&message(&repo, &change.commit)?) {
             report.push(("pull_request", Value::Number(n.to_string())));
         }
@@ -547,6 +566,14 @@ fn open(arguments: &[String]) -> Result<i32> {
         .into_iter()
         .find(|c| c.commit == culprit)
         .ok_or("The change that find named did not land between its two commits")?;
+    // Older first-parent reports predate --tips and carry no predecessor.
+    // Compare with the independently reconstructed change, never use the
+    // report to choose which commits to revert.
+    if (!tips.is_empty() || report.get("before").is_some()) && oid("before")? != change.before {
+        return Err(
+            "The landing boundary changed since find; check the history and run find again".into(),
+        );
+    }
     if is_backout(&repo, &change)? {
         return Err("The change is itself a back-out".into());
     }
