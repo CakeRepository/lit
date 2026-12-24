@@ -172,6 +172,8 @@ struct Intake<'a> {
     notes: bool,
     /// Set by a tick: `register` then notes labelled PRs whose required check is still running.
     scout: bool,
+    /// Only a tick claims flights on the strength of a label.
+    scan: Option<(String, BTreeSet<u64>)>,
     pending: RefCell<Vec<u64>>,
     /// Set when `assemble` kept a lone source back to let `pending` ones board.
     boarding_hold: Cell<bool>,
@@ -471,6 +473,7 @@ fn execute(argv: &[String], default_cache: &mut Option<PathBuf>) -> Result<()> {
         board: !a.has("--no-flight-board"),
         notes: a.has("--flight-notes"),
         scout: false,
+        scan: None,
         pending: RefCell::new(Vec::new()),
         boarding_hold: Cell::new(false),
         peer: RefCell::new(None),

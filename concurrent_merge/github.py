@@ -136,6 +136,8 @@ def rest_pages(path, query=None):
     page = 1
     while True:
         rows = rest("GET", path, dict(query or {}, per_page=100, page=page))
+        if not isinstance(rows, list):
+            raise GitHubError("Expected a GitHub list")
         yield from rows
         if len(rows) < 100:
             return

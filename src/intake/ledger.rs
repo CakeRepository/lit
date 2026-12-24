@@ -185,6 +185,7 @@ impl Intake<'_> {
             "remaining",
             "started",
             "source_green_at",
+            "ready_label",
             "originals",
             "individual",
             "red",
@@ -342,6 +343,14 @@ impl Intake<'_> {
         }
         Ok(true)
     }
+    /// A concurrent or replacement pin may appear after a tick released
+    /// unlabelled pins. Do not claim it on the strength of someone else's scan.
+    pub(super) fn in_scan(&self, number: u64) -> bool {
+        self.scan
+            .as_ref()
+            .is_none_or(|(_, labelled)| labelled.contains(&number))
+    }
+
     pub(super) fn pins(refs: &Refs) -> Vec<Member> {
         let mut pins = refs
             .iter()
@@ -370,7 +379,7 @@ impl Intake<'_> {
         let requests = selected
             .unwrap_or(&pins)
             .iter()
-            .filter(|(n, h)| refs.get(&pin(*n)) == Some(h))
+            .filter(|(n, h)| self.in_scan(*n) && refs.get(&pin(*n)) == Some(h))
             .collect::<Vec<_>>();
         let numbers = requests.iter().map(|(n, _)| *n).collect::<Vec<_>>();
         let found = self.src.settle(self.src.pull_many(&numbers)?)?;
@@ -536,6 +545,9 @@ impl Intake<'_> {
             ("started", Value::String(now()?)),
             ("source_green_at", green),
         ]);
+        if let Some((label, _)) = &self.scan {
+            row = with(&row, "ready_label", Value::String(label.clone()))?;
+        }
         if let Some(red) = previous.and_then(|p| p.get("red")).filter(|r| r.truthy()) {
             row = with(&row, "red", red.clone())?;
         }

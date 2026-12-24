@@ -752,6 +752,7 @@ impl Intake<'_> {
         };
         let (waiting, riding): (Vec<Member>, Vec<Member>) = Self::pins(refs)
             .into_iter()
+            .filter(|(n, _)| aboard.contains(n) || self.in_scan(*n))
             .partition(|(n, _)| !aboard.contains(n));
         let mut found = None;
         'search: for group in [waiting, riding] {

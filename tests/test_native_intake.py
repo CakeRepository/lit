@@ -95,9 +95,13 @@ class IntakeCLI(unittest.TestCase):
         self.assertFalse((self.root / "cache.git").exists())
         return path / "rust"
 
-    def test_tick_pins_both_prs_and_enqueues_only_the_combined_head(self):
-        self.get("issues?state=open&labels=lit-ready&sort=created&direction=asc&per_page=100&page=1",
-                 [dict(number=n, pull_request={}) for n, _ in self.members])
+    def labels(self, *numbers, label="lit-ready"):
+        self.get(f"issues?state=open&labels={label}&sort=created&direction=asc&per_page=100&page=1",
+                 [dict(number=n, pull_request={}) for n in numbers])
+
+    def board_pair(self, named=False):
+        if not named:
+            self.labels(1, 2)
         self.full_suite(1, state="PENDING")
         self.pulls([1, 2])
         self.pulls([77])
@@ -117,14 +121,98 @@ class IntakeCLI(unittest.TestCase):
         self.gql("mergeQueue(branch:", dict(repository=dict(mergeQueue=dict(entries=dict(nodes=[])))))
         self.gql("enqueuePullRequest", dict(enqueuePullRequest=dict(mergeQueueEntry=dict(position=1))),
                  dict(pr="pr77", head=self.tip))
-        side = self.parity("--max-batch", "auto", "--direct-context", "full", "tick")
+        args = ("drain", "--no-wait") if named else ("tick",)
+        return self.parity("--max-batch", "auto", "--direct-context", "full", *args)
+
+    def test_tick_pins_both_prs_and_enqueues_only_the_combined_head(self):
+        side = self.board_pair()
         remote = side / "intake-remote.git"
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
+        self.assertEqual(record["ready_label"], "lit-ready")
         self.assertEqual(record["direct"], "#1's full is PENDING")
         self.assertEqual(record["members"], self.members)
         self.assertEqual(record["tip"], self.tip)
         self.assertEqual(git(remote, "rev-parse", "refs/heads/" + self.branch), self.tip)
         self.assertEqual(git(self.remote, "for-each-ref", "--format=%(refname)", "refs/heads/lit"), "")
+
+    def test_unlabelling_one_source_withdraws_the_batch_and_the_other_can_land(self):
+        self.resume_from(self.board_pair())
+        self.labels(1)
+        self.prs[1]["commits"]["nodes"][0]["commit"]["status"]["contexts"][-1]["state"] = "SUCCESS"
+        # The API still reports both ready refs. The withdrawal must win over that stale read.
+        self.pulls([1, 2])
+        self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1))
+        self.pulls([77])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="OPEN", headRefOid=self.tip, isCrossRepository=False)
+        ]))))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", reply={}))
+        side = self.parity("--direct-context", "full", "tick")
+        self.assertEqual(self.mutations(side), [
+            dict(method="PATCH", path=f"/repos/{REPO}/pulls/77", body=dict(state="closed"))
+        ])
+        self.assertEqual(self.landed_order(side), ["1"])
+        for prefix in ("ready", "rejected"):
+            self.assertEqual(self.refs(side, "refs/heads/lit/" + prefix), "")
+
+    def test_unreadable_second_label_page_leaves_the_flight_intact(self):
+        self.resume_from(self.board_pair())
+        fake = FakeGitHub(self.root, REPO)
+        self.addCleanup(fake.close)
+        git(fake.remote, "fetch", str(self.remote), "refs/heads/*:refs/heads/*")
+        before = git(fake.remote, "show-ref")
+        fake.answer = lambda path: ((200, [dict(number=n) for n in range(101, 201)]) if path.endswith("page=1")
+                                    else (403, dict(message="unavailable")))
+        run = lit(self.root, fake.env(), "intake", REPO, "--context", CONTEXT, "--repo-dir", "cache.git", "tick")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("unavailable", run.stderr)
+        self.assertEqual(git(fake.remote, "show-ref"), before)
+
+    def test_named_ready_survives_an_empty_label_scan(self):
+        # Pause the drain following ready 1 2 with the two named pins aboard.
+        for n, head in self.members:
+            git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
+        self.resume_from(self.board_pair(named=True))
+        self.labels()
+        self.pulls([1, 2])
+        self.prs[77].update(isInMergeQueue=True, mergeQueueEntry=dict(position=1))
+        self.pulls([77])
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[
+            dict(number=77, state="OPEN", headRefOid=self.tip, isCrossRepository=False)
+        ]))))
+        side = self.parity("tick")
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 2)
+        self.assertEqual(self.mutations(side), [])
+
+    def test_custom_label_withdrawal_before_a_wrapper_preserves_a_replacement_pin(self):
+        self.pinned_batch()
+        self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN,
+                       ready_label="ship"))
+        replacement = self.extra_pr(3)[1]
+        git(self.remote, "update-ref", "refs/heads/lit/ready/2", replacement)
+        self.labels(label="ship")
+        self.gql("pullRequests(baseRefName:", dict(repository=dict(pullRequests=dict(nodes=[]))))
+        side = self.parity("--direct-context", "full", "--direct-drift", "none", "tick", "--label", "ship")
+        self.assertEqual(self.mutations(side), [])
+        self.assertEqual(self.refs(side, "refs/heads/lit"), f"refs/heads/lit/ready/2 {replacement}")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "main"), self.base)
+
+    def test_unlabelling_a_stacked_batch_keeps_its_named_predecessor(self):
+        tip, _ = self.prepare_pipeline()
+        self.labels(3, 4)
+        self.resume_from(self.parity("--stack-depth", "1", "tick"))
+        before = git(self.remote, "rev-parse", "refs/heads/lit/active/main")
+        self.labels()
+        self.pipeline_pulls(tip)
+        self.gql("LitQueueChecks", dict(repository=dict(pullRequest=self.prs[77])))
+        self.rules.append(dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", reply={}))
+        side = self.parity("--stack-depth", "1", "tick")
+        self.assertEqual(self.mutations(side), [
+            dict(method="PATCH", path=f"/repos/{REPO}/pulls/78", body=dict(state="closed"))
+        ])
+        self.assertEqual(self.refs(side, "refs/heads/lit/parallel"), "")
+        self.assertEqual(git(side / "intake-remote.git", "rev-parse", "refs/heads/lit/active/main"), before)
+        self.assertEqual(len(self.refs(side, "refs/heads/lit/ready").splitlines()), 2)
 
     def test_a_tick_releases_the_pin_of_a_pr_whose_label_was_removed(self):
         for n, head in self.members:

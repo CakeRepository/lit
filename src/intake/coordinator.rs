@@ -16,7 +16,7 @@ impl Intake<'_> {
         self.src.query("mutation($pr:ID!,$head:GitObjectID!){enqueuePullRequest(input:{pullRequestId:$pr,expectedHeadOid:$head}){mergeQueueEntry{position}}}",object([("pr",pr.field("id")?.clone()),("head",head.into())]))?;
         Ok(())
     }
-    fn batch_pr(&self, record: &Value) -> Result<Value> {
+    fn batch_pr(&self, record: &Value, withdrawn: bool) -> Result<Value> {
         let tip = record.field("tip")?.string()?;
         let name = batch_name(record.field("base")?.string()?, tip);
         let find = || -> Result<Option<Value>> {
@@ -40,6 +40,9 @@ impl Intake<'_> {
         };
         if let Some(row) = find()? {
             return Ok(row);
+        }
+        if withdrawn {
+            return Err(hold("Source readiness was withdrawn"));
         }
         let m = members(record.field("members")?)?;
         self.src.aboard(&m)?;
@@ -351,12 +354,17 @@ impl Intake<'_> {
             self.finish(refs, lock, row, &m, remaining)?;
             return Ok(true);
         }
-        if row.get("successor_of").is_none() {
+        // A Git ref just deleted by the tick may still appear in GraphQL.
+        // Find an existing wrapper to close or account for, but never open one.
+        let withdrawn = row.get("ready_label").is_some()
+            && m.iter()
+                .any(|(n, h)| refs.get(&pin(*n)) != Some(h) || !self.in_scan(*n));
+        if !withdrawn && row.get("successor_of").is_none() {
             if let Some(progress) = self.direct(refs, lock, row, &m, &remaining)? {
                 return Ok(progress);
             }
         }
-        let batch = match self.batch_pr(row) {
+        let batch = match self.batch_pr(row, withdrawn) {
             Ok(v) => v,
             Err(Error::Hold(s)) if s.contains("(UNKNOWN)") => return Ok(false),
             Err(Error::Hold(s)) if !s.contains("batch branch") => {
@@ -409,6 +417,11 @@ impl Intake<'_> {
         if string(&batch, "state") == Some("CLOSED") {
             println!("Batch #{n} closed; releasing its pins.");
             self.finish(refs, lock, row, &m, remaining)?;
+            return Ok(true);
+        }
+        if withdrawn {
+            println!("Withdrawing batch #{n}: source readiness was withdrawn or replaced");
+            self.close_later(lock, row, &[], remaining)?;
             return Ok(true);
         }
         let running = match self.src.aboard(&m) {
@@ -908,11 +921,14 @@ impl Intake<'_> {
             self.src.repository,
             crate::propose::encode(label)
         ))?;
-        Ok(rows
-            .iter()
-            .filter(|r| r.get("pull_request").is_some())
-            .map(|r| r.field("number")?.number())
-            .collect::<std::result::Result<Vec<_>, String>>()?)
+        let mut numbers = Vec::new();
+        for row in rows {
+            let number = row.field("number")?.number()?;
+            if row.get("pull_request").is_some() {
+                numbers.push(number);
+            }
+        }
+        Ok(numbers)
     }
     /// Turns off GitHub's auto-merge on the labelled PRs that have it, and says so on each: lit
     /// lands them (`how`). True when there was one.
@@ -952,13 +968,7 @@ impl Intake<'_> {
     pub(super) fn tick(&mut self, label: &str) -> Result<()> {
         let numbers = self.labelled(label)?;
         self.close_own_queue()?;
-        match self.release_unlabelled(&numbers, label) {
-            Ok(()) => (),
-            Err(Error::Operation(e) | Error::Hold(e)) => {
-                println!("Could not release unlabelled pins: {e}")
-            }
-            Err(e) => return Err(e),
-        }
+        self.release_unlabelled(&numbers, label)?;
         if numbers.is_empty() {
             println!("No open PRs carry the {} label.", repr(&label.into()));
         } else {
@@ -982,7 +992,9 @@ impl Intake<'_> {
                 Err(e) => return Err(e),
             }
         }
+        self.scan = Some((label.to_owned(), numbers.into_iter().collect()));
         let result = self.drain(false);
+        self.scan = None;
         self.pending.borrow_mut().clear();
         result
     }
@@ -1127,7 +1139,8 @@ impl Intake<'_> {
         Ok(false)
     }
     /// Lets go of the pins of PRs that no longer carry the label: their readiness was withdrawn.
-    /// A source aboard a batch in flight keeps its pin; withdrawing it is the batch's business.
+    /// Preserve named and older flights without a recorded label, and never
+    /// withdraw a replacement head on the strength of the old flight.
     fn release_unlabelled(&mut self, labelled: &[u64], label: &str) -> Result<()> {
         if self.originals {
             return Ok(());
@@ -1147,7 +1160,15 @@ impl Intake<'_> {
                 return Ok(());
             }
             if let Some(m) = record.get("members") {
-                aboard.extend(members(m)?.into_iter().map(|(n, _)| n));
+                let origin = string(&record, "ready_label");
+                if origin.is_some_and(|prior| prior != label) {
+                    return Err(hold("Resume the batch with its original readiness label"));
+                }
+                for (n, h) in members(m)? {
+                    if origin.is_none() || refs.get(&pin(n)) != Some(&h) {
+                        aboard.insert(n);
+                    }
+                }
             }
         }
         let labelled: BTreeSet<_> = labelled.iter().copied().collect();
