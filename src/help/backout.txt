@@ -1,7 +1,8 @@
 usage: lit backout find --good REV --bad REV --test COMMAND [--workdir DIR]
-                        [--onto REV] [--repeat N] [--out FILE]
+                        [--onto REV] [--tips FILE] [--repeat N] [--out FILE]
        lit backout open FOUND --repository OWNER/NAME [--branch BRANCH]
-                        [--repo DIR] [--label LABEL] [--notes FILE] [--dry-run]
+                        [--repo DIR] [--tips FILE] [--label LABEL]
+                        [--notes FILE] [--dry-run]
 
 Takes a landed change back out of a branch when tests that ran after it landed
 fail. `find` needs no credentials and `open` runs no test, so that code under
@@ -24,6 +25,13 @@ open: checks that the change really landed between the two commits, reverses it
 on the current tip of BRANCH, pushes that as lit/backout/... and opens a pull
 request that says why. Nothing lands by itself: with --label the pull request
 goes the way of any other. Running it again finds the same pull request.
+
+--tips: a file with the commits that BRANCH has pointed at, one a line in any
+order. Give it where a pull request that merged BRANCH into itself can land
+without a merge of its own: its first parent is then its own earlier commit, not
+the landing before it. On GitHub:
+  gh api "repos/OWNER/NAME/activity?ref=BRANCH&per_page=100" --jq '.[].after'
+Without it every landing between the commits has to be on the first-parent line.
 
 find exits 0 and prints the change when it found one. It exits 3 when there is
 nothing to take back, and says why:
