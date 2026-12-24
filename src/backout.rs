@@ -509,6 +509,14 @@ fn landed_as_it_is(client: &Client, repository: &str, branch: &str, commit: &str
     })
 }
 
+/// The branch of the back-out. A name that starts with lit/ is a record of lit's own, which no batch takes along.
+fn head(number: Option<u64>, culprit: &str) -> String {
+    match number {
+        Some(n) => format!("back-out/{n}-{culprit:.12}"),
+        None => format!("back-out/{culprit:.12}"),
+    }
+}
+
 fn open(arguments: &[String]) -> Result<i32> {
     let args = Args::with_options(
         arguments,
@@ -582,10 +590,7 @@ fn open(arguments: &[String]) -> Result<i32> {
         Some(n) => Some(n),
         None => landed_as_it_is(&client, repository, branch, &culprit),
     };
-    let head = match number {
-        Some(n) => format!("lit/backout/{n}-{culprit:.12}"),
-        None => format!("lit/backout/{culprit:.12}"),
-    };
+    let head = head(number, &culprit);
     for pr in propose::prior(&client, repository, branch, &head)? {
         if !pr.field("isCrossRepository")?.boolean()? {
             println!("{}", pr.field("url")?.string()?);
@@ -652,4 +657,16 @@ fn open(arguments: &[String]) -> Result<i32> {
         )?;
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lit_takes_its_own_back_out_along() {
+        for number in [None, Some(12)] {
+            assert!(!crate::intake::reserved(&head(number, &"a".repeat(40))));
+        }
+    }
 }

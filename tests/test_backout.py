@@ -244,7 +244,7 @@ class BackoutTests(unittest.TestCase):
         proc = self.open("--label", "lit-ready")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout.strip(), "https://github.com/example/app/pull/100")
-        head = f"lit/backout/1-{culprit[:12]}"
+        head = f"back-out/1-{culprit[:12]}"
         row = self.github.drafts[head]
         self.assertEqual((row["title"], row["base"], row["draft"]), ("Back out pull request #1", "main", False))
         self.assertIn("takes #1 back out", row["body"])
@@ -272,7 +272,7 @@ class BackoutTests(unittest.TestCase):
                 self.found.write_text(json.dumps({**report, **change}))
                 self.assertEqual(self.open().returncode, 2)
         self.assertEqual(self.github.drafts, {})
-        self.assertIsNone(self.github.ref(f"refs/heads/lit/backout/1-{culprit[:12]}"))
+        self.assertIsNone(self.github.ref(f"refs/heads/back-out/1-{culprit[:12]}"))
 
     def as_it_is(self, number, fork, *files):
         """Land a pull request that left main at fork and merged main into itself since, without a merge of its own."""
@@ -303,7 +303,7 @@ class BackoutTests(unittest.TestCase):
         self.assertEqual(self.github.drafts, {})
         opened = self.open(*self.tips(self.good, culprit, last))
         self.assertEqual(opened.returncode, 0, opened.stderr)
-        head = git(self.github.remote, "rev-parse", f"refs/heads/lit/backout/1-{culprit[:12]}")
+        head = git(self.github.remote, "rev-parse", f"refs/heads/back-out/1-{culprit[:12]}")
         self.assertEqual(git(self.github.remote, "show", f"{head}:numbers.txt"), "2")
         self.assertEqual(git(self.github.remote, "show", f"{head}:more.txt"), "x")
 
@@ -318,7 +318,7 @@ class BackoutTests(unittest.TestCase):
         self.assertIn(f"Back out {culprit[:12]}", opened.stdout)
         opened = self.open(*self.tips(self.good, first, culprit, last))
         self.assertEqual(opened.returncode, 0, opened.stderr)
-        head = git(self.github.remote, "rev-parse", f"refs/heads/lit/backout/{culprit[:12]}")
+        head = git(self.github.remote, "rev-parse", f"refs/heads/back-out/{culprit[:12]}")
         names = git(self.github.remote, "ls-tree", "--name-only", head).split()
         self.assertEqual((names, git(self.github.remote, "show", f"{head}:numbers.txt")),
                          (["a.txt", "b.txt", "numbers.txt", "other.txt"], "2"))
