@@ -386,6 +386,18 @@ assert "ok" in open("src/{name}.py").read()
         self.assertEqual(plan["reusable"], ["tests/test_a.py"])
         self.assertEqual(sorted(plan["decisions"]), ["tests/test_b.py"])
 
+    def test_a_plan_reads_a_file_that_many_records_name_only_once(self):
+        from concurrent_merge import footprint
+        self.run_units()
+        read, digest = [], footprint.file_digest
+        with patch.object(footprint, "file_digest", lambda path: read.append(str(path)) or digest(path)):
+            plan, _ = self.run_units(mode="plan")
+        self.assertEqual(len(plan["reusable"]), 2)
+        # Both tests ran the same Python, so their records name the same files outside the checkout.
+        outside = [path for path in read if not path.startswith(str(self.work))]
+        self.assertTrue(outside)
+        self.assertEqual(len(outside), len(set(outside)))
+
 
 class BunLogTests(unittest.TestCase):
     def test_failed_files_are_the_ones_bun_names(self):

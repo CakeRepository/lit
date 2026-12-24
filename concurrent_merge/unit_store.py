@@ -216,7 +216,7 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
          cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None, epochs=None, since=None):
     membership = index or Index(directory)
     listed = Listings(entries)
-    decisions, kept, loaded = {}, {}, {}
+    decisions, kept, loaded, seen = {}, {}, {}, {}
     for name in names:
         epoch = epochs[name] if epochs is not None else generation(directory, name)
         local = not epoch or membership.rows is None
@@ -233,7 +233,7 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         reasons, _ = compare(
             unit_manifest(bundle, name), commit, entries, host=host,
             allow_network=allow_network, workdir=workdir, listed=listed,
-            listings=listings,
+            listings=listings, seen=seen,
         )
         since_only = []
         if since is not None:

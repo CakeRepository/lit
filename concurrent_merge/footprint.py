@@ -12,6 +12,7 @@ reading other data, and a prediction alone cannot authorize a protected status.
 
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
+from functools import lru_cache
 from hashlib import sha256
 import json
 import copy
@@ -471,11 +472,18 @@ def file_digest(path):
         return "unreadable"
 
 
+@lru_cache(maxsize=65536)
+def _ignored(name, patterns):
+    """A plan asks this about the same few hundred names for every unit's record."""
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
 def environment(env, ignore):
+    ignore = tuple(ignore)
     return {
         name: sha256(value.encode("utf8", "surrogateescape")).hexdigest()
         for name, value in sorted(env.items())
-        if not any(fnmatchcase(name, pattern) for pattern in ignore)
+        if not _ignored(name, ignore)
     }
 
 
@@ -769,9 +777,10 @@ def environment_changes(manifest, env, ignore=()):
     ignores does not count: a record written before a variable was declared
     run-specific still holds it, and must not fail every check after."""
     current = environment(env, [*manifest["ignored_environment"], *ignore])
+    ignore = tuple(ignore)
     recorded = {
         name: digest for name, digest in manifest["environment"].items()
-        if not any(fnmatchcase(name, pattern) for pattern in ignore)
+        if not _ignored(name, ignore)
     }
     return [
         dict(kind="environment", name=name)
@@ -782,9 +791,18 @@ def environment_changes(manifest, env, ignore=()):
 
 def compare(
     manifest, commit, entries, *, env=None, host=False, allow_network=False,
-    workdir=None, listed=None, listings="exact",
+    workdir=None, listed=None, listings="exact", seen=None,
 ):
-    """Every recorded input of manifest that differs in the candidate's entries."""
+    """Every recorded input of manifest that differs in the candidate's entries.
+
+    seen: digests by path that the caller keeps while it compares many records with one state of the machine."""
+    def digest_now(path):
+        if seen is None:
+            return file_digest(path)
+        if path not in seen:
+            seen[path] = file_digest(path)
+        return seen[path]
+
     reasons = []
     for reason in manifest["incomplete"]:
         reasons.append(dict(kind="incomplete", detail=reason))
@@ -797,7 +815,7 @@ def compare(
         )
     for path, digest in (manifest.get("git_static") or {}).items():
         if workdir is not None:
-            if file_digest(os.path.join(workdir, path)) != digest:
+            if digest_now(os.path.join(workdir, path)) != digest:
                 reasons.append(dict(kind="changed", path=path))
         elif commit != manifest["commit"]:
             reasons.append(dict(kind="revision", detail="the job looked at the checkout's Git directory",
@@ -824,7 +842,7 @@ def compare(
     for path, digest in manifest["untracked"].items():
         if workdir is None:
             reasons.append(dict(kind="untracked", path=path))
-        elif file_digest(os.path.join(workdir, path)) != digest:
+        elif digest_now(os.path.join(workdir, path)) != digest:
             reasons.append(dict(kind="changed", path=path))
     checked = ["checkout"]
     if env is not None:
@@ -835,7 +853,7 @@ def compare(
         for path, digest in manifest["external"].items():
             if any(under(path, prefix) for prefix in MACHINE_LOCAL):
                 continue
-            if file_digest(path) != digest:
+            if digest_now(path) != digest:
                 reasons.append(dict(kind="host", path=path))
     return reasons, checked
 
