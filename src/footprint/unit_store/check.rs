@@ -24,15 +24,19 @@ fn members<'a>(row: &'a Value, key: &str) -> Result<BTreeSet<&'a str>> {
 struct Coverage<'a> {
     ran: BTreeSet<&'a str>,
     skipped: BTreeSet<&'a str>,
+    failed: BTreeSet<&'a str>,
+    unsound: BTreeSet<&'a str>,
 }
 
 fn coverage<'a>(row: &'a Value, expected: &BTreeSet<&str>, mode: &str) -> Result<Coverage<'a>> {
-    if count(row, "exit_code")? != 0
-        || !row.field("failed")?.array()?.is_empty()
-        || !row.field("unsound")?.array()?.is_empty()
-        || !row.field("failed_reads")?.object()?.is_empty()
+    let failed = members(row, "failed")?;
+    let unsound = members(row, "unsound")?;
+    let reads = row.field("failed_reads")?.object()?;
+    if count(row, "exit_code")? != usize::from(!failed.is_empty())
+        || reads.len() != failed.len()
+        || !failed.iter().all(|name| reads.contains_key(*name))
     {
-        return Err("Shard reported a failure or incomplete verdict".into());
+        return Err("Inconsistent shard failure evidence".into());
     }
     let ran = members(row, "shard_executed")?;
     let skipped = members(row, "shard_skipped")?;
@@ -48,6 +52,7 @@ fn coverage<'a>(row: &'a Value, expected: &BTreeSet<&str>, mode: &str) -> Result
         .ok_or("Invalid shard batch exit code")?;
         let traced = count(batch, "traced")?;
         if batch.field("traced_after")?.boolean()? != (traced > 0)
+            || traced < failed.len()
             || traced > ran.len()
             || (code == 0) != (traced == 0)
         {
@@ -81,7 +86,15 @@ fn coverage<'a>(row: &'a Value, expected: &BTreeSet<&str>, mode: &str) -> Result
     {
         return Err("Inconsistent shard execution or reuse".into());
     }
-    Ok(Coverage { ran, skipped })
+    if !failed.is_subset(&ran) || !failed.intersection(&reusable).eq(unsound.iter()) {
+        return Err("Inconsistent shard failure evidence".into());
+    }
+    Ok(Coverage {
+        ran,
+        skipped,
+        failed,
+        unsound,
+    })
 }
 
 fn worker(row: &Value, shards: usize) -> Result<usize> {
@@ -96,7 +109,7 @@ fn worker(row: &Value, shards: usize) -> Result<usize> {
 
 pub(super) fn run(argv: &[String]) -> Result<i32> {
     let err = |s| args::error("check-shards", HELP, s);
-    let args = Args::parse(
+    let args = Args::with_options(
         argv,
         &[
             "--shard-run",
@@ -107,6 +120,8 @@ pub(super) fn run(argv: &[String]) -> Result<i32> {
             "--units-file",
             "--pin-file",
         ],
+        &["--report-failures"],
+        &[],
     )
     .map_err(err)?;
     let run = args.required("--shard-run").map_err(err)?;
@@ -141,7 +156,9 @@ pub(super) fn run(argv: &[String]) -> Result<i32> {
     let mut owners = BTreeMap::new();
     let mut plan = None;
     let mut ran = 0;
-    for path in args.positional {
+    let mut failed = BTreeSet::new();
+    let mut unsound = BTreeSet::new();
+    for path in &args.positional {
         let row = paths::read(Path::new(path))?;
         if [
             ("shard_run", run),
@@ -167,6 +184,8 @@ pub(super) fn run(argv: &[String]) -> Result<i32> {
         }
         let group = coverage(&row, &expected, mode)?;
         ran += group.ran.len();
+        failed.extend(group.failed.into_iter().map(str::to_owned));
+        unsound.extend(group.unsound.into_iter().map(str::to_owned));
         for name in group.ran.union(&group.skipped) {
             if !expected.contains(name)
                 || (i != 0 && pinned.contains(*name))
@@ -185,17 +204,29 @@ pub(super) fn run(argv: &[String]) -> Result<i32> {
     if plan.as_ref() != Some(&hash) {
         return Err("Shard ownership does not match the plan".into());
     }
-    let summary = object([
-        ("job", job.into()),
-        ("commit", commit.into()),
-        ("mode", mode.into()),
-        ("shard_run", run.into()),
-        ("shard_plan", Value::String(hash)),
-        ("shards", (shards as u64).into()),
-        ("units", (units.len() as u64).into()),
-        ("ran", (ran as u64).into()),
-        ("reused", ((units.len() - ran) as u64).into()),
+    // A partial attempt cannot supply retry names. Wait for every worker
+    // and verify ownership before emitting any failure report.
+    let mut summary = Map::from([
+        ("job".into(), job.into()),
+        ("commit".into(), commit.into()),
+        ("mode".into(), mode.into()),
+        ("shard_run".into(), run.into()),
+        ("shard_plan".into(), Value::String(hash)),
+        ("shards".into(), (shards as u64).into()),
+        ("units".into(), (units.len() as u64).into()),
+        ("ran".into(), (ran as u64).into()),
+        ("reused".into(), ((units.len() - ran) as u64).into()),
     ]);
-    println!("{}", paths::sorted(&summary, true));
-    Ok(0)
+    let code = if failed.is_empty() {
+        0
+    } else if args.has("--report-failures") {
+        summary.insert("exit_code".into(), 1u64.into());
+        summary.insert("failed".into(), names(&failed));
+        summary.insert("unsound".into(), names(&unsound));
+        1
+    } else {
+        return Err("Shard reported a failure or incomplete verdict".into());
+    };
+    println!("{}", paths::sorted(&Value::Object(summary), true));
+    Ok(code)
 }

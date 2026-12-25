@@ -6,6 +6,14 @@ from .shards import fingerprint, plan_key, validate_run
 from .unit_store import job_dir
 
 
+class ShardFailures(ValueError):
+    """All workers accounted for, but at least one executed test failed."""
+
+    def __init__(self, summary, failed, unsound):
+        super().__init__("Shard reported a failure or incomplete verdict")
+        self.report = dict(summary, exit_code=1, failed=sorted(failed), unsound=sorted(unsound))
+
+
 def _names(row, key):
     names = row.get(key)
     if (not isinstance(names, list) or any(not isinstance(n, str) for n in names)
@@ -22,9 +30,12 @@ def _count(row, key):
 
 
 def _coverage(row, expected, mode):
-    if (_count(row, "exit_code") or row.get("failed") != [] or row.get("unsound") != []
-            or row.get("failed_reads") != {}):
-        raise ValueError("Shard reported a failure or incomplete verdict")
+    failed = _names(row, "failed")
+    unsound = _names(row, "unsound")
+    reads = row.get("failed_reads")
+    if (_count(row, "exit_code") != int(bool(failed))
+            or not isinstance(reads, dict) or reads.keys() != failed):
+        raise ValueError("Inconsistent shard failure evidence")
     ran = _names(row, "shard_executed")
     skipped = _names(row, "shard_skipped")
     batch = row.get("batch", {})
@@ -34,7 +45,7 @@ def _coverage(row, expected, mode):
         code, traced = batch.get("exit_code"), _count(batch, "traced")
         if (type(code) is not int or not -(2**31) <= code < 2**31
                 or batch.get("traced_after") is not bool(traced)
-                or traced > len(ran) or (code == 0) != (traced == 0)):
+                or not len(failed) <= traced <= len(ran) or (code == 0) != (traced == 0)):
             raise ValueError("Inconsistent shard batch retry")
     reusable = _names(row, "reusable")
     decisions = row.get("decisions")
@@ -50,7 +61,9 @@ def _coverage(row, expected, mode):
             or (mode == "shadow" and reused != 0)
             or (mode == "enforce" and (reused + audited != len(reusable) or len(ran & reusable) > audited))):
         raise ValueError("Inconsistent shard execution or reuse")
-    return ran, skipped
+    if not failed <= ran or unsound != failed & reusable:
+        raise ValueError("Inconsistent shard failure evidence")
+    return ran, skipped, failed, unsound
 
 
 def check_shards(receipts, *, run, job, commit, mode, shards, units, pinned=()):
@@ -66,6 +79,7 @@ def check_shards(receipts, *, run, job, commit, mode, shards, units, pinned=()):
 
     workers, owners, ran = set(), {}, 0
     plan = None
+    failed, unsound = set(), set()
     for row in receipts:
         if (not isinstance(row, dict) or row.get("shard_run") != run
                 or row.get("job") != job or row.get("commit") != commit or row.get("mode") != mode):
@@ -80,7 +94,9 @@ def check_shards(receipts, *, run, job, commit, mode, shards, units, pinned=()):
         if not isinstance(row.get("shard_plan"), str) or (plan is not None and plan != row["shard_plan"]):
             raise ValueError("Missing or conflicting shard plans")
         plan = row["shard_plan"]
-        executed, skipped = _coverage(row, expected, mode)
+        executed, skipped, failures, misses = _coverage(row, expected, mode)
+        failed.update(failures)
+        unsound.update(misses)
         ran += len(executed)
         for name in executed | skipped:
             if name not in expected or name in owners or (name in pins and worker != 0):
@@ -91,5 +107,10 @@ def check_shards(receipts, *, run, job, commit, mode, shards, units, pinned=()):
     key = plan_key(job, commit, mode, shards, names, pins)
     if plan != fingerprint(key, [owners[n] for n in names]):
         raise ValueError("Shard ownership does not match the plan")
-    return dict(job=job, commit=commit, mode=mode, shard_run=run, shard_plan=plan,
-                shards=shards, units=len(names), ran=ran, reused=len(names) - ran)
+    summary = dict(job=job, commit=commit, mode=mode, shard_run=run, shard_plan=plan,
+                   shards=shards, units=len(names), ran=ran, reused=len(names) - ran)
+    # Never offer a partial retry list. A missing worker or conflicting plan
+    # invalidates the attempt even if another worker reported a test failure.
+    if failed:
+        raise ShardFailures(summary, failed, unsound)
+    return summary

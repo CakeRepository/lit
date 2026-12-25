@@ -1040,6 +1040,8 @@ def main():
     check.add_argument("--shards", required=True, type=int)
     check.add_argument("--units-file", required=True, type=Path, help="Expected unit names, one per line")
     check.add_argument("--pin-file", type=Path, help="Same pin list as the workers")
+    check.add_argument("--report-failures", action="store_true",
+                       help="Report a complete failed attempt as JSON and exit 1")
     check.add_argument("receipts", nargs="+", type=Path, help="One cached-units receipt per worker")
     dotnet_units = cmds.add_parser(
         "dotnet-units",
@@ -1292,16 +1294,22 @@ def main():
         elif args.action == "cached-units":
             return run_cached_units(args)
         elif args.action == "check-shards":
-            from .check_shards import check_shards
+            from .check_shards import ShardFailures, check_shards
 
             def lines(path):
                 return [s.strip() for s in path.read_text(encoding="utf8").splitlines() if s.strip()]
 
-            result = check_shards(
-                (json.loads(path.read_text(encoding="utf8")) for path in args.receipts),
-                run=args.shard_run, job=args.job, commit=args.commit, mode=args.mode, shards=args.shards,
-                units=lines(args.units_file), pinned=lines(args.pin_file) if args.pin_file else [],
-            )
+            try:
+                result = check_shards(
+                    (json.loads(path.read_text(encoding="utf8")) for path in args.receipts),
+                    run=args.shard_run, job=args.job, commit=args.commit, mode=args.mode, shards=args.shards,
+                    units=lines(args.units_file), pinned=lines(args.pin_file) if args.pin_file else [],
+                )
+            except ShardFailures as error:
+                if not args.report_failures:
+                    raise
+                print(json.dumps(error.report, sort_keys=True, indent=2))
+                return 1
             print(json.dumps(result, sort_keys=True, indent=2))
             return 0
         elif args.action == "dotnet-units":

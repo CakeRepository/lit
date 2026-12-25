@@ -801,7 +801,7 @@ class SignedProofCLI(unittest.TestCase):
             # identical bytes with compressors that diverge on real ledgers.
             tracked = {f"src/{i}.py": ["100644", hashlib.sha256(str(i).encode()).hexdigest()] for i in range(900)}
             bundle = dict(kind="lit-unit-footprints", commit=commit, tree=tree, tracked=tracked,
-                          units={"tests/café": dict(exit_code=0, incomplete=[], tracked=list(tracked), seconds=1.25)})
+                          units={"tests/cafÃƒÂ©": dict(exit_code=0, incomplete=[], tracked=list(tracked), seconds=1.25)})
             (units / "pass.json").write_text(json.dumps(bundle), encoding="utf8")
             (units / "stale.json").write_text(json.dumps(dict(bundle, commit="b"*40)), encoding="utf8")
 
@@ -841,7 +841,7 @@ class SignedProofCLI(unittest.TestCase):
             self.assertEqual(sig.read_bytes(), signed)
             self.assertIn("Took 1 tests files", command("take", "--remote", "origin", *common, "--quorum", "2", "--into", "verified"))
             index = json.loads((work / "verified/tests/proof-signers.json").read_text())
-            self.assertEqual(index, {"tests/café": ["one", "two"]})
+            self.assertEqual(index, {"tests/cafÃƒÂ©": ["one", "two"]})
             (work / "reset.json").write_text(json.dumps(dict(kind="lit-audit-book", signers={
                 "one": {"reset": "2099-01-01T00:00:00+00:00"}})))
             command("take", "--remote", "origin", *common, "--quorum", "2", "--audit-book", "reset.json", "--into", "after-reset")
@@ -888,7 +888,7 @@ class SignedProofCLI(unittest.TestCase):
             directory.mkdir(parents=True)
             for who in ("one", "two", "inconsistent"):
                 for name in ("mixed", "changed"):
-                    children = ["café", who if name == "changed" else "lib"]
+                    children = ["cafÃƒÂ©", who if name == "changed" else "lib"]
                     digest = hashlib.sha256("\0".join(children).encode()).hexdigest()
                     listings = ["src"] if (name, who) == ("mixed", "one") else {"src": digest}
                     unit = dict(exit_code=0, incomplete=[], tracked=[], listings=listings)
@@ -1393,6 +1393,31 @@ class FootprintRecordingCLI(unittest.TestCase):
             b = [run("retry", 1, "b.test", 0), run("retry", 2, "b.test", 1)]
             check("first", *a)
             check("retry", *b)
+            def report(*paths, code):
+                result = lit(root, {}, "check-shards", "--report-failures", "--job", "tests",
+                             "--shard-run", "first", "--mode", "shadow", "--commit", commit,
+                             "--units-file", "expected", "--shards", "2", *paths)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code == 2:
+                    self.assertEqual(result.stdout, "")
+                else:
+                    return json.loads(result.stdout)
+
+            failed = report(*reversed(a), code=1)
+            self.assertEqual((failed["exit_code"], failed["failed"], failed["unsound"]), (1, ["a.test"], []))
+            self.assertEqual((failed["ran"], failed["shard_run"]), (4, "first"))
+            # A real test failure cannot hide another worker's missing or foreign result.
+            report(a[0], code=2)
+            report(a[0], b[1], code=2)
+            report(a[0], a[0], code=2)
+            row = json.loads((root / a[0]).read_text())
+            for bad in (dict(exit_code=0), dict(exit_code=2), dict(failed_reads={}),
+                        dict(failed=["a.test"] * 2), dict(unsound=["a.test"]),
+                        dict(failed=["b.test"], failed_reads={"b.test": {}}),
+                        dict(batch=dict(exit_code=0, files=2, traced=0, traced_after=False))):
+                with self.subTest(bad=bad):
+                    (root / "bad.json").write_text(json.dumps({**row, **bad}))
+                    report("bad.json", a[1], code=2)
             mixed = [b[0], a[1]]
             rows = [json.loads((root / p).read_text()) for p in mixed]
             self.assertEqual([r["exit_code"] for r in rows], [0, 0])
@@ -1406,6 +1431,7 @@ class FootprintRecordingCLI(unittest.TestCase):
             good = check("clean", *reversed(clean), code=0)
             self.assertEqual((good["units"], good["ran"], good["reused"]), (4, 4, 0))
             self.assertEqual(good["shard_plan"], rows[0]["shard_plan"])
+            self.assertEqual(check("clean", "--report-failures", *clean, code=0), good)
             check("later", *clean)
             check("clean", clean[0])
             check("clean", clean[0], clean[0])

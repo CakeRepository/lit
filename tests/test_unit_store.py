@@ -185,6 +185,30 @@ class UnitStoreTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 check_shards([{**rows[0], **change}, *rows[1:]], **scope)
 
+    def test_failed_audit_is_only_reported_after_checking_all_workers(self):
+        from concurrent_merge.check_shards import ShardFailures, check_shards
+
+        self.run_units()
+        units = ["tests/test_a.py", "tests/test_b.py"]
+        rows = [self.run_units(mode="enforce", audit_rate=1, shard_run="audit",
+                               shards=2, shard=i)[0] for i in range(2)]
+        scope = dict(job="unit", commit=rows[0]["commit"], mode="enforce", shards=2,
+                     run="audit", units=units)
+        for row in rows:
+            failed, = row["shard_executed"]
+            row.update(exit_code=1, failed=[failed], unsound=[failed], failed_reads={failed: {}})
+        with self.assertRaises(ShardFailures) as raised:
+            check_shards(reversed(rows), **scope)
+        self.assertEqual(raised.exception.report["failed"], units)
+        self.assertEqual(raised.exception.report["unsound"], units)
+        for change in (dict(unsound=[]), dict(exit_code=True),
+                       dict(batch=dict(files=1, exit_code=0, traced_after=False, traced=0)),
+                       dict(shard_plan="0" * 64), dict(failed_reads={"other": {}})):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError) as error:
+                    check_shards([rows[0], {**rows[1], **change}], **scope)
+                self.assertNotIsInstance(error.exception, ShardFailures)
+
     def test_shard_receipts_are_opt_in_and_require_execution(self):
         from concurrent_merge.check_shards import check_shards
         legacy, _ = self.run_units(mode="enforce")
@@ -454,7 +478,7 @@ class BunBatchTests(unittest.TestCase):
             with self.subTest(other=other):
                 text = self.failure + other + ":\n(fail) second\n" + self.summary
                 self.assertIsNone(batch_failures("bun", text, ["a.test.ts", other]))
-        self.assertEqual(batch_failures("bun", self.failure + self.summary, ["a.test.ts", "ui/é.test.mjs"]),
+        self.assertEqual(batch_failures("bun", self.failure + self.summary, ["a.test.ts", "ui/Ã©.test.mjs"]),
                          {"a.test.ts"})
 
     def test_success_cannot_contradict_the_dispatch(self):
