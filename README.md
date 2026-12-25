@@ -573,6 +573,10 @@ Pass the same `--pin-file` to both commands if used. The ID starts with an ASCII
 
 With `--shard-run`, each receipt records the attempt, the names dispatched to the test runner (`shard_executed`) and those reused by this worker (`shard_skipped`). `check-shards` rebuilds the assignment from those names and the coordinator's inputs without opening a worker's cache. It requires a nonempty suite, every worker including idle ones, the expected attempt, successful final verdicts and exactly one owner per test. A missing or legacy receipt, a changed assignment or a failed check exits nonzero. On success it prints the combined run and reuse counts.
 
+If you need to diagnose a failed run, add `--report-failures`. A passing attempt still exits 0. A complete attempt with test failures exits 1 and prints the summary with `exit_code: 1`, `failed` and `unsound` (failures predicted reusable). Missing or inconsistent evidence exits 2 without a report. Without this option both kinds of failure exit 2.
+
+Only consider a retry after checking that each worker's own process status matches its receipt. One test failure cannot explain a different worker's crash. A failure report never establishes a pass. Keep the original report and record any retry separately.
+
 This checks consistency among trusted receipts. A run ID is public. It cannot authenticate the workers or distinguish retries given the same ID. The runner must actually execute its arguments. Keep normal CI status, audit, artifact provenance and review requirements in place.
 
 ### Signed results from other machines
