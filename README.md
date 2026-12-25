@@ -442,6 +442,8 @@ An audit failure still needs investigation. Check for missing inputs, ignored en
 
 An SDK build can change the Git revision in `AssemblyInformationalVersionAttribute` while leaving method bodies unchanged. In `dotnet-units`, a class that reaches a recognized assembly metadata read depends on the bytes of every project assembly in the map. The target assembly can be chosen at runtime. This includes calls through helpers, assembly and module attribute APIs, assembly names, module version IDs and file version information. Dynamic type lookups also count these bytes when the mapped program contains a reader.
 
+A test can also read an assembly version through a type name. For example, `typeof(List<Widget>).FullName` includes the assembly identity of `Widget`. Methods that call `Type.AssemblyQualifiedName` or `Type.FullName` depend on the names of project types and the identities of the assemblies that define them. Moving a type or changing an assembly version can rerun those tests. A new informational version alone leaves this dependency unchanged. The full assembly checks above still apply whenever a test also reads that metadata.
+
 The first validation after upgrading reruns affected classes with older keys. Other classes retain their existing keys. A rebuild can cause extra tests if the compiler changes unrelated bytes in an assembly. Keep all readers up to date. The map follows calls in your own assemblies and cannot infer every read hidden inside a third-party library or an external process. Run a full sweep when that distinction matters.
 
 ### Interrupted .NET test runs
