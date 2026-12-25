@@ -6,7 +6,7 @@
 //! the exit code, stdout and stderr, every file left in the folder (JSON files
 //! parsed, so key order and layout do not matter), and the refs of every Git
 //! repository in it. What may differ, because it differs between any two runs:
-//! the folder itself, the random part of a batch-XXXXXXXX run folder, ISO 8601
+//! the folder itself, the random part of a new batch-XXXXXXXX folder, ISO 8601
 //! times, durations in "seconds" fields, and the contents of test logs (*.log),
 //! which hold the test command's own output. Batch commits are made at
 //! SOURCE_DATE_EPOCH, which parity pins, so commit IDs must match exactly.
@@ -110,7 +110,9 @@ pub fn run(o: &Options) -> Result<Report, (String, Option<PathBuf>)> {
     let mut sides = Vec::new();
     for name in ["python", "rust"] {
         let dir = work.join(name);
-        copy_tree(&o.source, &dir).map_err(|e| fail(format!("copy inputs: {e}")))?;
+        let mut input_batches = BTreeSet::new();
+        copy_inputs(&o.source, &dir, &mut input_batches)
+            .map_err(|e| fail(format!("copy inputs: {e}")))?;
         let mut cmd = Command::new(&o.program);
         // Dispatch outside the observed job environment. A job may use, or
         // record a digest of, every variable it inherits.
@@ -154,7 +156,7 @@ pub fn run(o: &Options) -> Result<Report, (String, Option<PathBuf>)> {
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .output()
             .map_err(|e| fail(format!("run {}: {e}", o.program.display())))?;
-        let renames = rename_runs(&dir).map_err(|e| fail(e.to_string()))?;
+        let renames = rename_runs(&dir, &input_batches).map_err(|e| fail(e.to_string()))?;
         let n = Normalizer {
             dir: &dir,
             renames,
@@ -265,13 +267,24 @@ fn excerpt(a: &Side, b: &Side, x: &str, y: &str) -> String {
 
 /// Copies src to dst, keeping modes and symlinks.
 pub fn copy_tree(src: &Path, dst: &Path) -> io::Result<()> {
+    copy_inputs(src, dst, &mut BTreeSet::new())
+}
+
+// A run already in the fixture has the same identity on both sides. Remember
+// its name at copy time, before the command can move or delete it. Normalizer
+// replaces names in text and refs too, so reserve them across the entire copy.
+fn copy_inputs(src: &Path, dst: &Path, input_batches: &mut BTreeSet<String>) -> io::Result<()> {
     let info = fs::symlink_metadata(src)?;
     if info.is_dir() {
         fs::create_dir_all(dst)?;
         fs::set_permissions(dst, info.permissions())?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            let name = entry.file_name();
+            if let Some(id) = name.to_str().filter(|id| id.starts_with("batch-")) {
+                input_batches.insert(id.to_owned());
+            }
+            copy_inputs(&entry.path(), &dst.join(name), input_batches)?;
         }
     } else if info.file_type().is_symlink() {
         let target = fs::read_link(src)?;
@@ -301,11 +314,18 @@ fn is_git_dir(path: &Path) -> bool {
     path.join("HEAD").is_file() && path.join("objects").is_dir()
 }
 
-/// Gives each batch-XXXXXXXX folder, oldest first, a stable name (batch-1,
-/// batch-2, ...) so the two sides line up, and returns the renames.
-fn rename_runs(dir: &Path) -> io::Result<HashMap<String, String>> {
+/// Number only newly generated runs, oldest first. Copy order and later
+/// writes cannot change which prior receipt is compared with which.
+fn rename_runs(
+    dir: &Path,
+    input_batches: &BTreeSet<String>,
+) -> io::Result<HashMap<String, String>> {
     let mut renames = HashMap::new();
-    fn visit(dir: &Path, renames: &mut HashMap<String, String>) -> io::Result<()> {
+    fn visit(
+        dir: &Path,
+        input_batches: &BTreeSet<String>,
+        renames: &mut HashMap<String, String>,
+    ) -> io::Result<()> {
         if is_git_dir(dir) {
             return Ok(());
         }
@@ -317,25 +337,27 @@ fn rename_runs(dir: &Path) -> io::Result<HashMap<String, String>> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_run_folder(&name) {
+            if is_run_folder(&name) && !input_batches.contains(&name) {
                 runs.push((entry.metadata()?.modified()?, name));
             } else {
                 subdirs.push(entry.path());
             }
         }
         runs.sort();
-        for (i, (_, name)) in runs.iter().enumerate() {
-            let stable = format!("batch-{}", i + 1);
-            fs::rename(dir.join(name), dir.join(&stable))?;
+        let labels = (1..)
+            .map(|i| format!("batch-{i}"))
+            .filter(|id| !input_batches.contains(id));
+        for ((_, name), stable) in runs.into_iter().zip(labels) {
+            fs::rename(dir.join(&name), dir.join(&stable))?;
             subdirs.push(dir.join(&stable));
-            renames.insert(name.clone(), stable);
+            renames.insert(name, stable);
         }
         for sub in subdirs {
-            visit(&sub, renames)?;
+            visit(&sub, input_batches, renames)?;
         }
         Ok(())
     }
-    visit(dir, &mut renames)?;
+    visit(dir, input_batches, &mut renames)?;
     Ok(renames)
 }
 
@@ -763,6 +785,68 @@ mod tests {
             d.len() == 1 && d[0].contains("repo.git/(refs) differs"),
             "{d:?}"
         );
+    }
+
+    fn two_prior_runs(dir: &Path) {
+        for (id, value) in [("batch-aaaaaaaa", "one"), ("batch-bbbbbbbb", "two")] {
+            let run = dir.join("runs").join(id);
+            fs::create_dir_all(&run).unwrap();
+            fs::write(run.join("value"), value).unwrap();
+        }
+    }
+
+    #[test]
+    fn prior_runs_keep_their_names_regardless_of_copy_order() {
+        let r = run_sh(
+            r#"set -e
+            touch -t 202601010000 runs/batch-aaaaaaaa
+            touch -t 202601020000 runs/batch-bbbbbbbb
+            if [ "$(basename "$PWD")" = rust ]; then
+                touch -t 202601030000 runs/batch-aaaaaaaa
+            fi
+            echo runs/batch-aaaaaaaa/value"#,
+            two_prior_runs,
+        );
+        assert_eq!(r.rust.stdout, "runs/batch-aaaaaaaa/value\n");
+        assert!(done(r).is_empty());
+    }
+
+    #[test]
+    fn reversing_the_times_cannot_hide_a_swap_of_prior_results() {
+        let diffs = done(run_sh(
+            r#"set -e
+            touch -t 202601010000 runs/batch-aaaaaaaa
+            touch -t 202601020000 runs/batch-bbbbbbbb
+            if [ "$(basename "$PWD")" = rust ]; then
+                printf two > runs/batch-aaaaaaaa/value
+                printf one > runs/batch-bbbbbbbb/value
+                touch -t 202601030000 runs/batch-aaaaaaaa
+            fi"#,
+            two_prior_runs,
+        ));
+        assert_eq!(diffs.len(), 2, "{diffs:?}");
+        assert!(diffs[0].starts_with("runs/batch-aaaaaaaa/value differs"));
+        assert!(diffs[1].starts_with("runs/batch-bbbbbbbb/value differs"));
+    }
+
+    #[test]
+    fn new_runs_avoid_labels_already_in_the_fixture() {
+        let r = run_sh(
+            r#"set -e
+            id=batch-cccccccc
+            if [ "$(basename "$PWD")" = rust ]; then id=batch-dddddddd; fi
+            mkdir "runs/$id"
+            echo "$id" > "runs/$id/value"
+            echo "batch-1 batch-aaaaaaaa $id""#,
+            |dir| {
+                two_prior_runs(dir);
+                fs::write(dir.join("runs/batch-1"), "fixture").unwrap();
+            },
+        );
+        assert_eq!(r.rust.stdout, "batch-1 batch-aaaaaaaa batch-2\n");
+        assert_eq!(r.rust.files["runs/batch-1"], "fixture");
+        assert_eq!(r.rust.files["runs/batch-2/value"], "batch-2\n");
+        assert!(done(r).is_empty());
     }
 
     #[test]
