@@ -162,6 +162,7 @@ sealed class ProgramMap
     readonly string resources;
     readonly string wholeProgram;
     readonly string assemblyImages;
+    readonly string qualifiedNames;
     readonly bool anyAssemblyReader;
 
     public ProgramMap(List<string> paths)
@@ -196,6 +197,14 @@ sealed class ProgramMap
             });
         }
         foreach (var m in modules) IndexTypes(m);
+        // Type names in IL omit their assembly. At runtime even FullName includes the
+        // assembly identities of closed generic arguments. Bind each definition to
+        // its owner without including informational versions or debug build IDs.
+        qualifiedNames = Sha(JsonSerializer.Serialize(modules.Select(m => new
+        {
+            assembly = m.Md.GetAssemblyDefinition().GetAssemblyName().FullName,
+            types = m.Md.TypeDefinitions.Select(h => TypeDefName(m.Md, h)).OrderBy(n => n, StringComparer.Ordinal),
+        }).OrderBy(m => m.assembly, StringComparer.Ordinal)));
         foreach (var m in modules) IndexMembers(m);
         // Reflection can choose the assembly at runtime. Bind the full set of own images once.
         assemblyImages = Sha(string.Join("\n", modules.Select(m => m.WholeHash).OrderBy(h => h, StringComparer.Ordinal)));
@@ -577,6 +586,9 @@ sealed class ProgramMap
                     if (ReflectApis.Contains(simple)) rec.Reflects = true;
                     if (ResourceApis.Contains(simple)) rec.Resources = true;
                     if (ReadsAssemblyMetadata(simple, key)) rec.AssemblyMetadata = true;
+                    // Include this in the method hash so callers and dynamic lookups inherit it.
+                    if (simple is "System.Type::get_AssemblyQualifiedName" or "System.Type::get_FullName")
+                        text.Append(" type-names ").Append(qualifiedNames);
                     break;
                 }
                 case OperandType.InlineField:

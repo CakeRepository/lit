@@ -68,12 +68,12 @@ class ProgramMap(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.root, ignore_errors=True)
 
-    def build(self, lib_source, test_source=TESTS):
+    def build(self, lib_source, test_source=TESTS, *, lib_properties=""):
         work = Path(tempfile.mkdtemp(dir=self.root))
         (work / "Lib").mkdir()
         (work / "Tests").mkdir()
         (work / "Lib" / "Lib.cs").write_text(lib_source)
-        (work / "Lib" / "Lib.csproj").write_text(PROJECT.format(major=MAJOR, extra=""))
+        (work / "Lib" / "Lib.csproj").write_text(PROJECT.format(major=MAJOR, extra=lib_properties))
         (work / "Tests" / "Tests.cs").write_text(test_source)
         (work / "Tests" / "Tests.csproj").write_text(PROJECT.format(
             major=MAJOR, extra='<ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>'))
@@ -115,6 +115,28 @@ public class ProviderTests { [Fact] public void Read() {
         self.assertEqual({n for n in before if before[n] != after[n]}, {
             "Tests.DirectTests", "Tests.HelperTests", "Tests.NameTests", "Tests.IdTests",
             "Tests.StaticTests", "Tests.ProviderTests", "Tests.LookupTests",
+        })
+
+    def test_qualified_type_names_track_identity_but_ignore_informational_stamps(self):
+        tests = TESTS + """
+public class QualifiedTests { [Fact] public void Read() { _ = typeof(Lib.Config).AssemblyQualifiedName; } }
+public static class Label { public static string? Of(System.Type t) => t.FullName; }
+public class GenericTests { [Fact] public void Read() {
+    _ = Label.Of(typeof(System.Collections.Generic.List<Lib.Config>));
+} }
+"""
+
+        def keys(version, stamp):
+            properties = (f"<PropertyGroup><AssemblyVersion>{version}.0.0.0</AssemblyVersion>"
+                          f"<InformationalVersion>{stamp}</InformationalVersion></PropertyGroup>")
+            return self.keys(self.build(LIB, tests, lib_properties=properties))
+
+        before = keys(1, "first")
+        self.assertEqual(before, keys(1, "second"))
+        after = keys(2, "first")
+        self.assertEqual(before.keys(), after.keys())
+        self.assertEqual({n for n in before if before[n] != after[n]}, {
+            "Tests.QualifiedTests", "Tests.GenericTests", "Tests.LookupTests",
         })
 
     def test_a_change_reruns_only_the_classes_that_reach_it(self):
@@ -212,6 +234,45 @@ class Records(unittest.TestCase):
         return dotnet_units.run_dotnet_units(
             self.store, "t", self.work, self.work / "out" / "Tests.dll",
             ["python3", "runner.py", "{filter}"], mode=mode, jobs=2)
+
+    def test_assembly_version_change_reruns_a_failing_qualified_name_check(self):
+        (self.work / "Tests/Tests.cs").write_text("""
+namespace Probe;
+public sealed class FactAttribute : System.Attribute { }
+public class NameTests {
+    [Fact] public static bool Check() => typeof(Lib.Config).AssemblyQualifiedName!.Contains("Version=1.0.0.0");
+}
+public class MathTests { [Fact] public static bool Check() => Lib.Math2.Add(1, 2) == 3; }
+class Program {
+    static int Main(string[] args) {
+        var filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("NameTests.")) && !NameTests.Check()) return 1;
+        if ((args.Length == 0 || filter.Contains("MathTests.")) && !MathTests.Check()) return 1;
+        return 0;
+    }
+}
+""")
+        tests = self.work / "Tests/Tests.csproj"
+        tests.write_text(tests.read_text().replace("<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        lib = self.work / "Lib/Lib.csproj"
+        template = lib.read_text().replace("<PropertyGroup>", "<PropertyGroup><AssemblyVersion>1.0.0.0</AssemblyVersion>")
+        lib.write_text(template)
+        self.commit()
+
+        def run(mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll",
+                ["dotnet", "out/Tests.dll", "{filter}"], mode=mode, jobs=1)
+
+        self.assertEqual(run("sweep")["recorded"], 2)
+        self.assertEqual(run("enforce")["reused"], 2)
+        lib.write_text(template.replace("1.0.0.0", "2.0.0.0"))
+        self.commit()
+        self.assertEqual(subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work).returncode, 1)
+        result = run("enforce")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["run"], ["Probe.NameTests"])
+        self.assertEqual(result["reused"], 1)
 
     def test_changed_informational_version_cannot_hide_a_real_failure(self):
         # Use a real .NET process for both the control and the filtered run. No test packages needed.
