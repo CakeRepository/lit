@@ -95,13 +95,19 @@ pub fn object<const N: usize>(entries: [(&str, Value); N]) -> Value {
 }
 
 pub fn parse(text: &str) -> Result<Value, String> {
-    parse_impl(text, None, None)
+    parse_impl(text, None, None, false)
+}
+
+/// Receipts must not depend on which occurrence of a field a reader keeps.
+pub fn parse_unique(text: &str) -> Result<Value, String> {
+    parse_impl(text, None, None, true)
 }
 
 fn parse_impl(
     text: &str,
     keys: Option<&mut Vec<String>>,
     field: Option<&str>,
+    unique: bool,
 ) -> Result<Value, String> {
     let mut p = Parser {
         s: text.as_bytes(),
@@ -109,6 +115,7 @@ fn parse_impl(
         keys,
         field,
         collect_at: field.is_none().then_some(0),
+        unique,
     };
     p.ws();
     let v = p.value(0)?;
@@ -121,7 +128,7 @@ fn parse_impl(
 
 pub fn ordered_object(text: &str) -> Result<Vec<(String, Value)>, String> {
     let mut keys = Vec::new();
-    let Value::Object(mut map) = parse_impl(text, Some(&mut keys), None)? else {
+    let Value::Object(mut map) = parse_impl(text, Some(&mut keys), None, false)? else {
         return Err("Expected a JSON object".into());
     };
     Ok(keys
@@ -136,7 +143,7 @@ pub fn ordered_object(text: &str) -> Result<Vec<(String, Value)>, String> {
 /// Preserve the dependency manifest's assembly order, which enters legacy program hashes.
 pub fn ordered_field(text: &str, field: &str) -> Result<Vec<(String, Value)>, String> {
     let mut keys = Vec::new();
-    let v = parse_impl(text, Some(&mut keys), Some(field))?;
+    let v = parse_impl(text, Some(&mut keys), Some(field), false)?;
     let Some(child) = v.get(field) else {
         return Ok(Vec::new());
     };
@@ -156,6 +163,7 @@ struct Parser<'a> {
     keys: Option<&'a mut Vec<String>>,
     field: Option<&'a str>,
     collect_at: Option<usize>,
+    unique: bool,
 }
 
 impl Parser<'_> {
@@ -179,7 +187,7 @@ impl Parser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Value, String> {
-        if depth > 512 {
+        if depth > 512 || (self.unique && depth > 32) {
             return self.err("nested too deeply");
         }
         match self.s.get(self.i) {
@@ -218,7 +226,9 @@ impl Parser<'_> {
                             }
                         }
                     }
-                    map.insert(key, v);
+                    if map.insert(key, v).is_some() && self.unique {
+                        return self.err("duplicate object key");
+                    }
                     self.ws();
                     if self.eat(",") {
                         continue;

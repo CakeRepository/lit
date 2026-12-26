@@ -1,5 +1,6 @@
 usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
                     [--artifact NAME] [--environment NAME] [--run ID]
+                    [--source-receipt NAME]
                     [--context NAME] [--prepare-job NAME --gate-job NAME]
                     [--step NAME]... [--timeline] [--source-clock]
                     [--verify-job NAME]... [--verify-step JOB=STEP]...
@@ -28,6 +29,11 @@ historical observation of the workflow, never a deployment authorization.
                    Require an Actions deployment success linked to that job
   --run ID         Inspect one run, allowing a proven descendant of the merge
                    commit. By default search only the exact merge SHA.
+  --source-receipt NAME
+                   With --run, verify the named source selection artifact.
+                   Its single JSON record must identify this branch, run and
+                   attempt, and a commit containing the merge in the workflow
+                   head's history. See README for the version 1 format.
   --context NAME   Require the PR head's trusted commit status at merge.
                    Measure from the start of its uninterrupted green streak.
   --source-clock   Estimate elapsed time from the earliest committer date
@@ -44,4 +50,5 @@ historical observation of the workflow, never a deployment authorization.
                    attempt. The first interval can include earlier attempts.
 
 Exit 0 for observed, 1 for unconfirmed, 2 for invalid or incomplete data.
-No logs, artifact contents, repository checkouts or write access required.
+Only --source-receipt downloads artifact contents. Without it the reported
+SHA is the workflow head. No logs, checkout or write access required.

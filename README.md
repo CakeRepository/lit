@@ -405,7 +405,32 @@ Read `first_observed.all_jobs.completed_at`, `merge_to_completion_seconds` and `
 - Use `--artifact` for a named release record, such as a specific channel manifest. The artifact must be unexpired, unique in the run and created during the job. GitHub's artifact metadata identifies the run, so a concurrent job could also have created it.
 - If a later release combined changes, pass its explicit `--run ID`. Lit checks Git ancestry and labels the relationship `descendant`. A later revert can leave the original commit in history.
 
-The JSON is historical evidence about the configured workflow. It cannot certify artifact contents, prove a customer installed a release or authorize a promotion. Read access to pull requests, Actions and repository contents is sufficient. Environment matching also needs read access to deployments. Lit makes only GET requests and reads no logs or artifact contents.
+The JSON is historical evidence about the configured workflow. It cannot prove a customer installed a release or authorize a promotion. Read access to pull requests, Actions and repository contents is sufficient. Environment matching also needs read access to deployments. Lit makes only GET requests and reads no logs. Only `--source-receipt` reads artifact contents.
+
+### When a workflow ships an earlier commit
+
+A workflow running on today's main can deploy yesterday's build. By default `release_sha` describes the workflow head, so a PR merged today could appear in that observation. To check the selected revision, have a trusted release workflow record its resolved source in an Actions artifact. Pass the exact run ID and artifact name.
+
+```sh
+lit delivery owner/repo --pr 123 --workflow release.yml --run 700 \
+  --job "Deploy staging" --source-receipt selected-source-700-2
+```
+
+The ZIP must contain one top-level UTF-8 JSON file. A version 1 record looks like this.
+
+```json
+{
+  "schemaVersion": 1,
+  "runId": "700",
+  "runAttempt": "2",
+  "ref": "refs/heads/main",
+  "sourceSha": "0123456789abcdef0123456789abcdef01234567"
+}
+```
+
+Use the full lowercase commit ID selected by the build. The run ID and attempt can also be positive JSON integers. If present, `releaseSha` must equal `sourceSha`. Lit checks the artifact's run, branch and workflow head, creation during the latest attempt by the end of the delivery job, size and SHA-256 digest. It reads up to 256 KiB of ZIP and 64 KiB of JSON in memory. The independent `--artifact` condition still requires creation during the job itself.
+
+The selected revision must contain the PR merge and be in the workflow head's history. Either endpoint can match exactly. With this option, `first_observed.release_sha` and `relationship` describe the selected source. `workflow_sha` identifies the workflow and `source_receipt` records the artifact ID, digest and creation time. Jobs and environment records still have to match the workflow. A digest binds the bytes to the uploaded artifact. The workflow is responsible for recording the actual build input and verifying the deployed output.
 
 Exit 0 means `observed`. Exit 1 means `unconfirmed` and includes reasons for nonmatching runs. Exit 2 means invalid input or an API or data error. A changing or incomplete listing, including a search over 1,000 results, fails the report. Recheck after the release finishes if the job is still pending.
 
