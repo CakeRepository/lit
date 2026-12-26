@@ -2401,6 +2401,132 @@ class DeliveryCLI(unittest.TestCase):
         self.assertEqual(report["first_observed"] is None, code == 1)
         return report
 
+    source_args = ("--run", "7", "--source-receipt", "selection")
+
+    def selection(self, *, source=None, archive=None, **changes):
+        import hashlib
+
+        self.run_row["run_started_at"] = "2026-01-01T00:01:15Z"
+        data = dict(schemaVersion=1, runId="7", runAttempt="2", ref="refs/heads/main",
+                    sourceSha=source or self.sha, **changes)
+        if archive is None:
+            archive = self.source_zip(json.dumps(data))
+        self.paths["actions/artifacts/13/zip"] = archive
+        meta = dict(id=13, name="selection", expired=False, created_at="2026-01-01T00:02:00Z",
+                    workflow_run=dict(id=7, head_sha=self.run_row["head_sha"], head_branch="main"),
+                    digest="sha256:" + hashlib.sha256(archive).hexdigest(), size_in_bytes=len(archive))
+        self.paths["actions/runs/7/artifacts?per_page=100&page=1"] = dict(
+            total_count=2, artifacts=[meta, self.artifact])
+        return meta
+
+    def test_source_receipt_distinguishes_a_successful_workflow_from_what_it_shipped(self):
+        self.selection(source="b" * 40)
+        self.assertEqual(self.observe(0, "--run", "7")["first_observed"]["release_sha"], self.sha)
+        self.assertFalse(any(p.endswith("/zip") for _, p in self.api.calls))
+        report = self.observe(1, *self.source_args)
+        self.assertIn("source", report["unconfirmed_runs"][0]["reason"])
+        self.api.calls.clear()
+        meta = self.selection(releaseSha=self.sha)
+        row = self.observe(0, *self.source_args, "--timeline")["first_observed"]
+        self.assertEqual(row["workflow_sha"], self.sha)
+        self.assertEqual(row["release_sha"], self.sha)
+        self.assertEqual(row["source_receipt"]["artifact_id"], 13)
+        self.assertEqual(row["source_receipt"]["digest"], meta["digest"])
+        self.assertEqual(row["artifact_id"], 11)
+        self.assertEqual(row["deployment"]["id"], 55)
+        self.assertEqual(sum("/artifacts?" in p for _, p in self.api.calls), 1)
+        self.assertEqual(sum(p.endswith("/zip") for _, p in self.api.calls), 1)
+
+    def test_source_receipt_proves_both_sides_of_an_intermediate_revision(self):
+        head, source = "c" * 40, "b" * 40
+        self.run_row["head_sha"] = self.job["head_sha"] = head
+
+        def compare(base, tip):
+            key = f"compare/{base}...{tip}?per_page=1"
+            self.paths[key] = dict(status="ahead", merge_base_commit=dict(sha=base))
+            return self.paths[key]
+
+        compare(self.sha, head)
+        self.selection()
+        row = self.observe(0, *self.source_args, evidence=False)["first_observed"]
+        self.assertEqual((row["relationship"], row["release_sha"], row["workflow_sha"]),
+                         ("exact", self.sha, head))
+        self.selection(source=source)
+        left, right = compare(self.sha, source), compare(source, head)
+        row = self.observe(0, *self.source_args, evidence=False)["first_observed"]
+        self.assertEqual((row["relationship"], row["release_sha"], row["workflow_sha"]),
+                         ("descendant", source, head))
+        left["status"] = "diverged"
+        self.observe(1, *self.source_args, evidence=False)
+        left["status"] = "ahead"
+        right["merge_base_commit"]["sha"] = self.sha
+        self.observe(1, *self.source_args, evidence=False)
+
+    def test_source_receipt_rejects_cross_run_and_ambiguous_evidence(self):
+        for overrides in [dict(expired=True), dict(created_at="2026-01-01T00:01:02Z"),
+                          dict(created_at="2026-01-01T00:04:01Z")]:
+            self.selection().update(overrides)
+            self.observe(1, *self.source_args)
+        for k, v in [("id", 9), ("head_sha", "d" * 40), ("head_branch", "other")]:
+            self.selection()["workflow_run"][k] = v
+            self.observe(1, *self.source_args)
+        self.selection()["name"] = "elsewhere"
+        self.observe(1, *self.source_args)
+        self.selection()
+        self.artifact["name"] = "selection"
+        self.observe(1, *self.source_args, evidence=False)
+        self.assertFalse(any(p.endswith("/zip") for _, p in self.api.calls))
+
+    def test_source_receipt_validates_identity_and_bytes(self):
+        import io
+        import warnings
+        from zipfile import ZipFile, ZIP_DEFLATED
+
+        data = dict(schemaVersion=1, runId=7, runAttempt=2, ref="refs/heads/main", sourceSha=self.sha)
+        for patch, code in [({}, 0), (dict(runId=9), 1), (dict(runAttempt="1"), 1),
+                            (dict(ref="refs/tags/main"), 1), (dict(releaseSha="d" * 40), 1),
+                            (dict(schemaVersion=2), 2), (dict(sourceSha="a" * 10), 2)]:
+            self.selection(archive=self.source_zip(json.dumps({**data, **patch})))
+            self.observe(code, *self.source_args)
+        raw = json.dumps(data)
+        for body in [b"not a zip", self.source_zip(b"\xff"), self.source_zip("{}"),
+                     self.source_zip('{"extra":' + '[' * 40 + '0' + ']' * 40 + ',' + raw[1:]),
+                     self.source_zip('{"runId":"9","run\\u0049d":7,' + raw[1:]),
+                     self.source_zip(" " * 65536 + raw), self.source_zip(raw, "../source.json")]:
+            self.selection(archive=body)
+            self.observe(2, *self.source_args)
+        for name in ("source.json", "other.json"):
+            out = io.BytesIO()
+            with warnings.catch_warnings(), ZipFile(out, "w", compression=ZIP_DEFLATED) as z:
+                warnings.filterwarnings("ignore", "Duplicate name")
+                z.writestr("source.json", raw)
+                z.writestr(name, raw)
+            self.selection(archive=out.getvalue())
+            self.observe(2, *self.source_args)
+        self.selection()["digest"] = "sha256:" + "0" * 64
+        self.observe(2, *self.source_args)
+        self.selection()["size_in_bytes"] += 1
+        self.observe(2, *self.source_args)
+        self.api.calls.clear()
+        self.selection()["size_in_bytes"] = 256 * 1024 + 1
+        self.observe(2, *self.source_args)
+        self.assertFalse(any(p.endswith("/zip") for _, p in self.api.calls))
+
+    @staticmethod
+    def source_zip(text, name="source.json"):
+        import io
+        from zipfile import ZipFile, ZIP_DEFLATED
+        out = io.BytesIO()
+        with ZipFile(out, "w", compression=ZIP_DEFLATED) as z:
+            z.writestr(name, text)
+        return out.getvalue()
+
+    def test_source_receipt_requires_one_named_artifact_and_one_run(self):
+        for args in [("--source-receipt", "selection"), ("--run", "7", "--source-receipt", " "),
+                     (*self.source_args, "--run", "8"), (*self.source_args, "--source-receipt", "other")]:
+            self.observe(2, *args)
+        self.assertFalse(self.api.calls)
+
     def test_job_and_environment_timing_with_a_separate_lab_run(self):
         self.runs.update(total_count=2, workflow_runs=[dict(self.run_row, id=5), self.run_row])
         self.paths["actions/runs/5/attempts/2/jobs?per_page=100&page=1"] = dict(

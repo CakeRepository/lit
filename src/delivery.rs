@@ -1,5 +1,6 @@
 //! Read-only observations of delivery after a PR merges. No data here can admit a landing.
 mod job_set;
+mod receipt;
 mod source_clock;
 mod timeline;
 
@@ -25,6 +26,7 @@ struct Target<'a> {
     steps: Vec<&'a str>,
     required_jobs: job_set::Requirements<'a>,
     artifact: Option<&'a str>,
+    source_receipt: Option<&'a str>,
     environment: Option<&'a str>,
     context: Option<&'a str>,
     parallel: Option<(&'a str, &'a str)>,
@@ -52,6 +54,7 @@ impl<'a> Target<'a> {
                 "--verify-job",
                 "--verify-step",
                 "--artifact",
+                "--source-receipt",
                 "--environment",
                 "--context",
                 "--prepare-job",
@@ -83,6 +86,12 @@ impl<'a> Target<'a> {
             return Err("Expected distinct, nonempty --step names".into());
         }
         let artifact = a.optional("--artifact");
+        let source_receipt = a.optional("--source-receipt");
+        if source_receipt.is_some()
+            && (a.all("--run").len() != 1 || a.all("--source-receipt").len() != 1)
+        {
+            return Err("Expected one --run and one --source-receipt".into());
+        }
         let environment = a.optional("--environment");
         let context = a.optional("--context");
         let parallel = match (a.optional("--prepare-job"), a.optional("--gate-job")) {
@@ -102,7 +111,7 @@ impl<'a> Target<'a> {
                 )
             }
         };
-        if [Some(job), artifact, environment, context]
+        if [Some(job), artifact, source_receipt, environment, context]
             .into_iter()
             .flatten()
             .any(|v| v.trim().is_empty())
@@ -117,6 +126,7 @@ impl<'a> Target<'a> {
             steps,
             required_jobs: job_set::parse(&a, job, parallel)?,
             artifact,
+            source_receipt,
             environment,
             context,
             parallel,
@@ -298,6 +308,11 @@ fn preparation(
         ("gate_to_ready_seconds", elapsed(g1, ready)?),
         ("ready_to_job_start_seconds", elapsed(ready, delivery)?),
     ])))
+}
+
+fn ahead(client: &Client, root: &str, base: &str, tip: &str) -> Result<bool> {
+    let cmp = client.get(&format!("{root}/compare/{base}...{tip}?per_page=1"))?;
+    Ok(text(&cmp, "status")? == "ahead" && text(cmp.field("merge_base_commit")?, "sha")? == base)
 }
 
 struct Landing<'a> {
@@ -518,6 +533,9 @@ impl Target<'_> {
         ]);
         if let Value::Object(fields) = &mut report {
             fields.extend(timing);
+            if let Some(name) = self.source_receipt {
+                fields.insert("required_source_receipt".into(), name.into());
+            }
             if !self.steps.is_empty() {
                 fields.insert(
                     "required_steps".into(),
@@ -564,13 +582,7 @@ impl Target<'_> {
             if self.run.is_none() {
                 return Ok(Unconfirmed("different SHA"));
             }
-            let cmp = client.get(&format!(
-                "{root}/compare/{}...{sha}?per_page=1",
-                landing.sha
-            ))?;
-            if text(&cmp, "status")? != "ahead"
-                || text(cmp.field("merge_base_commit")?, "sha")? != landing.sha
-            {
+            if !ahead(client, &root, landing.sha, sha)? {
                 return Ok(Unconfirmed("merge is not an ancestor"));
             }
         }
@@ -611,8 +623,12 @@ impl Target<'_> {
         } else {
             None
         };
+        let artifacts = if self.artifact.is_some() || self.source_receipt.is_some() {
+            list(client, &format!("{path}/artifacts"), "artifacts")?
+        } else {
+            Vec::new()
+        };
         let artifact = if let Some(name) = self.artifact {
-            let artifacts = list(client, &format!("{path}/artifacts"), "artifacts")?;
             let mut matches = artifacts.iter().filter(|v| text(v, "name") == Ok(name));
             let Some(a) = matches.next() else {
                 return Ok(Unconfirmed("artifact missing"));
@@ -634,6 +650,15 @@ impl Target<'_> {
         } else {
             Value::Null
         };
+        let receipt = if let Some(name) = self.source_receipt {
+            match receipt::verify(client, &root, run, &artifacts, name, end, landing)? {
+                receipt::Check::Verified(record) => Some(record),
+                receipt::Check::Unconfirmed(why) => return Ok(Unconfirmed(why)),
+            }
+        } else {
+            None
+        };
+        let release = receipt.as_ref().map_or(sha, |r| r.sha.as_str());
         let deploy = if let Some(name) = self.environment {
             let Some(record) = deployment(client, &root, name, job)? else {
                 return Ok(Unconfirmed("no unique deployment success for this job"));
@@ -648,10 +673,15 @@ impl Target<'_> {
             ("attempt", attempt.into()),
             ("job_id", id(job)?.into()),
             ("artifact_id", artifact),
-            ("release_sha", sha.into()),
+            ("release_sha", release.into()),
             (
                 "relationship",
-                if exact { "exact" } else { "descendant" }.into(),
+                if release == landing.sha {
+                    "exact"
+                } else {
+                    "descendant"
+                }
+                .into(),
             ),
             ("created_at", run.field("created_at")?.clone()),
             ("started_at", job.field("started_at")?.clone()),
@@ -665,6 +695,10 @@ impl Target<'_> {
             ),
         ]);
         if let Value::Object(fields) = &mut observation {
+            if let Some(record) = receipt {
+                fields.insert("workflow_sha".into(), sha.into());
+                fields.insert("source_receipt".into(), record.evidence);
+            }
             if let Some(all) = all_jobs {
                 fields.insert("all_jobs".into(), all);
             }

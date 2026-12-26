@@ -245,9 +245,12 @@ impl Client {
         self.request("GET", &format!("{}/{}", self.api, path), None)
     }
     pub fn artifact(&self, location: &str) -> Result<Vec<u8>, String> {
-        self.patiently(|| self.download(location))
+        self.artifact_limited(location, 256 * 1024 * 1024)
     }
-    fn download(&self, location: &str) -> Result<Vec<u8>, Failure> {
+    pub fn artifact_limited(&self, location: &str, limit: u64) -> Result<Vec<u8>, String> {
+        self.patiently(|| self.download(location, limit))
+    }
+    fn download(&self, location: &str, limit: u64) -> Result<Vec<u8>, Failure> {
         let base = format!("{}/", self.api);
         let url = if location.starts_with(&base) {
             location.to_owned()
@@ -282,7 +285,7 @@ impl Client {
         response
             .body_mut()
             .with_config()
-            .limit(256 * 1024 * 1024)
+            .limit(limit)
             .read_to_vec()
             .map_err(|e| Failure::passing(e.to_string()))
     }
