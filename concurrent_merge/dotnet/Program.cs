@@ -10,6 +10,7 @@
 //   any override a call could dispatch to is counted;
 // - a type named only as data (typeof, a generic argument, an attribute argument, a fixture interface) is reached
 //   whole, every method, because reflection, serializers and dependency injection reach its members by name;
+// - module initializers can run before any test call and can affect process-wide state;
 // - touching a type at all reaches its static constructor and its shape (fields, attributes, base, interfaces);
 // - code that looks types up by string (Type.GetType, Assembly.GetTypes, ...) makes its class "dynamic": its key
 //   then covers every own assembly whole;
@@ -157,6 +158,9 @@ sealed class ProgramMap
     }
 
     readonly List<Module> modules = new();
+    readonly List<string> moduleTypes = new();
+    bool duplicateTypeNames;
+    bool hasModuleInitializer;
     readonly Dictionary<string, TypeRec> types = new(StringComparer.Ordinal);
     readonly Dictionary<string, MethodInfoRec> methods = new(StringComparer.Ordinal);
     readonly string resources;
@@ -224,6 +228,10 @@ sealed class ProgramMap
 
     static string TypeDefName(MetadataReader md, TypeDefinitionHandle h)
     {
+        // The first TypeDef holds global members. Qualify it here so both the type and
+        // its method keys (especially .cctor) are distinct in every project assembly.
+        if (h == MetadataTokens.TypeDefinitionHandle(1))
+            return "<Module>:" + md.GetString(md.GetAssemblyDefinition().Name);
         var t = md.GetTypeDefinition(h);
         var name = md.GetString(t.Name);
         var declaring = t.GetDeclaringType();
@@ -376,7 +384,13 @@ sealed class ProgramMap
         foreach (var h in m.Md.TypeDefinitions)
         {
             var name = TypeDefName(m.Md, h);
-            if (name == "<Module>") continue;
+            if (h == MetadataTokens.TypeDefinitionHandle(1))
+            {
+                moduleTypes.Add(name);
+                hasModuleInitializer |= m.Md.GetTypeDefinition(h).GetMethods().Any(mh =>
+                    m.Md.StringComparer.Equals(m.Md.GetMethodDefinition(mh).Name, ".cctor"));
+            }
+            if (types.ContainsKey(name)) duplicateTypeNames = true;
             types[name] = new TypeRec { Name = name, Module = m, Handle = h };
         }
     }
@@ -420,6 +434,8 @@ sealed class ProgramMap
         {
             var def = md.GetTypeDefinition(t.Handle);
             var shape = new StringBuilder();
+            // Moving a type can change which module initializes when the type is used.
+            shape.Append(m.Name).Append('\n');
             shape.Append(def.Attributes).Append('\n');
             if (!def.BaseType.IsNil)
             {
@@ -709,10 +725,17 @@ sealed class ProgramMap
             var t = types[k];
             return Sha(t.Shape + "\n" + string.Join("\n", t.Methods.Select(x => methods[x].Hash)));
         }).ToList();
+        // With duplicate type names a call from an initializer could resolve to the
+        // other project's helper in this name-based index. Keep the full images then.
+        bool ambiguousStartup = duplicateTypeNames && hasModuleInitializer;
         var units = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (var t in testClasses)
         {
-            var w = new Walk();
+            var w = new Walk { AssemblyMetadata = ambiguousStartup };
+            // A module constructor can set shared state even for a class with no
+            // direct calls to it. Count empty modules too: a previous map that
+            // ignored startup cannot prove that an initializer was absent.
+            foreach (var name in moduleTypes) Touch(w, name);
             WholeType(w, t.Name);
             if (t.UsesCollection) foreach (var c in collections) WholeType(w, c);
             Drain(w);

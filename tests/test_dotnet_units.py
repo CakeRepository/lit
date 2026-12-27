@@ -139,6 +139,45 @@ public class GenericTests { [Fact] public void Read() {
             "Tests.QualifiedTests", "Tests.GenericTests", "Tests.LookupTests",
         })
 
+    def test_module_startup_reaches_helpers_in_both_projects_and_keeps_call_order(self):
+        # Each assembly has its own <Module>..cctor. None of these calls appear in a test body.
+        first = "[System.Runtime.CompilerServices.ModuleInitializer] public static void First() => Set(1);"
+        last = "[System.Runtime.CompilerServices.ModuleInitializer] public static void Last() => Set(2);"
+        boot = """
+public static class Boot {
+    %s
+    public static void Set(int value) => System.AppContext.SetSwitch("option", value == 1);
+}
+"""
+        startup = boot % (first + last)
+        baseline = self.keys(self.build(LIB + startup, TESTS + startup))
+        changed = startup.replace("value == 1", "value == 2")
+        for lib, tests in [(changed, startup), (startup, changed), (boot % (last + first), startup),
+                           (startup, ""), ("", startup)]:
+            with self.subTest(lib=lib, tests=tests):
+                other = self.keys(self.build(LIB + lib, TESTS + tests))
+                self.assertEqual(set(baseline), set(other))
+                self.assertTrue(all(key != other[name] for name, key in baseline.items()))
+
+        # An unrelated method edit still leaves an ordinary test reusable.
+        noise = self.build(LIB.replace("a * b", "a * b + 1") + startup, TESTS + startup)
+        self.assertEqual(baseline["Tests.AddTests"], noise["Tests.AddTests"]["key"])
+
+    def test_duplicate_startup_helper_names_cannot_hide_either_implementation(self):
+        # Projects sometimes compile their own copies of the same source.
+        boot = """
+public static class Bootstrap {
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    public static void Start() => System.AppContext.SetSwitch("option", Enabled());
+    static bool Enabled() => true;
+}
+"""
+        tests = TESTS.replace("namespace Tests;", "namespace Lib;")
+        changed = boot.replace("=> true;", "=> false;")
+        key = self.build(LIB + boot, tests + boot)["Lib.AddTests"]["key"]
+        for left, right in [(boot, changed), (changed, boot)]:
+            self.assertNotEqual(key, self.build(LIB + left, tests + right)["Lib.AddTests"]["key"])
+
     def test_a_change_reruns_only_the_classes_that_reach_it(self):
         base = self.build(LIB)
         self.assertEqual(sorted(base), ["Tests.AddTests", "Tests.ConfigTests", "Tests.DataTests",
@@ -273,6 +312,54 @@ class Program {
         self.assertEqual(result["exit_code"], 1)
         self.assertEqual(result["run"], ["Probe.NameTests"])
         self.assertEqual(result["reused"], 1)
+
+    def test_module_startup_can_change_a_passing_test_before_its_first_call(self):
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace(
+            "<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        (self.work / "Tests/Tests.cs").write_text("""
+namespace Probe;
+public sealed class FactAttribute : System.Attribute {}
+public class SwitchTests {
+    [Fact] public static bool Check() => Lib.Math2.Add(1, 2) == 3
+        && System.AppContext.TryGetSwitch("enabled", out var value) && value;
+}
+class Program {
+    static int Main() => SwitchTests.Check() ? 0 : 1;
+}
+""")
+        lib = self.work / "Lib/Lib.cs"
+        lib.write_text(LIB + """
+public static class Bootstrap {
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    public static void Start() => System.AppContext.SetSwitch("enabled", Enabled());
+    static bool Enabled() => true;
+}
+""")
+        self.commit()
+
+        def run(mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll",
+                ["dotnet", "out/Tests.dll", "{filter}"], mode=mode, jobs=1)
+
+        self.assertEqual(run("sweep")["recorded"], 1)
+        self.assertEqual(run("enforce")["reused"], 1)
+        lib.write_text(lib.read_text().replace("=> true;", "=> false;"))
+        self.commit()
+        self.assertEqual(subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work).returncode, 1)
+        if os.environ.get("LIT_BIN"):
+            from e2e_github import lit
+
+            proc = lit(self.root, {}, "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                       "--tests-dll", "repo/out/Tests.dll", "--run", "dotnet out/Tests.dll {filter}",
+                       "--mode", "enforce", "--receipt", "result.json")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(json.loads((self.root / "result.json").read_text())["run"], ["Probe.SwitchTests"])
+        result = run("enforce")
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["run"], ["Probe.SwitchTests"])
+        self.assertEqual(result["reused"], 0)
 
     def test_changed_informational_version_cannot_hide_a_real_failure(self):
         # Use a real .NET process for both the control and the filtered run. No test packages needed.
