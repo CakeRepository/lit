@@ -1,7 +1,7 @@
 usage: concurrent-merge cached-units [-h] --store STORE --job JOB
-                                     [--workdir WORKDIR] [--cwd CWD]
-                                     --each TEMPLATE [--batch TEMPLATE]
-                                     [--batch-report {bun}]
+                                     [--workdir WORKDIR] [--cwd CWD] --each
+                                     TEMPLATE [--batch TEMPLATE]
+                                     [--batch-report {bun,bun-github}]
                                      [--units-file UNITS_FILE]
                                      [--discover GLOB] [--strip STRIP]
                                      [--proof-store PROOF_STORE]
@@ -28,8 +28,10 @@ options:
   --batch TEMPLATE      In enforce mode, run the files that must run as one
                         untraced command, where the part with {} repeats per
                         file; only if it fails, run them one by one traced
-  --batch-report {bun}  Check reported file totals and trace named failures
-                        when the report covers the batch
+  --batch-report {bun,bun-github}
+                        Check Bun file totals and trace named failures. For
+                        bun-github also check Actions groups and passing
+                        totals
   --units-file UNITS_FILE
   --discover GLOB
   --strip STRIP

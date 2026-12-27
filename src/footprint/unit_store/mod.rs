@@ -144,9 +144,9 @@ impl Settings {
             return Err("Only plan names the units that a change affects".into());
         }
         let batch_report = a.optional("--batch-report");
-        if batch_report.is_some_and(|r| r != "bun") {
+        if batch_report.is_some_and(|r| !matches!(r, "bun" | "bun-github")) {
             return Err(err(format!(
-                "argument --batch-report: invalid choice: '{}' (choose from 'bun')",
+                "argument --batch-report: invalid choice: '{}' (choose from 'bun', 'bun-github')",
                 batch_report.unwrap_or_default()
             )));
         }
@@ -293,10 +293,72 @@ fn bun_file_count(line: &str) -> Option<&str> {
     matches!(words.next()?, "file." | "files.").then_some(count)
 }
 
+/// Bun emits a group per file under Actions. Match the actual dispatch,
+/// not the original suite or the planner's order.
+fn github_batch_complete(output: &str, units: &[String], passed: bool) -> bool {
+    let mut remaining = super::sorted(units).into_iter();
+    let mut inside = false;
+    let mut totals = BTreeMap::new();
+    for line in output.lines() {
+        if let Some(header) = line.strip_prefix("::group::") {
+            let Some(name) = header.strip_suffix(':') else {
+                return false;
+            };
+            let path = name.strip_prefix("./").unwrap_or(name);
+            if inside || !totals.is_empty() || remaining.next().map(String::as_str) != Some(path) {
+                return false;
+            }
+            inside = true;
+        } else if line == "::endgroup::" {
+            if !inside {
+                return false;
+            }
+            inside = false;
+        } else if passed && (line.starts_with("(fail)") || line.starts_with("# Unhandled error")) {
+            return false;
+        } else if passed && !inside {
+            if let Some((count, key @ ("pass" | "skip" | "todo" | "fail"))) =
+                line.trim_start_matches(' ').split_once(' ')
+            {
+                if count.len() > 9 || !count.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                let Ok(value) = count.parse::<u64>() else {
+                    return false;
+                };
+                if totals.insert(key, value).is_some() {
+                    return false;
+                }
+            }
+        }
+    }
+    if inside || remaining.next().is_some() {
+        return false;
+    }
+    if !passed {
+        return true;
+    }
+    let last = output.lines().next_back().unwrap_or_default();
+    totals.contains_key("pass")
+        && totals.get("fail") == Some(&0)
+        && bun_file_count(last).is_some()
+        && last.split(' ').nth(1) == Some(totals.values().sum::<u64>().to_string().as_str())
+}
+
 /// A summary can describe a partial batch even on success. Only narrow a
 /// failed retry for a single final report covering this worker's dispatch.
-fn batch_failures(batch: &Batch, units: &[String]) -> Result<Option<BTreeSet<String>>> {
+fn batch_failures(
+    batch: &Batch,
+    units: &[String],
+    github: bool,
+) -> Result<Option<BTreeSet<String>>> {
     let output = batch.output.trim_end();
+    if github && !github_batch_complete(output, units, batch.code == 0) {
+        if batch.code == 0 {
+            return Err("Incomplete or inconsistent Bun GitHub Actions batch report".into());
+        }
+        return Ok(None);
+    }
     let mut summaries = output.lines().filter_map(bun_file_count);
     let Some(count) = summaries.next() else {
         return Ok(None);
@@ -514,7 +576,7 @@ fn execute(config: &Settings) -> Result<Value> {
         .transpose()?;
     let batch_ok = batched.as_ref().is_some_and(|b| b.code == 0);
     let named = match (&batched, config.batch_report.as_deref()) {
-        (Some(b), Some("bun")) => batch_failures(b, &to_run)?,
+        (Some(b), Some(report)) => batch_failures(b, &to_run, report == "bun-github")?,
         _ => None,
     };
     if batch_ok {
