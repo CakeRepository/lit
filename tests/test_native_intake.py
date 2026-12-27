@@ -2359,6 +2359,7 @@ class DeliveryCLI(unittest.TestCase):
         self.run_row = dict(id=7, repository=repo, head_repository=repo, head_sha=self.sha,
                             head_branch="main", path=".github/workflows/release.yml",
                             run_attempt=2, event="workflow_dispatch", status="completed",
+                            run_started_at="2026-01-01T00:01:00Z",
                             conclusion="success", created_at="2026-01-01T00:01:00Z")
         self.job = dict(id=12, name="Roll out", head_sha=self.sha, status="completed",
                         conclusion="success", run_id=7, run_attempt=2,
@@ -2625,6 +2626,81 @@ class DeliveryCLI(unittest.TestCase):
                          started_at="2026-01-01T00:01:40Z", completed_at="2026-01-01T00:02:30Z")
         self.jobs.update(total_count=3, jobs=[self.gate, self.job, self.prepare])
         return ("--prepare-job", self.prepare["name"], "--gate-job", self.gate["name"])
+
+    def test_retry_window_excludes_copied_rows_but_keeps_the_original_clock(self):
+        self.parallel_jobs()
+        self.run_row["run_started_at"] = "2026-01-01T00:02:10Z"
+        self.gate["started_at"] = "2026-01-01T00:02:15Z"
+        # A copied job has a new id and the current attempt number. Even a
+        # failure can be copied. Its old execution is outside this attempt.
+        for result in ("success", "failure"):
+            with self.subTest(result=result), patch.dict(self.prepare, conclusion=result):
+                row = self.observe(0, "--timeline")["first_observed"]
+                self.assertEqual(row["run_to_job_seconds"], 120)
+                self.assertEqual(row["timeline"], dict(
+                    before_first_job_seconds=75, gap_seconds=30, single_job_seconds=15,
+                    parallel_seconds=0, longest_gap_seconds=30, longest_gap_started_at="2026-01-01T00:02:30Z"))
+        self.gate.update(started_at="2026-01-01T00:01:30Z", completed_at="2026-01-01T00:01:50Z")
+        row = self.observe(0, "--timeline")["first_observed"]
+        self.assertEqual(row["timeline"]["before_first_job_seconds"], 120)
+        self.assertEqual(row["timeline"]["gap_seconds"], 0)
+
+    def test_retry_window_cannot_credit_an_earlier_rollout_or_hide_a_later_one(self):
+        self.run_row["run_started_at"] = self.job["completed_at"]
+        self.observe(1, "--run", "7")
+        self.observe(1, "--timeline", evidence=False)
+        self.runs.update(total_count=2, workflow_runs=[
+            self.run_row, dict(self.run_row, id=8)])
+        new = dict(self.job, id=19, run_id=8, started_at=self.job["completed_at"],
+                   completed_at="2026-01-01T00:04:30Z")
+        self.paths["actions/runs/8/attempts/2/jobs?per_page=100&page=1"] = dict(
+            total_count=1, jobs=[new])
+        row = self.observe(0, "--timeline", evidence=False)["first_observed"]
+        self.assertEqual(row["job_id"], 19)
+        self.assertEqual(row["timeline"]["before_first_job_seconds"], 180)
+
+    def test_retry_window_checks_companion_even_with_current_steps_and_receipt(self):
+        args = self.delivery_set()
+        self.selection()
+        self.observe(0, *self.source_args, *args)
+        self.secondary.update(started_at="2026-01-01T00:01:01Z", completed_at="2026-01-01T00:01:14Z")
+        self.secondary["steps"][0].update(started_at=self.secondary["started_at"],
+                                           completed_at=self.secondary["completed_at"])
+        report = self.observe(1, *self.source_args, *args)
+        self.assertEqual(report["unconfirmed_runs"][0]["job"], "Publish")
+        self.observe(1, "--verify-job", "Publish", evidence=False)
+        with patch.dict(self.secondary, completed_at="2026-01-01T00:01:15.001Z"):
+            self.observe(2, *args)
+
+    def test_retry_window_requires_fresh_preparation_and_gate(self):
+        args = self.parallel_jobs()
+        self.run_row["run_started_at"] = self.prepare["started_at"]
+        self.observe(0, *args)
+        for job in (self.prepare, self.gate):
+            with self.subTest(name=job["name"]), patch.dict(
+                    job, started_at="2026-01-01T00:01:01Z", completed_at="2026-01-01T00:01:19Z"):
+                self.observe(1, *args)
+
+    def test_retry_window_rejects_ambiguous_bounds_without_discarding_invalid_jobs(self):
+        self.parallel_jobs()
+        for start in (None, "bad", "2026-01-01T00:00:59Z", "2026-01-01T00:03:00.001Z"):
+            with self.subTest(start=start), patch.dict(self.run_row, run_started_at=start):
+                self.observe(2)
+        self.run_row["run_started_at"] = "2026-01-01T00:02:20Z"
+        self.observe(2, "--timeline")  # unrelated gate straddles the restart
+        self.observe(0)
+        self.run_row["run_started_at"] = "2026-01-01T00:02:40Z"
+        for changes in (dict(run_id=8), dict(run_attempt=1), dict(completed_at=None),
+                        dict(completed_at="2026-01-01T00:01:19Z")):
+            with self.subTest(changes=changes), patch.dict(self.prepare, **changes):
+                self.observe(2, "--timeline")
+        del self.run_row["run_started_at"]
+        self.observe(2)
+        # Older metadata with no attempt start is sufficient on a first run.
+        self.run_row["run_attempt"] = self.job["run_attempt"] = 1
+        self.paths["actions/runs/7/attempts/1/jobs?per_page=100&page=1"] = dict(
+            total_count=1, jobs=[self.job])
+        self.observe(0, "--timeline")
 
     def test_timeline_partitions_the_attempt_without_extra_reads_or_changing_evidence(self):
         args = self.parallel_jobs()
