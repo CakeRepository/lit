@@ -467,6 +467,12 @@ LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command
 
 An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
 
+### .NET module initializers
+
+A module initializer can set a switch before any test method runs. The runtime calls the initializer. In `dotnet-units`, every class now includes the startup code of each mapped project assembly, including the order of calls and the helpers they reach. If project types share a name and a module has an initializer, LIT uses the project assembly bytes because it cannot reliably distinguish the helpers.
+
+Existing .NET class records need one fresh pass. Even when the current build has no initializer, an older record cannot show whether one was removed. Run the usual trusted refresh or sweep to rebuild those records. Other stores are unaffected.
+
 ### Tests that read .NET assembly metadata
 
 An SDK build can change the Git revision in `AssemblyInformationalVersionAttribute` while leaving method bodies unchanged. In `dotnet-units`, a class that reaches a recognized assembly metadata read depends on the bytes of every project assembly in the map. The target assembly can be chosen at runtime. This includes calls through helpers, assembly and module attribute APIs, assembly names, module version IDs and file version information. Dynamic type lookups also count these bytes when the mapped program contains a reader.
