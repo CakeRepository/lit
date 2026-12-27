@@ -1,7 +1,7 @@
 //! Require all named jobs within one run attempt. Do not combine per-job minima.
 use super::{
-    elapsed, id, job_span, object, stamp, step_evidence, unique_job, Args, Observation, Result,
-    Timestamp, Value,
+    current_job_span, elapsed, id, object, stamp, step_evidence, unique_job, Args, Observation,
+    Result, Timestamp, Value,
 };
 use std::collections::BTreeMap;
 
@@ -79,7 +79,13 @@ pub(super) fn measure(
                 })
             }
         };
-        let (start, end) = job_span(run, job)?;
+        let Some((start, end)) = current_job_span(run, job)? else {
+            return Ok(Observation::Mismatch {
+                job: Some(name.into()),
+                step: None,
+                reason: "verification job ran in a prior attempt",
+            });
+        };
         let mut row = object([
             ("name", name.into()),
             ("job_id", id(job)?.into()),

@@ -210,14 +210,30 @@ fn check_job_identity(run: &Value, job: &Value) -> Result<()> {
     Ok(())
 }
 
-fn job_span(run: &Value, job: &Value) -> Result<(Timestamp, Timestamp)> {
+// A partial rerun can copy a completed job into the new listing with a new
+// id and attempt number, but its original timestamps. Validate the row even
+// when it contributes no work to this attempt.
+fn current_job_span(run: &Value, job: &Value) -> Result<Option<(Timestamp, Timestamp)>> {
     check_job_identity(run, job)?;
+    let created = stamp(run, "created_at")?;
+    let boundary =
+        if run.get("run_started_at").is_none() && run.field("run_attempt")?.number()? == 1 {
+            created
+        } else {
+            stamp(run, "run_started_at")?
+        };
     let start = stamp(job, "started_at")?;
     let end = stamp(job, "completed_at")?;
-    if start < stamp(run, "created_at")? || end < start {
+    if boundary < created || start < created || end < start {
         return Err("Inconsistent delivery timestamps".into());
     }
-    Ok((start, end))
+    if start < boundary {
+        if end > boundary {
+            return Err("Job crosses a delivery attempt boundary".into());
+        }
+        return Ok(None);
+    }
+    Ok(Some((start, end)))
 }
 
 // The attempt's job record already includes its steps. Match by exact name,
@@ -290,8 +306,11 @@ fn preparation(
     let (Ok(prep), Ok(gate)) = (unique_job(jobs, names.0), unique_job(jobs, names.1)) else {
         return Ok(None);
     };
-    let (p0, p1) = job_span(run, prep)?;
-    let (g0, g1) = job_span(run, gate)?;
+    let (Some((p0, p1)), Some((g0, g1))) =
+        (current_job_span(run, prep)?, current_job_span(run, gate)?)
+    else {
+        return Ok(None);
+    };
     let ready = p1.max(g1);
     if ready > delivery {
         return Ok(None);
@@ -596,7 +615,9 @@ impl Target<'_> {
             Ok(job) => job,
             Err(reason) => return Ok(Unconfirmed(reason)),
         };
-        let (start, end) = job_span(run, job)?;
+        let Some((start, end)) = current_job_span(run, job)? else {
+            return Ok(Unconfirmed("delivery job ran in a prior attempt"));
+        };
         let steps = if self.steps.is_empty() {
             None
         } else {

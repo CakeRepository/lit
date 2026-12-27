@@ -8,6 +8,8 @@ usage: lit delivery [-h] OWNER/REPO --pr N --workflow FILE --job NAME
 Read GitHub Actions metadata for a merged PR. Report elapsed seconds to
 the first observed successful job in a successful release run. This is a
 historical observation of the workflow, never a deployment authorization.
+Jobs carried over from an earlier attempt cannot satisfy a requirement.
+A retry needs run_started_at. Elapsed time still starts at run creation.
 
   --pr N           Merged pull request number
   --workflow FILE  Workflow filename on the PR's base branch (e.g. release.yml)

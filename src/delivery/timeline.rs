@@ -1,5 +1,7 @@
 //! Partition the wall clock using only the job listing for the observed attempt.
-use super::{check_job_identity, elapsed, job_span, object, stamp, text, Result, Timestamp, Value};
+use super::{
+    check_job_identity, current_job_span, elapsed, object, stamp, text, Result, Timestamp, Value,
+};
 use std::collections::BTreeMap;
 
 pub(super) fn measure(run: &Value, jobs: &[Value], delivery: Timestamp) -> Result<Value> {
@@ -12,8 +14,8 @@ pub(super) fn measure(run: &Value, jobs: &[Value], delivery: Timestamp) -> Resul
         if conclusion == "skipped" {
             // GitHub can give a skipped job an end before its start. It never ran.
             check_job_identity(run, job)?;
-        } else {
-            spans.push(job_span(run, job)?);
+        } else if let Some(span) = current_job_span(run, job)? {
+            spans.push(span);
         }
     }
     partition(stamp(run, "created_at")?, delivery, spans)
