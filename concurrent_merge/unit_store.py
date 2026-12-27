@@ -398,6 +398,7 @@ def cached_units(
     batch_report: "bun" can narrow a failed batch's traced retry only when
     its final summary accounts for the batch and its failures can be named.
     Reject a successful batch whose reported file count contradicts the request.
+    "bun-github" also requires complete per-file log groups and passing totals.
 
     scratch: untracked directories of runtime data, such as a server's data
     folder, whose contents are never inputs (see footprint.trace_units).
@@ -682,13 +683,51 @@ def run_batch(template, units, cwd, env, log):
 BUN_SUMMARY = re.compile(r"(?m)^Ran [0-9]+ tests? across ([0-9]+) files?\.(?: [^\n]*)?\r?$")
 
 
+def github_batch_complete(output, units, passed):
+    """Check Bun's Actions groups in the order run_batch actually dispatched."""
+    remaining = iter(sorted(units))
+    inside = False
+    totals = {}
+    for raw in output.split("\n"):
+        line = raw.removesuffix("\r")
+        if line.startswith("::group::"):
+            path = line[len("::group::"):-1].removeprefix("./")
+            if inside or totals or not line.endswith(":") or path != next(remaining, None):
+                return False
+            inside = True
+        elif line == "::endgroup::":
+            if not inside:
+                return False
+            inside = False
+        elif passed and line.startswith(("(fail)", "# Unhandled error")):
+            return False
+        elif passed and not inside:
+            count, _, key = line.lstrip(" ").partition(" ")
+            if key in ("pass", "skip", "todo", "fail"):
+                if key in totals or not re.fullmatch("[0-9]{1,9}", count):
+                    return False
+                totals[key] = int(count)
+    if inside or next(remaining, None) is not None:
+        return False
+    if not passed:
+        return True
+    last = output.rsplit("\n", 1)[-1]
+    return ("pass" in totals and totals.get("fail") == 0
+            and BUN_SUMMARY.fullmatch(last) is not None
+            and last.split(" ", 2)[1] == str(sum(totals.values())))
+
+
 def batch_failures(report, output, units, *, passed=False):
     """Validate reported file totals and return a safe subset to retry, if any."""
-    if report != "bun":
+    if report not in ("bun", "bun-github"):
         return None
     # Bun can print a summary after an early stop, or exit zero after ignoring
     # an absent file. Compare with this dispatch, not the whole job.
     output = output.rstrip()
+    if report == "bun-github" and not github_batch_complete(output, units, passed):
+        if passed:
+            raise ValueError("Incomplete or inconsistent Bun GitHub Actions batch report")
+        return None
     summaries = BUN_SUMMARY.finditer(output)
     summary = next(summaries, None)
     if summary is None:

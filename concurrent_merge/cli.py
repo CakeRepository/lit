@@ -973,8 +973,8 @@ def main():
         "part with {} repeats per file; only if it fails, run them one by one traced",
     )
     store_units.add_argument(
-        "--batch-report", choices=["bun"],
-        help="Check reported file totals and trace named failures when the report covers the batch",
+        "--batch-report", choices=["bun", "bun-github"],
+        help="Check Bun file totals and trace named failures. For bun-github also check Actions groups and passing totals",
     )
     store_units.add_argument("--units-file", type=Path)
     store_units.add_argument("--discover", action="append", metavar="GLOB")

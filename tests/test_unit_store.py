@@ -481,6 +481,33 @@ class BunBatchTests(unittest.TestCase):
         self.assertEqual(batch_failures("bun", self.failure + self.summary, ["a.test.ts", "ui/Ã©.test.mjs"]),
                          {"a.test.ts"})
 
+    def test_github_report_requires_a_complete_group_for_each_dispatched_file(self):
+        first = "::group::a.test.ts:\n(pass) a\n::endgroup::\n"
+        second = "::group::./b.test.ts:\n(pass) b\n::endgroup::\n"
+        totals = " 7 pass\n 1 skip\n 1 todo\n 0 fail\n 12 expect() calls\n" + self.summary
+        full = first + second + totals
+        # The runner sorts its arguments after assigning files to the worker.
+        for text in (full, full.replace("\n", "\r\n")):
+            self.assertIsNone(batch_failures("bun-github", text, self.units[::-1], passed=True))
+        for text in ("", "::group::a.test.ts:\n", first + totals, first * 2 + totals,
+                     second + first + totals, full.replace("b.test", "c.test"),
+                     full.replace("::endgroup::", "", 1), "::endgroup::\n" + full,
+                     full.replace("0 fail", "1 fail"), full.replace("0 fail", ""),
+                     full.replace("7 pass", "6 pass"), full.replace("7 pass", "9" * 100 + " pass"),
+                     full.replace("(pass)", "(fail)"), full.replace("2 files", "1 file"),
+                     full + "tail\n", full + self.summary, first + second,
+                     " 7 pass\n" + full.replace(" 7 pass\n", ""), full.replace("1 todo", "1 skip")):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "Bun"):
+                batch_failures("bun-github", text, self.units, passed=True)
+        self.assertIsNone(batch_failures("bun", "", self.units, passed=True))
+
+    def test_github_report_does_not_narrow_a_retry_after_a_missing_group(self):
+        first = "::group::a.test.ts:\n(fail) first\n::endgroup::\n"
+        second = "::group::b.test.ts:\n(pass) other\n::endgroup::\n"
+        self.assertIsNone(batch_failures("bun-github", first + self.summary, self.units))
+        self.assertEqual(batch_failures("bun-github", first + second + self.summary, self.units),
+                         {"a.test.ts"})
+
     def test_success_cannot_contradict_the_dispatch(self):
         for text in ("Ran 3 tests across 1 file.\n", self.summary * 2):
             with self.assertRaisesRegex(ValueError, "Bun batch summary"):

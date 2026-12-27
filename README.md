@@ -531,7 +531,9 @@ The local store keeps a counter under `invalidations/units/` and a separate reco
 
 For a single `bun test` invocation, add `--batch-report bun`. Bun can print a summary after stopping early. LIT compares the reported file total with the files sent to that process after reuse and sharding. On failure it traces only named failures if one final summary matches, every requested path fits the log format and the failure names belong to the batch. Otherwise it traces the whole batch, including when a path contains spaces. A zero exit with a conflicting file count or multiple summaries stops the job before LIT writes a passing receipt.
 
-This check relies on the runner's output. A silent success still uses the exit status. Equal file counts cannot verify individual case names, assertions or filters. Keep the test invocation and logs under trusted control.
+On GitHub Actions, when Bun prints a group for every test file, use `--batch-report bun-github`. A process can exit zero halfway through a batch. This mode checks for one closed group per file in the sorted order sent to Bun, a zero failure count and a final summary matching the file and test totals. An incomplete successful report exits 2 without writing a receipt. On a failed run, missing or mismatched groups force the full traced retry. Use `bun` for runners without Actions groups.
+
+The original `bun` mode still accepts a silent zero exit. Neither mode creates individual passing records from a successful batch or verifies individual assertions or test filters. Keep the invocation and logs under trusted control. A process that controls its output can imitate the report.
 
 ### Running first what a change could break
 

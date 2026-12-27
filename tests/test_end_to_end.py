@@ -2033,6 +2033,40 @@ class FootprintRecordingCLI(unittest.TestCase):
             history = json.loads((root / "store/suite/ledger.jsonl").read_text())
             self.assertEqual(history["failed"], failed[:200])
 
+    def test_github_bun_completion_precedes_a_passing_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git(root, "init", "-q", "-b", "main", "repo")
+            repo = root / "repo"
+            for name in ("a.test.ts", "b.test.ts"):
+                (repo / name).write_text("exit 0\n")
+            (repo / "batch").write_text('cat ../report\n')
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "two files")
+            (root / "units").write_text("b.test.ts\na.test.ts\n")
+            first = "::group::a.test.ts:\n(pass) a\n::endgroup::\n"
+            second = "::group::./b.test.ts:\n(pass) b\n::endgroup::\n"
+            summary = " 2 pass\n 0 fail\nRan 2 tests across 2 files. [1.00ms]\n"
+            full = first + second + summary
+            for i, output in enumerate((full, full.replace("\n", "\r\n"), "", first, first * 2 + summary,
+                                        full.replace("2 pass", "1 pass"), full.replace("0 fail", "1 fail"),
+                                        full.replace("b.test", "x.test"), full + "aborted\n",
+                                        second + first + summary, full + summary)):
+                with self.subTest(i=i):
+                    (root / "report").write_bytes(output.encode())
+                    receipt = root / f"result-{i}.json"
+                    result = lit(root, {}, "cached-units", "--workdir", "repo", "--store", "store",
+                                 "--job", "suite", "--each", "sh {}", "--batch", "sh batch {}",
+                                 "--batch-report", "bun-github", "--units-file", "units",
+                                 "--mode", "enforce", "--shard-run", f"try-{i}", "--receipt", str(receipt))
+                    if i < 2:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(receipt.read_text())["ran"], 2)
+                    else:
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn("Bun", result.stderr)
+                        self.assertFalse(receipt.exists())
+
     def test_bun_batch_does_not_lose_the_second_file_after_a_passing_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
