@@ -245,8 +245,7 @@ itself runs. Whatever GitHub requires still runs on the tree that lands.
    proof take` filled and adds its records as certificates marked `proof`.
    Only `take` writes there, and only records an allowed signer signed for
    this repository, an expected commit and the expected image, with
-   `--quorum` and the audit book if asked (see "Signed results from other
-   machines" in the README). Like any certificate, one proves a unit only
+   `--quorum` and the audit book if asked (see [Signed results from other machines](test-reuse.md#signed-results-from-other-machines)). Like any certificate, one proves a unit only
    where main plus the change agrees with every input it read, the runner
    inputs included, so a PR's run on its head proves its tests on main plus
    it exactly when main hasn't moved under what they read. `run
