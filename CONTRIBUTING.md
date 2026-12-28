@@ -1,6 +1,6 @@
-# Contributing to lit
+# Contributing to lit-lander
 
-Thanks for helping. lit is meant to spread, and the fastest way it gets better is agents and people teaching it the languages they work in.
+Welcome! One way to help is to teach the `lit` CLI how your language organizes a file. That lets two people or coding agents work in the same file without fighting over every overlapping line.
 
 ## Teach lit a language
 
