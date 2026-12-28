@@ -60,6 +60,25 @@ pub(crate) fn checkout(repo: &Repo, destination: &Path, oid: &str) -> Result<()>
         ],
         None,
     )?;
+    // Git can fall back to a transport clone for a shallow source, ignoring
+    // --shared. The assembled commit has no ref, so fetch it explicitly when
+    // the clone did not borrow the source's object database.
+    if !destination.join(".git/objects/info/alternates").is_file() {
+        work.text(
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--update-shallow",
+                "--upload-pack",
+                &pack,
+                "origin",
+                oid,
+            ],
+            None,
+        )?;
+    }
     work.text(&["remote", "remove", "origin"], None)?;
     work.text(&["checkout", "-q", "--detach", oid], None)?;
     Ok(())
@@ -613,5 +632,45 @@ pub fn command(argv: &[String]) -> i32 {
             eprintln!("{e}");
             2
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkout_unreferenced_candidate_from_shallow_source() {
+        let source = tempfile::tempdir().unwrap();
+        let repo = Repo::new(source.path()).unwrap();
+        repo.text(&["init", "-q", "--bare", "-b", "main"], None)
+            .unwrap();
+        let tree = repo.text(&["mktree"], Some(b"")).unwrap();
+        let base = repo
+            .text(
+                &[
+                    "-c",
+                    "user.name=Lit",
+                    "-c",
+                    "user.email=test@localhost",
+                    "commit-tree",
+                    &tree,
+                    "-m",
+                    "base",
+                ],
+                None,
+            )
+            .unwrap();
+        repo.text(&["update-ref", "refs/heads/main", &base], None)
+            .unwrap();
+        fs::write(source.path().join("shallow"), format!("{base}\n")).unwrap();
+        let oid = repo
+            .commit(&tree, &base, &base, "candidate", 1700000000)
+            .unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        checkout(&repo, dest.path(), &oid).unwrap();
+        let work = Repo::new(dest.path()).unwrap();
+        assert_eq!(work.text(&["rev-parse", "HEAD"], None).unwrap(), oid);
+        assert_eq!(work.text(&["remote"], None).unwrap(), "");
     }
 }
