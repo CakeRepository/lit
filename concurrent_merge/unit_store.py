@@ -452,21 +452,29 @@ def cached_units(
     if affected_by is not None:
         affected_by = repo.out("rev-parse", "--verify", "--end-of-options", affected_by + "^{commit}")
         since = Since(repo, affected_by, footprint.tree_map(repo, commit))
+    # Membership, audit sampling and late-writer checks use one observation.
+    book = None
+    if audit_book is not None:
+        from .proof import Book
+        book = Book.load(audit_book)
+    primary = Index(directory, book)
     epochs = {n: generation(directory, n) for n in names}
     decisions = plan(
         directory, names, commit, entries, workdir,
-        epochs=epochs,
+        epochs=epochs, index=primary,
         template=template, cwd=cwd, symbols=symbols,
         allow_network=allow_network, listings=listings, env=env, host=host,
         scratch=keep_empty, ignore_env=ignore_env, since=since,
     )
     vouched = {}
+    if book is not None and primary.rows:
+        vouched = {n: primary.rows[n] for n in names if n in primary.rows}
     for other in proofs:
         waiting = [n for n in names if not epochs[n] and not decisions[n]["reuse"]]
         if not waiting:
             break
         other_dir = job_dir(other, job)
-        current = Index(other_dir)
+        current = Index(other_dir, book)
         found = plan(
             other_dir, waiting, commit, entries, workdir, index=current,
             template=template, cwd=cwd, symbols=symbols,
@@ -484,10 +492,6 @@ def cached_units(
             if since is not None:
                 decisions[n]["affected"] = list(decisions[n]["reasons"])
             vouched.pop(n, None)
-    book = None
-    if audit_book is not None:
-        from .proof import Book
-        book = Book.load(audit_book)
 
     def rate(n):
         if vouched.get(n):

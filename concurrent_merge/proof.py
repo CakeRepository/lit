@@ -542,7 +542,15 @@ def take(remote, repo, commits, store, *, repository, allowed_signers, image=Non
         signers = index.get(job, {})
         write_json(directory / SIGNERS_INDEX, signers)
         active[job] = proof_index.digest(signers)
-    proof_index.finish(store, active)
+    # Retain only the reset markers checked for signers in this import.
+    resets = {}
+    if book is not None:
+        contributors = {s for job in index.values() for row in job.values() for s in row}
+        for signer in sorted(contributors):
+            marker = proof_index.reset_marker(book, signer)
+            if marker is not None:
+                resets[signer] = marker
+    proof_index.finish(store, active, resets)
     # Match the native job summary even if proofs arrive in a different order.
     for job, files in sorted(index.items()):
         log(f"Took {len(files)} {job} files that {quorum} or more signers agree on")

@@ -508,8 +508,12 @@ fn execute(config: &Settings) -> Result<Value> {
         .as_deref()
         .map(|rev| plan::Since::new(&repo, rev))
         .transpose()?;
+    // Membership, sampling and late-writer checks use one observation.
+    let book = audit::Audits::load(config)?;
+    let signers = config.audit_book.as_ref().map(|_| &book["signers"]);
     let mut decisions = plan::from_store(
         &dir,
+        crate::proof::index::Index::with_audits(&dir, signers),
         &units,
         &mut work,
         config,
@@ -525,8 +529,10 @@ fn execute(config: &Settings) -> Result<Value> {
         if waiting.is_empty() {
             break;
         }
+        let other_dir = job_dir(other, &config.job)?;
         for (name, mut d) in plan::from_store(
-            &job_dir(other, &config.job)?,
+            &other_dir,
+            crate::proof::index::Index::with_audits(&other_dir, signers),
             &waiting,
             &mut work,
             config,
@@ -545,6 +551,7 @@ fn execute(config: &Settings) -> Result<Value> {
         }
     }
     let audits = audit::Audits::new(
+        book,
         config,
         population.as_deref().unwrap_or(&units),
         &decisions,

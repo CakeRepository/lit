@@ -65,15 +65,26 @@ def begin(store, has_jobs):
         write_json(path, dict(jobs={}, kind=KIND))
 
 
-def finish(store, jobs):
+def reset_marker(book, signer):
+    """The failure count also distinguishes resets at the same clock time."""
+    row = book.data.get(signer, {})
+    if row.get("reset"):
+        return [row["reset"], row.get("failed", 0)]
+    return None
+
+
+def finish(store, jobs, resets=None):
     if jobs:
-        write_json(Path(store) / SNAPSHOT, dict(jobs=dict(sorted(jobs.items())), kind=KIND))
+        snapshot = dict(jobs=dict(sorted(jobs.items())), kind=KIND)
+        if resets:
+            snapshot["audit_resets"] = resets
+        write_json(Path(store) / SNAPSHOT, snapshot)
 
 
 class Index:
     """A plain store has no index. An empty or unreadable import allows no records."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, book=None):
         self.directory = Path(directory)
         self.rows = {}
         try:
@@ -87,11 +98,21 @@ class Index:
             elif index is _ABSENT:
                 self.rows = None
                 return
+            resets = {} if snapshot is _ABSENT else snapshot.get("audit_resets", {})
+            if not isinstance(resets, dict):
+                return
             if isinstance(index, dict) and all(
                 isinstance(row, list) and all(isinstance(s, str) and s for s in row)
                 for row in index.values()
             ):
-                self.rows = {name: row for name, row in index.items() if row}
+                # An agreement is indivisible. Never remove just the stale
+                # signer and assume the remaining votes still meet quorum.
+                self.rows = {
+                    name: row for name, row in index.items()
+                    if row and (book is None or all(
+                        resets.get(s) == reset_marker(book, s) for s in row
+                    ))
+                }
         except (OSError, ValueError):
             pass
 
