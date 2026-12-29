@@ -224,6 +224,10 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
         if bundle is None:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="disproved" if epoch else "new")])
             continue
+        # A missing observation can hide even which paths the change affected.
+        if not footprint.checkout_evidence(bundle):
+            decisions[name] = dict(reuse=False, reasons=[dict(kind="unchecked_index")])
+            continue
         if recorded_invocation(bundle, name) != [cwd, unit_arguments(template, name, symbols)]:
             decisions[name] = dict(reuse=False, reasons=[dict(kind="invocation")])
             continue

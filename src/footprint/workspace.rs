@@ -59,8 +59,8 @@ impl Workspace {
         }
         if let Some(path) = workdir {
             let work = Repo::new(path)?;
-            if work.text(&["rev-parse", "HEAD"], None)? != commit {
-                return Err("The checkout is not at the traced commit".into());
+            if work.text(&["rev-parse", "HEAD", "--show-prefix"], None)? != commit {
+                return Err("Use the root of the checkout at the traced commit".into());
             }
             if !work
                 .bytes(
@@ -79,11 +79,33 @@ impl Workspace {
             {
                 return Err("Tracked files differ from the commit; use a clean checkout".into());
             }
-            for raw in work
-                .bytes(&["ls-files", "--others", "-z"], None)?
-                .split(|b| *b == 0)
-                .filter(|p| !p.is_empty())
-            {
+            // Status can hide skipped and assumed-unchanged files. Inspect
+            // every index entry, even outside the selected test list.
+            let data = work.bytes(
+                &[
+                    "--no-optional-locks",
+                    "ls-files",
+                    "-v",
+                    "--cached",
+                    "--others",
+                    "-z",
+                ],
+                None,
+            )?;
+            let expected = entries.values().filter(|e| e.kind != "tree").count();
+            let mut tracked = 0;
+            let mut rows = data.split(|b| *b == 0);
+            if rows.next_back() != Some(&[][..]) {
+                return Err("Incomplete Git index listing".into());
+            }
+            for row in rows {
+                if row.starts_with(b"H ") {
+                    tracked += 1;
+                    continue;
+                }
+                let raw = row.strip_prefix(b"? ").ok_or(
+                    "Use a full checkout without skip-worktree or assume-unchanged entries",
+                )?;
                 let name = paths::path_key(raw);
                 let mut path = name.as_str();
                 let mut kind = "blob";
@@ -99,6 +121,9 @@ impl Workspace {
                     path = path.rsplit_once('/').map_or("", |(p, _)| p);
                     kind = "tree";
                 }
+            }
+            if tracked != expected {
+                return Err("Incomplete Git index listing".into());
             }
         }
         let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();

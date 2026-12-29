@@ -163,6 +163,15 @@ pub struct Options {
     pub allow_network: bool,
     pub names: bool,
 }
+// Older detached traces used a fresh clone. An old in-place trace
+// may have observed a different set of files at the same commit.
+pub fn checkout_evidence(record: &Value) -> bool {
+    match record.get("in_place") {
+        Some(Value::Bool(false)) => true,
+        Some(Value::Bool(true)) => record.get("index_checked") == Some(&Value::Bool(true)),
+        _ => false,
+    }
+}
 pub fn compare(v: &Value, work: &mut Workspace, opt: &Options) -> Result<Vec<Value>> {
     compare_unit(v, v, work, opt)
 }
@@ -173,6 +182,9 @@ pub fn compare_unit(
     opt: &Options,
 ) -> Result<Vec<Value>> {
     let mut out = Vec::new();
+    if !checkout_evidence(bundle) {
+        out.push(object([("kind", "unchecked_index".into())]));
+    }
     for d in v.field("incomplete")?.array()? {
         out.push(reason("incomplete", "detail", d.clone()));
     }

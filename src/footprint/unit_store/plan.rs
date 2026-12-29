@@ -217,6 +217,11 @@ pub(super) fn from_store(
             decisions.insert(name.clone(), Decision::miss(reason));
             continue;
         };
+        // Missing observations cannot rule out an affected path either.
+        if !compare::checkout_evidence(&bundle) {
+            decisions.insert(name.clone(), Decision::miss("unchecked_index"));
+            continue;
+        }
         let args = invocation::expand(&settings.template, name, !settings.symbols.is_empty());
         if invocation::recorded(&bundle, name) != Some(invocation::identity(&settings.cwd, args)) {
             decisions.insert(name.clone(), Decision::miss("invocation"));

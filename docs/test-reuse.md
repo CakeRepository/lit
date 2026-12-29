@@ -13,6 +13,16 @@ lit reuse portal.footprint.json --repo batch.git --candidate NEXT_SHA [NEXT_SHA 
 
 A footprint is an observation of one execution under Linux `strace`. It does not confine the job, and a later run can read data the earlier one did not. A prediction alone cannot authorize a protected GitHub status; the required checks still run.
 
+### Which checkout did the test see?
+
+Run the footprint commands from the root of a full checkout, or pass that root with `--workdir` where supported. A shallow clone is fine if it contains the full working tree. You can still select individual tests.
+
+Git can report a clean working tree while leaving tracked files out of a sparse checkout. A test that checks whether a file exists could then give two different answers at the same commit. Lit checks the index for `skip-worktree` and `assume-unchanged` entries before recording or reusing an in-place footprint. If it finds either, `cached-units` stops. `cached-run` runs the command without caching and returns its exit status. Use a separate full checkout to keep your current checkout as it is.
+
+An unchecked record cannot count toward a quorum with a checked one, even when both list the same inputs.
+
+On upgrade, `unchecked_index` means a prior record lacks evidence of this check. Lit runs the affected jobs or tests again, including when considering imported proofs or planning with `--affected-by`. Refresh records with your usual trusted run. Footprints from a fresh detached checkout created by Lit remain eligible.
+
 ### When an environment exclusion changes
 
 `cached-run`, `cached-units` and `dotnet-units` accept a finite `--audit-rate` from 0 to 1 inclusive. For example, `0.02` samples 2% of eligible passes. A malformed rate such as `NaN` stops the command before it runs tests or reuses a pass. A zero rate still respects the minimum sample required by an audit book. Preserving .NET audits requires a positive rate.

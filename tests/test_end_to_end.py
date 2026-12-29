@@ -887,7 +887,7 @@ class SignedProofCLI(unittest.TestCase):
             directory = work / "store" / "directories" / "units"
             directory.mkdir(parents=True)
             for who in ("one", "two", "inconsistent"):
-                for name in ("mixed", "changed"):
+                for name in ("mixed", "changed", "unchecked"):
                     children = ["cafÃƒÂ©", who if name == "changed" else "lib"]
                     digest = hashlib.sha256("\0".join(children).encode()).hexdigest()
                     listings = ["src"] if (name, who) == ("mixed", "one") else {"src": digest}
@@ -895,6 +895,12 @@ class SignedProofCLI(unittest.TestCase):
                     if who == "inconsistent":
                         children.pop()
                     row = dict(bundle, tracked={}, units={name: unit}, listing_children={"src": children})
+                    # The same inputs cannot make an unchecked vote count
+                    # toward a checked quorum, regardless of signer order.
+                    if name == "unchecked":
+                        row["in_place"] = True
+                        if who == "two":
+                            row["index_checked"] = True
                     (directory / f"{name}.json").write_text(json.dumps(row))
                 archive = f"directories-{who}.json.gz"
                 command("pack", "--store", "store", "--job", "directories", "--repository", "o/r",
@@ -942,8 +948,65 @@ class FootprintSelectionCLI(unittest.TestCase):
         self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
         return json.loads(proc.stdout) if code != 2 else proc.stderr
 
+    def test_worktree_visibility_covers_paths_outside_the_requested_units(self):
+        (self.root / "units").write_text("tests/one\n")
+        args = ["cached-units", "--workdir", "repo", "--job", "check", "--store", "cache",
+                "--units-file", "units", "--each", "sh {}", "--mode", "plan", "--receipt", "pick.json"]
+
+        def plan(ok):
+            out = self.root / "pick.json"
+            out.unlink(missing_ok=True)
+            result = lit(self.root, {}, *args)
+            if ok:
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(out.read_text())["units"], 1)
+            else:
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("full checkout", result.stderr)
+                self.assertFalse(out.exists())
+
+        plan(True)
+        git(self.repo, "sparse-checkout", "set", "--cone", "tests")
+        self.assertFalse((self.repo / "src/a.ts").exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        plan(False)
+        git(self.repo, "sparse-checkout", "reapply", "--sparse-index")
+        plan(False)
+        git(self.repo, "sparse-checkout", "disable")
+        plan(True)
+        git(self.repo, "update-index", "--assume-unchanged", "src/a.ts")
+        (self.repo / "src/a.ts").write_text("fail")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        plan(False)
+        git(self.repo, "update-index", "--no-assume-unchanged", "src/a.ts")
+        git(self.repo, "restore", "src/a.ts")
+        plan(True)
+
+    def test_legacy_checkout_evidence_in_job_and_unit_predictions(self):
+        common = dict(version=1, commit=self.base, command=["sh", "test"], tracked=self.tracked,
+                      environment={}, ignored_environment=[], external={})
+        for flags, reusable in (({}, False), ({"in_place": False}, True), ({"in_place": True}, False),
+                                ({"in_place": True, "index_checked": "yes"}, False),
+                                ({"in_place": True, "index_checked": True}, True)):
+            with self.subTest(flags=flags):
+                job = dict(self.unit, kind="lit-job-footprint", **common, **flags)
+                path = self.root / "record.json"
+                path.write_text(json.dumps(job))
+                row, = self.command("reuse", "record.json", "--repo", "repo", "--candidate", self.base,
+                                    code=0 if reusable else 1)
+                self.assertEqual(row["verdict"], "reusable" if reusable else "run")
+                unit = dict(self.unit, tracked=list(self.tracked), external=[])
+                bundle = dict(kind="lit-unit-footprints", units={"one": unit}, **common, **flags)
+                path.write_text(json.dumps(bundle))
+                self.command("select", "record.json", "--workdir", "repo", "--out", "plan.json")
+                plan = json.loads((self.root / "plan.json").read_text())
+                self.assertEqual(plan["reusable"], ["one"] if reusable else [])
+                if not reusable:
+                    self.assertEqual(row["reasons"], [{"kind": "unchecked_index"}])
+                    self.assertEqual(plan["reasons"]["one"], row["reasons"])
+
     def test_reuse_verifies_the_actual_checkout_and_scores_unsound_predictions(self):
-        manifest = dict(self.unit, kind="lit-job-footprint", version=1, commit=self.base,
+        manifest = dict(self.unit, kind="lit-job-footprint", version=1, in_place=False, commit=self.base,
                         tracked=self.tracked, command=["sh", "-c", 'test "$(cat src/a.ts)" = pass'],
                         ignored_environment=["*"], environment={})
         def write(**updates):
@@ -990,7 +1053,7 @@ class FootprintSelectionCLI(unittest.TestCase):
         digest = lambda b: hashlib.sha256(b).hexdigest()
         unit = dict(self.unit, tracked=list(self.tracked), external=[], listings={"src": digest(b"a.ts")},
                     listing_keys={"src": ["a", "a.ts"]}, untracked={"deps/lock": digest(b"dep")})
-        bundle = dict(kind="lit-unit-footprints", version=1, commit=self.base, command=["sh", "tests"],
+        bundle = dict(kind="lit-unit-footprints", version=1, in_place=False, commit=self.base, command=["sh", "tests"],
                       units={"one": unit, "two": dict(unit, exit_code=2), "gone": unit},
                       tracked=self.tracked, external={}, environment={}, ignored_environment=["*"],
                       listing_children={"src": ["a.ts"]})
@@ -1026,6 +1089,69 @@ class FootprintSelectionCLI(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("strace") and not traced(), "syscall recording needs an available tracer")
 class FootprintRecordingCLI(unittest.TestCase):
+    def test_sparse_checkout_cannot_reuse_or_publish_a_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            git(root, "init", "-q", "-b", "main", "repo")
+            (repo / "lib").mkdir()
+            (repo / "lib/input").write_text("present")
+            (repo / "case.test").write_text("test -f lib/input || exit 7\n")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "one dependency outside the test directory")
+            commit = git(repo, "rev-parse", "HEAD")
+            out = root / "result.json"
+
+            def run(command, *options, mode="enforce", store="store", code=0):
+                out.unlink(missing_ok=True)
+                tail = (["--test", "sh", "case.test"] if command == "cached-run"
+                        else ["--each", "sh {}", "--discover", "*.test"])
+                result = lit(root, {}, command, "--workdir", "repo", "--store", store, "--job", command,
+                             "--mode", mode, "--audit-rate", "0", "--log", "log", "--receipt", out.name,
+                             *options, *tail)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                if code:
+                    self.assertIn("full checkout", result.stderr)
+                    self.assertFalse(out.exists())
+                    return
+                return json.loads(out.read_text())
+
+            job, units = "cached-run", "cached-units"
+            self.assertEqual(run(job)["decision"], "ran")
+            self.assertEqual(run(units, mode="shadow")["ran"], 1)
+            self.assertEqual(run(job)["decision"], "reused")
+            self.assertEqual(run(units)["reused"], 1)
+            git(repo, "sparse-checkout", "set", "--cone", "other")
+            self.assertEqual(git(repo, "status", "--porcelain"), "")
+            self.assertFalse((repo / "lib/input").exists())
+            # The job fallback runs the real command. Unit planning must stop.
+            run(job, code=7)
+            run(units, code=2)
+            run(units, "--batch", "sh {}", code=2)
+            run(units, mode="shadow", store="empty", code=2)
+            self.assertFalse(list((root / "empty/cached-units/units").glob("*.json")))
+            git(repo, "sparse-checkout", "disable")
+            self.assertEqual(git(repo, "rev-parse", "HEAD"), commit)
+            self.assertEqual(run(job)["decision"], "reused")
+            self.assertEqual(run(units)["reused"], 1)
+
+            # Model an upgrade by removing just the new field from genuine records.
+            for name, folder in ((job, "footprints"), (units, "units")):
+                record, = (root / "store" / name / folder).glob("*.json")
+                old = json.loads(record.read_text())
+                self.assertIs(old["in_place"], True)
+                self.assertIs(old.pop("index_checked"), True)
+                record.write_text(json.dumps(old))
+            plan = run(units, "--affected-by", commit, mode="plan")
+            self.assertEqual(plan["first_reasons"], {"unchecked_index": 1})
+            self.assertEqual(plan["affected"], {"case.test": [{"kind": "unchecked_index"}]})
+            proof = run(units, "--proof-store", "store", store="new")
+            self.assertEqual((proof["ran"], proof["reusable_by_proof"]), (1, 0))
+            self.assertEqual(run(job)["decision"], "ran")
+            self.assertEqual(run(units)["ran"], 1)
+            self.assertEqual(run(job)["decision"], "reused")
+            self.assertEqual(run(units)["reused"], 1)
+
     def test_invalid_audit_rates_stop_before_a_job_or_cache_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
