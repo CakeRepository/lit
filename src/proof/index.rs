@@ -26,11 +26,25 @@ fn jobs(snapshot: &Value) -> Result<&Map> {
     map(snapshot.field("jobs")?)
 }
 
-fn publish(store: &Path, current: Map) -> Result<()> {
-    save(
-        &store.join(SNAPSHOT),
-        &object([("kind", KIND.into()), ("jobs", Value::Object(current))]),
-    )
+fn publish(store: &Path, current: Map, resets: Map) -> Result<()> {
+    let mut snapshot = Map::from([
+        ("kind".into(), KIND.into()),
+        ("jobs".into(), Value::Object(current)),
+    ]);
+    if !resets.is_empty() {
+        snapshot.insert("audit_resets".into(), Value::Object(resets));
+    }
+    save(&store.join(SNAPSHOT), &Value::Object(snapshot))
+}
+
+// The failure count also distinguishes resets at the same clock time.
+pub(super) fn reset_marker(signers: &Value, signer: &str) -> Option<Value> {
+    let row = signers.get(signer)?;
+    let reset = row.get("reset").filter(|r| r.truthy())?;
+    Some(Value::Array(vec![
+        reset.clone(),
+        row.get("failed").cloned().unwrap_or(0u64.into()),
+    ]))
 }
 
 /// Withdraw the previous set before writing records. An interrupted write
@@ -40,7 +54,7 @@ pub(super) fn begin(store: &Path, has_jobs: bool) -> Result<()> {
         jobs(&previous)?;
     }
     if has_jobs || store.exists() {
-        publish(store, Map::new())?;
+        publish(store, Map::new(), Map::new())?;
     }
     Ok(())
 }
@@ -51,9 +65,9 @@ pub(super) fn write_job(dir: &Path, signers: Map) -> Result<Value> {
     Ok(Value::String(digest(&index)))
 }
 
-pub(super) fn finish(store: &Path, current: Map) -> Result<()> {
+pub(super) fn finish(store: &Path, current: Map, resets: Map) -> Result<()> {
     if !current.is_empty() {
-        publish(store, current)?;
+        publish(store, current, resets)?;
     }
     Ok(())
 }
@@ -63,10 +77,14 @@ pub(crate) struct Index(Option<BTreeMap<String, Vec<String>>>);
 
 impl Index {
     pub fn read(dir: &Path) -> Self {
-        Self::load(dir).unwrap_or_else(|_| Self(Some(BTreeMap::new())))
+        Self::with_audits(dir, None)
     }
 
-    fn load(dir: &Path) -> Result<Self> {
+    pub fn with_audits(dir: &Path, signers: Option<&Value>) -> Self {
+        Self::load(dir, signers).unwrap_or_else(|_| Self(Some(BTreeMap::new())))
+    }
+
+    fn load(dir: &Path, signers: Option<&Value>) -> Result<Self> {
         let store = dir.parent().ok_or("Missing store")?;
         let snapshot = optional(&store.join(SNAPSHOT))?;
         let expected = if let Some(ref snapshot) = snapshot {
@@ -87,6 +105,11 @@ impl Index {
         let Some(index) = index else {
             return Ok(Self(None));
         };
+        let resets = snapshot
+            .as_ref()
+            .and_then(|s| s.get("audit_resets"))
+            .map(map)
+            .transpose()?;
         let mut active = BTreeMap::new();
         for (name, row) in map(&index)? {
             let mut names = Vec::new();
@@ -96,6 +119,15 @@ impl Index {
                     return Err("Empty proof signer".into());
                 }
                 names.push(signer.to_owned());
+            }
+            // Never assume the remaining votes still meet quorum.
+            if let Some(book) = signers {
+                if names
+                    .iter()
+                    .any(|s| resets.and_then(|r| r.get(s)) != reset_marker(book, s).as_ref())
+                {
+                    continue;
+                }
             }
             if !names.is_empty() {
                 active.insert(name.clone(), names);
@@ -198,6 +230,39 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_retires_only_the_agreements_that_used_the_signer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = tmp.path();
+        let dir = store.join("job");
+        let rows = Map::from([
+            ("joint".into(), Value::Array(vec!["a".into(), "b".into()])),
+            ("other".into(), Value::Array(vec!["b".into()])),
+        ]);
+        let hash = write_job(&dir, rows).unwrap();
+        let book = |failed: u64| {
+            object([(
+                "a",
+                object([
+                    ("failed", failed.into()),
+                    ("reset", "2026-01-01T00:00:00Z".into()),
+                ]),
+            )])
+        };
+        let first = book(1);
+        let checked = |rows| Index::with_audits(&dir, Some(rows));
+        // Legacy signer lists lack evidence of a post-reset import.
+        assert!(!checked(&first).allows("joint"));
+        assert!(checked(&first).allows("other"));
+        let markers = Map::from([("a".into(), reset_marker(&first, "a").unwrap())]);
+        finish(store, Map::from([("job".into(), hash)]), markers).unwrap();
+        assert!(checked(&first).allows("joint"));
+        let next = book(2);
+        assert!(!checked(&next).allows("joint"));
+        assert!(checked(&next).allows("other"));
+        assert!(Index::read(&dir).allows("joint"));
+    }
+
+    #[test]
     fn only_the_published_jobs_and_their_own_unit_records_are_current() {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path();
@@ -214,7 +279,7 @@ mod tests {
         let hash = write_job(&a, rows).unwrap();
         assert!(!Index::read(&a).allows("current"));
         assert!(!Index::read(&b).allows("current"));
-        finish(store, Map::from([("a".into(), hash)])).unwrap();
+        finish(store, Map::from([("a".into(), hash)]), Map::new()).unwrap();
         let view = Index::read(&a);
         assert_eq!(view.paths(&a).unwrap(), std::slice::from_ref(&file));
         assert!(Index::read(&b).paths(&b).unwrap().is_empty());

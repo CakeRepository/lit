@@ -420,6 +420,7 @@ pub fn take(
             .or_insert(Some(vote));
     }
     index::begin(store, !agreed.is_empty())?;
+    let mut resets = Map::new();
     let mut current = Map::new();
     let mut totals = Vec::new();
     for (job, units) in agreed {
@@ -428,6 +429,15 @@ pub fn take(
         for (name, slot) in units {
             if let Some(vote) = slot {
                 let signers = vote.write(&dir, &name, &job_tables[&job])?;
+                // Publish only the reset markers checked for these signers.
+                if let Some(rows) = book.as_ref().and_then(|b| b.get("signers")) {
+                    for signer in signers.array()? {
+                        let key = signer.string()?;
+                        if let Some(marker) = index::reset_marker(rows, key) {
+                            resets.insert(key.to_owned(), marker);
+                        }
+                    }
+                }
                 index.insert(name, signers);
             } else {
                 println!("Signers disagree about {job} {name}; it runs");
@@ -438,7 +448,7 @@ pub fn take(
         }
         current.insert(job, index::write_job(&dir, index)?);
     }
-    index::finish(store, current)?;
+    index::finish(store, current, resets)?;
     for (job, n) in totals {
         println!("Took {n} {job} files that {quorum} or more signers agree on");
     }

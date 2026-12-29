@@ -230,6 +230,10 @@ Use a dedicated `--into` directory. Each `proof take` publishes the complete set
 
 The store's `@lit-proof-store.json` lists current jobs and the SHA-256 of each canonical `proof-signers.json`. Publication starts with an empty set so an interrupted write cannot publish a partial import. A missing or mismatched signer index makes that job ineligible. The index checks consistency and does not authenticate the store itself. Keep the directory outside the test job's write access. Ordinary caches without either index still work, and older proof stores use their existing signer lists. Refresh an older proof store before reuse and use a reader that understands the new index.
 
+Use the same `--audit-book` for `proof take` and `cached-units`. Each import remembers the last reset time and failure count for contributors who have failed an audit. When a signer fails an audit, the next plan stops using that signer's earlier imports, even if they are already on disk. This also retires any agreement that included the signer. A later clean streak does not bring those files back. Other signers' independent results remain eligible.
+
+After a reset, run `proof take` again with the current book and fresh proofs. Older imports lack the reset history, so Lit runs those files locally unless another eligible store supplies them. Use an updated reader on every worker. A worker that runs without the book cannot see a reset.
+
 Workers in one CI job can share the same local `--audit-book` on a filesystem that supports file locks and atomic replacement. Use a separate writable result store for each worker. Lit locks a sibling file such as `book.json.lock` while merging the counts. Tests still run in parallel. Leave the lock file in place, even when it is empty. An interrupted process releases its lock automatically.
 
 If one worker reports a failed audit while another is testing the same signer's proof, the failure resets trust. The late worker still reports the tests it ran. Only passes planned after the reset can earn new credit for that signer. Other signers keep their own counts.

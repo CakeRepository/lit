@@ -176,6 +176,7 @@ fn same_code(
 }
 pub(super) fn from_store(
     dir: &Path,
+    current: crate::proof::index::Index,
     names: &[String],
     work: &mut Workspace,
     settings: &Settings,
@@ -183,7 +184,6 @@ pub(super) fn from_store(
     mut since: Option<&mut Since>,
 ) -> Result<BTreeMap<String, Decision>> {
     let mut decisions = BTreeMap::new();
-    let current = crate::proof::index::Index::read(dir);
     let mut tables = symbols::Tables::default();
     let mut versions = BTreeMap::new();
     let ignore = settings

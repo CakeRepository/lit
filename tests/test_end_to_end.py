@@ -1698,6 +1698,54 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(units("../other", "plan", *proof)["reusable"], [b])
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
+    def test_cached_import_checks_the_current_audit_book(self):
+        from concurrent_merge.proof import Book
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, command = self.signed_workspace(root)
+            (repo / "case.test").write_text("true")
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "one test")
+            commit = git(repo, "rev-parse", "HEAD")
+            scope = ["--repository", "o/r", "--image", "image"]
+            book = Book()
+            path = root / "book.json"
+            book.record("one", False, now=datetime.now(timezone.utc) - timedelta(days=1))
+            book.save(path)
+
+            def units(store, mode, *args):
+                command("cached-units", "--store", store, "--job", "tests", "--mode", mode,
+                        "--each", "sh {}", "--discover", "*.test", "--audit-book", "../book.json",
+                        "--receipt", "../receipt.json", "--log", "../test.log", *args)
+                return json.loads((root / "receipt.json").read_text())
+
+            self.assertEqual(units("../seed", "shadow")["ran"], 1)
+            command("proof", "pack", "--store", "../seed", "--job", "tests", *scope, "--out", "../p.gz")
+            command("proof", "sign", "../p.gz", "--key", "../one")
+            command("proof", "push", "../p.gz", "--remote", "origin")
+            take = ["proof", "take", "--remote", "origin", *scope, "--commit", commit,
+                    "--signers-at", "HEAD", "--into", "../taken"]
+            command(*take, "--audit-book", "../book.json")
+            source = ["--proof-store", "../taken"]
+            self.assertEqual(units("../local", "plan", *source)["reusable_by_proof"], 1)
+            self.assertEqual(units("../audit", "enforce", *source)["audited"], 1)
+            book = Book.load(path)
+            book.record("one", False)
+            book.record_batch("one", ok=20, wrong=0)
+            book.save(path)
+            self.assertEqual(units("../local", "plan", *source)["reusable"], [])
+            self.assertEqual(units("../taken", "plan")["reusable"], [])
+            # A different, eligible store can still supply the result.
+            more = ["--proof-store", "../seed"]
+            self.assertEqual(units("../local", "plan", *source, *more)["reusable_by_proof"], 1)
+            result = units("../local", "enforce", *source)
+            self.assertEqual((result["ran"], result["reusable_by_proof"]), (1, 0))
+            self.assertEqual(result["signer_audits"], {})
+            self.assertEqual(Book.load(path).data, book.data)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "signed proof round trip")
     def test_proof_refresh_replaces_eligibility_and_audit_attribution(self):
         import gzip
         from concurrent_merge.frontier import from_store

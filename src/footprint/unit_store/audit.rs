@@ -5,12 +5,7 @@ pub(super) struct Audits {
     book: Map,
 }
 impl Audits {
-    pub fn new(
-        config: &Settings,
-        units: &[String],
-        decisions: &BTreeMap<String, plan::Decision>,
-        commit: &str,
-    ) -> Result<Self> {
+    pub fn load(config: &Settings) -> Result<Map> {
         let mut book = config
             .audit_book
             .as_ref()
@@ -22,6 +17,16 @@ impl Audits {
         book.entry("signers".into())
             .or_insert_with(|| Value::Object(Map::new()));
         book.entry("parent".into()).or_insert(Value::Null);
+        Ok(book)
+    }
+
+    pub fn new(
+        book: Map,
+        config: &Settings,
+        units: &[String],
+        decisions: &BTreeMap<String, plan::Decision>,
+        commit: &str,
+    ) -> Result<Self> {
         let mut rng = crate::sampling::Sampler::from_commit(commit);
         let mut chosen = BTreeSet::new();
         let mut vouchers = BTreeMap::new();
@@ -43,10 +48,7 @@ impl Audits {
                 continue;
             }
             let mut rate = config.audit_rate;
-            if decision.proof.is_some()
-                && config.audit_book.is_some()
-                && !decision.signers.is_empty()
-            {
+            if config.audit_book.is_some() && !decision.signers.is_empty() {
                 for signer in &decision.signers {
                     let clean = book["signers"]
                         .get(signer)

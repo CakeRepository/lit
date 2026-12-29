@@ -419,6 +419,40 @@ class AgreementTests(unittest.TestCase):
             proof.pack(store, ["unit"], repository="o/r", commit=COMMIT, tree=TREE,
                        image=IMAGE, out=self.root / "ignored.gz")
 
+    def test_recovery_does_not_reinstate_an_earlier_agreement(self):
+        book = proof.Book()
+        prior = datetime.now(timezone.utc) - timedelta(days=1)
+        book.record("laptop@lit", False, now=prior)
+        book.record("unrelated", False, now=prior)
+        for who in ("bench", "laptop"):
+            self.publish(who, read="x")
+        self.take(book=book, quorum=2)
+        store = self.root / "taken"
+        name = "tests/test_a.py"
+
+        def allowed():
+            return proof.proof_index.Index(store / "unit", book).allows(name)
+
+        data = json.loads((store / proof.proof_index.SNAPSHOT).read_text())
+        self.assertEqual(set(data["audit_resets"]), {"laptop@lit"})
+        snapshot = store / proof.proof_index.SNAPSHOT
+        snapshot.write_text(json.dumps(dict(data, audit_resets=[])))
+        self.assertFalse(allowed())
+        snapshot.write_text(json.dumps(data))
+        self.assertTrue(allowed())
+        book.record_batch("laptop@lit", ok=20, wrong=0)
+        self.assertTrue(allowed())
+        # A second reset within the same clock tick invalidates the quorum.
+        book.record("laptop@lit", False, now=prior)
+        self.assertFalse(allowed())
+        book.record_batch("laptop@lit", ok=20, wrong=0)
+        self.assertFalse(allowed())
+        self.take(book=book, quorum=2)
+        self.assertTrue(allowed())
+        # A missing marker cannot vouch for a signer with a reset history.
+        self.take(quorum=2)
+        self.assertFalse(allowed())
+
     def test_foreign_snapshot_is_not_overwritten_or_treated_as_plain(self):
         store = self.root / "taken"
         store.mkdir()
