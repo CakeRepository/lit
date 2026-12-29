@@ -115,7 +115,12 @@ fn info(cmd: &str, args: &[&str]) -> Option<String> {
         .map(|v| String::from_utf8_lossy(&v.stdout).trim().into())
 }
 
-pub(super) fn load(store: &Path, tests: &Path, log: &mut Option<fs::File>) -> Result<Program> {
+pub(super) fn load(
+    store: &Path,
+    tests: &Path,
+    template: &[String],
+    log: &mut Option<fs::File>,
+) -> Result<Program> {
     let dll = tool(store, log)?;
     let dir = tests.parent().ok_or("Missing .NET test output folder")?;
     let deps = tests.with_extension("deps.json");
@@ -172,6 +177,8 @@ pub(super) fn load(store: &Path, tests: &Path, log: &mut Option<fs::File>) -> Re
     let machine = info("uname", &["-m"]).unwrap_or_else(|| std::env::consts::ARCH.into());
     let runtime = sha256::hex(format!("{sdk}\n{runtimes}\n{machine}").as_bytes());
     let globals = object([
+        // Bind argument boundaries before expanding the per-run class filter.
+        ("command", super::super::names(template)),
         ("packages", super::super::names(&packages)),
         ("external", Value::Object(external)),
         ("runtime", Value::String(runtime)),

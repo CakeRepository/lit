@@ -231,7 +231,7 @@ fn run(argv: &[String]) -> Result<i32> {
     } else {
         None
     };
-    let program = map::load(store, &tests, &mut log)?;
+    let program = map::load(store, &tests, &template, &mut log)?;
     let inputs = inputs::Inputs::new(
         &repo,
         tests.parent().ok_or("Missing test output folder")?,
