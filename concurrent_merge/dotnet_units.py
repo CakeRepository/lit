@@ -3,7 +3,7 @@
 `dotnet test` reads every assembly the tests load, so a file-level trace of it says only "everything". The program
 map (dotnet/Program.cs) looks inside the assemblies instead: for each test class it walks the IL of every method
 the class can reach across the repository's own projects and hashes it. A class whose hash, external packages,
-runtime and data files all match its last passing record runs the same code on the same inputs, so it is reused.
+runtime, test command and data files all match its last passing record is eligible for reuse.
 
 The map is conservative (see Program.cs): virtual calls count every override of a created type, types named as
 data count whole, string lookups of types make the class depend on the whole program. What it cannot see is data:
@@ -346,6 +346,8 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
                      receipt=None, listing=None, rng=None, jobs=None, preserve_audits_from=None):
     if mode not in MODES:
         raise ValueError("mode is enforce, refresh, sweep or plan")
+    # Use the same argument vector for the cache key and every worker.
+    template = tuple(os.fsdecode(part) for part in template)
     if "{filter}" not in template:
         raise ValueError("The test command needs {filter} where lit puts --filter and the classes to run")
     if preserve_audits_from is not None:
@@ -377,8 +379,8 @@ def run_dotnet_units(store, job, workdir, tests_dll, template, *, mode="enforce"
         mapped = run_map(dll, tests_dll, own, [], Path(scratch) / "map.json")
     units = mapped["units"]
     tracked = tracked_files(workdir)
-    globals_key = text_sha(json.dumps(dict(packages=packages, external=external, runtime=runtime_identity()),
-                                      sort_keys=True))
+    globals_key = text_sha(json.dumps(dict(command=template, packages=packages, external=external,
+                                           runtime=runtime_identity()), sort_keys=True))
 
     now_types = dict(zip(mapped["type_names"], mapped["type_hashes"]))
     now_inputs = {}

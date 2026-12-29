@@ -274,6 +274,47 @@ class Records(unittest.TestCase):
             self.store, "t", self.work, self.work / "out" / "Tests.dll",
             ["python3", "runner.py", "{filter}"], mode=mode, jobs=2)
 
+    def test_command_arguments_can_change_the_verdict_without_a_rebuild(self):
+        # The same text joined with spaces describes both argument lists.
+        (self.work / "runner.py").write_text(
+            "import sys\n"
+            "sys.exit(0 if sys.argv[1:2] == ['new policy'] else 1)\n")
+        self.commit()
+        original = ["python3", "runner.py", "new policy", "{filter}"]
+        changed = ["python3", "runner.py", "new", "policy", "{filter}"]
+
+        def run(command, mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll", command, mode=mode, jobs=2)
+
+        self.assertEqual(run(original, "refresh")["recorded"], 5)
+        path = self.store / "t/dotnet-record.json"
+        before = path.read_bytes()
+        self.assertNotIn(b"new policy", before)
+        self.assertEqual(run(original, "enforce")["reused"], 5)
+        for cmd in (changed, ["python3", "runner.py", "{filter}", "new policy"],
+                    ["python3", "runner.py", "new policy", "", "{filter}"]):
+            self.assertEqual(run(cmd, "plan")["reasons"], {"globals": 5})
+        if os.environ.get("LIT_BIN"):
+            from e2e_github import lit
+
+            def native(command, mode, expected):
+                result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
+                             "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                             "--tests-dll", "repo/out/Tests.dll", "--run", command,
+                             "--mode", mode, "--receipt", "result.json")
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                return json.loads((self.root / "result.json").read_text())
+
+            self.assertEqual(native("python3 runner.py 'new policy' {filter}", "enforce", 0)["reused"], 5)
+            self.assertEqual(native("python3 runner.py new policy {filter}", "enforce", 1)["ran"], 5)
+        self.assertEqual(run(changed, "enforce")["exit_code"], 1)
+        self.assertEqual(path.read_bytes(), before)
+        missed = run(changed, "refresh")
+        self.assertEqual((missed["ran"], missed["recorded"], len(missed["failed"])), (5, 0, 5))
+        self.assertEqual(json.loads(path.read_bytes())["classes"], {})
+        self.assertEqual(run(original, "enforce")["ran"], 5)
+
     def test_assembly_version_change_reruns_a_failing_qualified_name_check(self):
         (self.work / "Tests/Tests.cs").write_text("""
 namespace Probe;
@@ -549,7 +590,6 @@ class Program {
     def test_native_writer_withdraws_passes_before_the_first_test(self):
         from e2e_github import lit
 
-        self.run_units("sweep")
         # Observe the record as the first process sees it, before a worker can report a result.
         observer = self.root / "observe.py"
         observer.write_text(
@@ -557,9 +597,17 @@ class Program {
             "from pathlib import Path\n"
             "root = Path(__file__).parent\n"
             "snapshot = root / 'first.json'\n"
-            "if not snapshot.exists():\n"
+            "if not snapshot.exists() and (root / 'store/t/dotnet-record.json').exists():\n"
             "    snapshot.write_bytes((root / 'store/t/dotnet-record.json').read_bytes())\n"
             "runpy.run_path('runner.py')\n")
+
+        def observe(mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll",
+                ["python3", "../observe.py", "{filter}"], mode=mode, jobs=1)
+
+        self.assertEqual(observe("sweep")["recorded"], 5)
+        self.assertEqual(observe("plan")["predicted_reusable"], 5)
         for mode in ("refresh", "sweep"):
             with self.subTest(mode=mode):
                 result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
@@ -570,10 +618,10 @@ class Program {
                 first = self.root / "first.json"
                 self.assertEqual(json.loads(first.read_text())["classes"], {})
                 first.unlink()
-                self.assertEqual(self.run_units("plan")["predicted_reusable"], 5)
+                self.assertEqual(observe("plan")["predicted_reusable"], 5)
         (self.work / "data/fixture.txt").write_text("changed")
         self.commit()
-        self.assertEqual(self.run_units("enforce")["run"], ["Tests.DataTests"])
+        self.assertEqual(observe("enforce")["run"], ["Tests.DataTests"])
 
     def test_each_class_keeps_only_what_it_read(self):
         swept = self.run_units("sweep")

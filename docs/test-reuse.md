@@ -39,6 +39,14 @@ LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command
 
 An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
 
+### Changing the .NET test command
+
+A passing class under one set of runner options can fail under another. For example, switching the settings file in `--run` can change a test's verdict even on the same build.
+
+`dotnet-units` includes the parsed argument list in the job's input digest. Quoting that yields the same arguments keeps a pass eligible. Changing the executable, a wrapper, an argument boundary or the position of `{filter}` makes every class in that job run again. LIT fills in the class filter after this comparison, so a different selection can still use the same records.
+
+Use the same `--run` template for recording and validation. When upgrading, run a trusted `refresh` or `sweep` to replace earlier passes. Until then `enforce` runs the full job. The record stores a digest of the command with the other inputs. Test logs can still show arguments. Keep secrets out of the command line. Use separate jobs for behavior that depends on untracked settings, external tools or environment variables.
+
 ### .NET module initializers
 
 A module initializer can set a switch before any test method runs. The runtime calls the initializer. In `dotnet-units`, every class now includes the startup code of each mapped project assembly, including the order of calls and the helpers they reach. If project types share a name and a module has an initializer, LIT uses the project assembly bytes because it cannot reliably distinguish the helpers.
