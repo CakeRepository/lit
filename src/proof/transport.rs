@@ -94,18 +94,28 @@ pub fn push(proof: &Path, repo: &Repo, args: &Args<'_>) -> Result<String> {
     }
     Ok(reference)
 }
-pub(crate) fn load_book(path: &Path) -> Value {
-    if let Ok(book) = paths::read(path) {
-        if field(&book, "kind") == Some("lit-audit-book") {
-            return book;
+pub(crate) fn load_book(path: &Path) -> Result<Value> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(object([
+                ("kind", "lit-audit-book".into()),
+                ("version", 1u64.into()),
+                ("signers", Value::Object(Map::new())),
+                ("parent", Value::Null),
+            ]));
         }
+        Err(e) => return Err(files::error(path, e)),
+    };
+    let book = paths::parse(&bytes)?;
+    if field(&book, "kind") != Some("lit-audit-book")
+        || book
+            .get("signers")
+            .is_some_and(|v| !matches!(v, Value::Object(_)))
+    {
+        return Err("Invalid audit book".into());
     }
-    object([
-        ("kind", "lit-audit-book".into()),
-        ("version", 1u64.into()),
-        ("signers", Value::Object(Map::new())),
-        ("parent", Value::Null),
-    ])
+    Ok(book)
 }
 pub fn book(args: &Args<'_>, repo: &Repo, pull: bool) -> Result<String> {
     let path = Path::new(args.positional[0]);
@@ -151,7 +161,7 @@ pub fn book(args: &Args<'_>, repo: &Repo, pull: bool) -> Result<String> {
         )?;
         return Ok(path.display().to_string());
     }
-    let book = load_book(path);
+    let book = load_book(path)?;
     let parent = field(&book, "parent");
     if parent.is_some_and(|p| !valid_oid(p)) {
         return Err("Invalid audit book parent".into());
@@ -284,7 +294,8 @@ pub fn take(
         .map_err(|_| "Invalid proof quorum")?;
     let book = args
         .optional("--audit-book")
-        .map(|p| load_book(Path::new(p)));
+        .map(|p| load_book(Path::new(p)))
+        .transpose()?;
     let remote = args.required("--remote")?;
     let prefix = args.optional("--prefix").unwrap_or(PREFIX);
     let patterns: Vec<_> = policy

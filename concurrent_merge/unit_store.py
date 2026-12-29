@@ -575,10 +575,7 @@ def cached_units(
             for signer in vouched[n]:
                 checked.setdefault(signer, dict(ok=0, wrong=0))["ok" if ok else "wrong"] += 1
         if checked:
-            now = datetime.now(timezone.utc)
-            for signer, counts in checked.items():
-                book.record_batch(signer, **counts, now=now)
-            book.save(audit_book)
+            book.commit_audits(audit_book, checked)
     predicted = [n for n in names if decisions[n]["reuse"]]
     # Only an unsharded shadow run measures the whole prediction. An audit
     # sample or one worker's traces cannot stand in for the suite.

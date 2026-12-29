@@ -47,6 +47,56 @@ class ProofIndexTests(unittest.TestCase):
 
 
 class AuditBatchTests(unittest.TestCase):
+    def test_concurrent_workers_preserve_every_observation(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "nested" / "book.json"
+            snapshots = [proof.Book.load(path) for _ in range(24)]
+
+            def finish(i):
+                snapshots[i].commit_audits(path, {
+                    "always": dict(ok=1, wrong=0),
+                    "sometimes": dict(ok=int(i % 2 == 0), wrong=i % 2),
+                })
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(finish, range(len(snapshots))))
+            book = proof.Book.load(path)
+            self.assertEqual(book.data["always"]["clean"], 24)
+            self.assertEqual(book.data["sometimes"]["clean"], 0)
+            self.assertEqual(book.data["sometimes"]["failed"], 12)
+            self.assertIsNotNone(book.dropped_before("sometimes"))
+
+    def test_only_observations_after_a_reset_can_earn_credit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.json"
+            stale = proof.Book()
+            stale.commit_audits(path, {"bench": dict(ok=0, wrong=1)})
+            fresh = proof.Book.load(path)
+            fresh.commit_audits(path, {"bench": dict(ok=3, wrong=0)})
+            stale.commit_audits(path, {"bench": dict(ok=20, wrong=0), "other": dict(ok=1, wrong=0)})
+            saved = proof.Book.load(path)
+            self.assertEqual(saved.data["bench"]["clean"], 3)
+            self.assertEqual(saved.data["other"]["clean"], 1)
+            self.assertEqual(saved.dropped_before("bench"), fresh.dropped_before("bench"))
+            saved.record("bench", False, now=fresh.dropped_before("bench") - timedelta(days=1))
+            self.assertEqual(saved.dropped_before("bench"), fresh.dropped_before("bench"))
+
+    def test_worker_does_not_overwrite_damaged_or_replaced_book(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "book.json"
+            planned = proof.Book()
+            planned.record("bench", False)
+            for replacement in ("", "[]", "{}", '{"kind":"lit-audit-book","signers":[]}',
+                                '{"kind":"lit-audit-book","signers":{}}',
+                                '{"kind":"lit-audit-book","parent":"new","signers":{"bench":{}}}'):
+                with self.subTest(replacement=replacement):
+                    path.write_text(replacement)
+                    with self.assertRaises(ValueError):
+                        planned.commit_audits(path, {"bench": dict(ok=1, wrong=0)})
+                    self.assertEqual(path.read_text(), replacement)
+
     def test_only_later_clean_batches_rebuild_the_streak(self):
         book = proof.Book()
         now = datetime.now(timezone.utc)

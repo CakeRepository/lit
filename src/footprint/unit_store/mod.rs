@@ -544,7 +544,7 @@ fn execute(config: &Settings) -> Result<Value> {
             *decision = plan::Decision::miss("disproved");
         }
     }
-    let mut audits = audit::Audits::new(
+    let audits = audit::Audits::new(
         config,
         population.as_deref().unwrap_or(&units),
         &decisions,
