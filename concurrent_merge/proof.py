@@ -330,15 +330,46 @@ class Book:
     def load(cls, path, **kw):
         try:
             saved = json.loads(Path(path).read_text(encoding="utf8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return cls(**kw)
-        if saved.get("kind") != "lit-audit-book":
-            return cls(**kw)
+        if (not isinstance(saved, dict) or saved.get("kind") != "lit-audit-book"
+                or not isinstance(saved.get("signers", {}), dict)):
+            raise ValueError("Invalid audit book")
         return cls(saved.get("signers", {}), parent=saved.get("parent"), **kw)
 
     def save(self, path):
         write_json(Path(path), dict(kind="lit-audit-book", version=1, parent=self.parent,
                                     signers=self.data))
+
+    def commit_audits(self, path, counts):
+        """Fold this worker's observations into the latest local book."""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # The book itself is replaced atomically. Lock a stable sibling inode
+        # only for the read/merge/write, never while executing tests.
+        with path.with_name(path.name + ".lock").open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            latest = Book.load(path)
+            if latest.parent != self.parent or not self.data.keys() <= latest.data.keys():
+                raise ValueError("Audit book replaced during validation")
+            now = datetime.now(timezone.utc)
+            for signer, batch in counts.items():
+                previous = self.data.get(signer, {})
+                current = latest.data.get(signer, {})
+                # A pass planned before a reset cannot rebuild the streak.
+                if not batch["wrong"] and (
+                    previous.get("failed", 0) != current.get("failed", 0)
+                    or previous.get("reset") != current.get("reset")
+                ):
+                    continue
+                latest.record_batch(signer, **batch, now=now)
+            latest.save(path)
 
     def share(self, principal):
         clean = self.data.get(principal, {}).get("clean", 0)
@@ -355,8 +386,10 @@ class Book:
         """Only an entirely clean batch extends this signer's streak."""
         row = self.data.setdefault(principal, dict(clean=0, failed=0, reset=None))
         if wrong:
+            moment = now or datetime.now(timezone.utc)
+            prior = self.dropped_before(principal)
             row.update(clean=0, failed=row.get("failed", 0) + wrong,
-                       reset=(now or datetime.now(timezone.utc)).isoformat())
+                       reset=(max(moment, prior) if prior else moment).isoformat())
         else:
             row["clean"] += ok
 

@@ -230,6 +230,12 @@ Use a dedicated `--into` directory. Each `proof take` publishes the complete set
 
 The store's `@lit-proof-store.json` lists current jobs and the SHA-256 of each canonical `proof-signers.json`. Publication starts with an empty set so an interrupted write cannot publish a partial import. A missing or mismatched signer index makes that job ineligible. The index checks consistency and does not authenticate the store itself. Keep the directory outside the test job's write access. Ordinary caches without either index still work, and older proof stores use their existing signer lists. Refresh an older proof store before reuse and use a reader that understands the new index.
 
+Workers in one CI job can share the same local `--audit-book` on a filesystem that supports file locks and atomic replacement. Use a separate writable result store for each worker. Lit locks a sibling file such as `book.json.lock` while merging the counts. Tests still run in parallel. Leave the lock file in place, even when it is empty. An interrupted process releases its lock automatically.
+
+If one worker reports a failed audit while another is testing the same signer's proof, the failure resets trust. The late worker still reports the tests it ran. Only passes planned after the reset can earn new credit for that signer. Other signers keep their own counts.
+
+Upgrade all writers together. Keep the book and its lock in a trusted directory outside the checkout. Pull once before starting workers and push once after they have all finished. A local lock cannot coordinate independent copies of the book on separate machines. If the book is unreadable or replaced during validation, stop and reconcile it before publishing.
+
 CI keeps the book at `refs/heads/lit/audits`, fetched before the run and pushed after it. The push fails rather than overwrite a newer book:
 
 ```sh

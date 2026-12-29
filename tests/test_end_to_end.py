@@ -1982,6 +1982,57 @@ class FootprintRecordingCLI(unittest.TestCase):
             self.assertEqual(result["ran"], 3)
             self.assertEqual(result["signer_audits"], {who: {"ok": 1, "wrong": 0} for who in ("one", "two")})
 
+    def test_a_late_audit_cannot_restore_trust_after_a_concurrent_failure(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            (repo / "case.test").write_text("fixture")
+            (repo / "worker").write_text(
+                'if test "$ACTION" = hold; then\n'
+                '  touch ../started\n'
+                '  i=0; while ! test -e ../resume; do\n'
+                '    i=$((i+1)); test "$i" -lt 600 || exit 3; sleep .05\n'
+                '  done\n'
+                'fi\n'
+                'test "$ACTION" != fail\n'
+            )
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "one audited file")
+            path = root / "book.json"
+
+            def run(store, action):
+                opts = (["--mode", "shadow"] if store == "proof" else
+                        ["--mode", "enforce", "--proof-store", "proof", "--audit-book", path.name])
+                proc = lit(root, {"ACTION": action}, "cached-units", "--workdir", "repo", "--store", store,
+                           "--job", "tests", "--each", "sh worker {}", "--discover", "*.test",
+                           "--ignore-env", "ACTION", "--receipt", store + ".json", *opts)
+                self.assertEqual(proc.returncode, int(action == "fail"), proc.stdout + proc.stderr)
+                return json.loads((root / (store + ".json")).read_text())
+
+            self.assertEqual(run("proof", "pass")["ran"], 1)
+            (root / "proof/tests/proof-signers.json").write_text(json.dumps({"case.test": ["bench"]}))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                late = pool.submit(run, "slow", "hold")
+                try:
+                    until = time.monotonic() + 15
+                    while not (root / "started").exists() and not late.done() and time.monotonic() < until:
+                        time.sleep(.02)
+                    self.assertTrue((root / "started").exists())
+                    self.assertEqual(run("fast", "fail")["unsound"], ["case.test"])
+                    reset = json.loads(path.read_text())["signers"]["bench"]
+                    self.assertEqual((reset["clean"], reset["failed"]), (0, 1))
+                    self.assertTrue(reset["reset"])
+                finally:
+                    (root / "resume").touch()
+                # The receipt describes the work. It earns no credit across a reset.
+                self.assertEqual(late.result()["signer_audits"], {"bench": {"ok": 1, "wrong": 0}})
+            self.assertEqual(json.loads(path.read_text())["signers"]["bench"], reset)
+
     def test_one_missed_audit_resets_the_signer_regardless_of_filename_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
