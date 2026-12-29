@@ -27,7 +27,7 @@ import tempfile
 from .engine import write_json
 from . import proof_index
 from .proof_index import SIGNERS_INDEX
-from .footprint import listing_digest
+from .footprint import checkout_evidence, listing_digest
 from .unit_store import job_dir, recorded_invocation, symbols_path, unit_path
 
 KIND = "lit-proof"
@@ -299,11 +299,13 @@ def fetch(remote, repo, commits, into, *, prefix=REF_PREFIX):
 
 
 def agreement_key(bundle, name):
-    """What two machines must report alike for one file: its invocation, every repository input it
+    """What two machines must report alike for one file: its checkout evidence,
+    its invocation, every repository input it
     read with its content, the directories it listed, the files it found missing,
     and its pass. Timing, host paths and the runner's kernel are left out."""
     unit = bundle["units"][name]
     reads = dict(
+        checkout_evidence=checkout_evidence(bundle),
         invocation=recorded_invocation(bundle, name),
         tracked={path: bundle["tracked"].get(path) for path in unit.get("tracked", [])},
         listings={d: bundle.get("listing_children", {}).get(d) for d in unit.get("listings", [])},

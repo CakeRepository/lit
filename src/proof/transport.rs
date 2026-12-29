@@ -231,6 +231,10 @@ fn agreement(bundle: &Value, name: &str) -> Result<String> {
     absent.sort_by(|a, b| paths::compare(a, b));
     let reads = object([
         (
+            "checkout_evidence",
+            Value::Bool(crate::footprint::checkout_evidence(bundle)),
+        ),
+        (
             "invocation",
             crate::invocation::recorded(bundle, name).unwrap_or(Value::Null),
         ),

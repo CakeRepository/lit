@@ -150,6 +150,7 @@ impl Recording {
             ("commit", work.commit.as_str().into()),
             ("tree", work.entries[""].oid.clone()),
             ("in_place", Value::Bool(workdir.is_some())),
+            ("index_checked", Value::Bool(workdir.is_some())),
             ("started", Value::String(started)),
             (
                 "runner",

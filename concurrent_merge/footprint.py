@@ -493,20 +493,31 @@ def workspace(repo, commit, workdir=None):
     if workdir is None:
         return entries
     work = Repo(workdir)
-    if work.out("rev-parse", "HEAD") != commit:
-        raise ValueError("The checkout is not at the traced commit")
-    if work.run("status", "--porcelain", "-z", "--untracked-files=no").stdout:
+    if work.out("rev-parse", "HEAD", "--show-prefix") != commit:
+        raise ValueError("Use the root of the checkout at the traced commit")
+    if work.run("--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no").stdout:
         raise ValueError("Tracked files differ from the commit; use a clean checkout")
-    others = work.run("ls-files", "--others", "-z").stdout.split(b"\0")
-    for raw in others:
-        if not raw:
+    # A clean status can hide skipped or assumed-unchanged files. Check the
+    # actual index, including paths outside this job's selected test list.
+    data = work.run("--no-optional-locks", "ls-files", "-v", "--cached", "--others", "-z").stdout
+    rows = data.split(b"\0")
+    if rows.pop():
+        raise ValueError("Incomplete Git index listing")
+    tracked = sum(kind != "tree" for _, kind, _ in entries.values())
+    for row in rows:
+        if row.startswith(b"H "):
+            tracked -= 1
             continue
-        path = os.fsdecode(raw)
+        if not row.startswith(b"? "):
+            raise ValueError("Use a full checkout without skip-worktree or assume-unchanged entries")
+        path = os.fsdecode(row[2:])
         entries.setdefault(path, ("untracked", "blob", None))
         parent = os.path.dirname(path)
         while parent and parent not in entries:
             entries[parent] = ("untracked", "tree", None)
             parent = os.path.dirname(parent)
+    if tracked:
+        raise ValueError("Incomplete Git index listing")
     return entries
 
 
@@ -694,6 +705,7 @@ def trace(
         commit=commit,
         tree=entries[""][2],
         in_place=workdir is not None,
+        index_checked=workdir is not None,
         exit_code=rc,
         started=started.isoformat(),
         seconds=seconds,
@@ -789,6 +801,13 @@ def environment_changes(manifest, env, ignore=()):
     ]
 
 
+def checkout_evidence(record):
+    """Older detached traces used a fresh clone. Old in-place traces could hide tracked inputs."""
+    return record.get("in_place") is False or (
+        record.get("in_place") is True and record.get("index_checked") is True
+    )
+
+
 def compare(
     manifest, commit, entries, *, env=None, host=False, allow_network=False,
     workdir=None, listed=None, listings="exact", seen=None,
@@ -804,6 +823,8 @@ def compare(
         return seen[path]
 
     reasons = []
+    if not checkout_evidence(manifest):
+        reasons.append(dict(kind="unchecked_index"))
     for reason in manifest["incomplete"]:
         reasons.append(dict(kind="incomplete", detail=reason))
     if manifest["network"] and not allow_network:
@@ -971,6 +992,7 @@ def trace_units(
         commit=commit,
         tree=entries[""][2],
         in_place=workdir is not None,
+        index_checked=workdir is not None,
         exit_code=rc,
         started=started.isoformat(),
         seconds=seconds,
@@ -999,6 +1021,8 @@ def unit_manifest(bundle, name):
     view = dict(unit, commit=bundle["commit"], command=bundle["command"] or bundle["each"][name])
     for key in SHARED:
         view[key] = {path: bundle[key][path] for path in unit[key]}
+    view["in_place"] = bundle.get("in_place")
+    view["index_checked"] = bundle.get("index_checked")
     view["environment"] = bundle["environment"]
     view["listing_children"] = bundle.get("listing_children", {})
     view["ignored_environment"] = bundle["ignored_environment"]

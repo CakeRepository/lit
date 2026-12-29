@@ -1,6 +1,7 @@
 //! Predict reuse from recorded filesystem observations of a job or its units.
 pub(crate) mod cache;
 mod compare;
+pub(crate) use compare::checkout_evidence;
 mod digests;
 pub(crate) mod dotnet;
 mod events;

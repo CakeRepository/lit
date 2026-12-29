@@ -210,7 +210,7 @@ class HostTests(unittest.TestCase):
                 self.assertNotEqual(file_digest(tool), first)
 
     def manifest(self, external):
-        return dict(incomplete=[], network=False, reads_git_metadata=False, commit="c",
+        return dict(in_place=False, incomplete=[], network=False, reads_git_metadata=False, commit="c",
                     tracked={}, directories=[], listings={}, absent=[], untracked={},
                     external=external)
 
