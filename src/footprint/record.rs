@@ -223,7 +223,17 @@ impl Recording {
         self.meta.insert("seconds".into(), millis(seconds));
         Ok(Value::Object(self.meta))
     }
-    pub fn units(mut self, source: UnitSource<'_>, cwd: &str, scratch: &[String]) -> Result<Value> {
+    pub fn units(self, source: UnitSource<'_>, cwd: &str, scratch: &[String]) -> Result<Value> {
+        self.units_with_failures(source, cwd, scratch, |_| Ok(()))
+    }
+
+    pub fn units_with_failures(
+        mut self,
+        source: UnitSource<'_>,
+        cwd: &str,
+        scratch: &[String],
+        on_failure: impl Fn(&str) -> Result<()>,
+    ) -> Result<Value> {
         let scratch = scratch
             .iter()
             .map(|s| {
@@ -257,8 +267,11 @@ impl Recording {
                 let mut code = 0;
                 for (name, argv) in commands {
                     let (trace, rc, seconds) = self.run(argv, cwd, false, true)?;
-                    if code == 0 {
-                        code = rc;
+                    if rc != 0 {
+                        on_failure(name)?;
+                        if code == 0 {
+                            code = rc;
+                        }
                     }
                     observed.keep(
                         ObservedUnit {

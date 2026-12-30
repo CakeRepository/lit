@@ -73,6 +73,21 @@ impl Audits {
             book,
         })
     }
+
+    pub fn disprove(&self, config: &Settings, name: &str) -> Result<()> {
+        if config.mode != "enforce" || !self.chosen.contains(name) {
+            return Ok(());
+        }
+        if let (Some(path), Some(signers)) = (&config.audit_book, self.vouchers.get(name)) {
+            let mut failures = BTreeMap::new();
+            for signer in signers {
+                failures.entry(signer.clone()).or_insert((0, 0)).1 += 1;
+            }
+            commit_audits(path, &self.book, &failures)?;
+        }
+        Ok(())
+    }
+
     pub fn finish(
         &self,
         config: &Settings,
@@ -103,10 +118,16 @@ impl Audits {
                 }
             }
         }
-        if counts.is_empty() {
-            return Ok(Value::Object(Map::new()));
+        // Failed signers were reset during tracing. Include them in the
+        // receipt, but neither charge twice nor credit their other passes.
+        let clean: BTreeMap<_, _> = counts
+            .iter()
+            .filter(|(_, (_, wrong))| *wrong == 0)
+            .map(|(s, c)| (s.clone(), *c))
+            .collect();
+        if !clean.is_empty() {
+            commit_audits(path, &self.book, &clean)?;
         }
-        commit_audits(path, &self.book, &counts)?;
         Ok(Value::Object(
             counts
                 .into_iter()

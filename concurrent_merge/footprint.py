@@ -916,14 +916,15 @@ def _without(events, scratch, checkout, entries):
 
 def trace_units(
     repo, commit, command=None, pattern=None, *, each=None, cwd="", log=None,
-    ignore_env=(), strace=None, workdir=None, scratch=(),
+    ignore_env=(), strace=None, workdir=None, scratch=(), on_failure=None,
 ):
     """Keep a footprint for each unit of a test job.
 
     Either trace one command that starts many units, where a unit starts at a process
     whose argv matches pattern (group 1 names it) and includes its descendants; or
     pass each, a mapping of unit name to argv, and every unit runs under its own
-    trace in cwd, one after another, so no single trace grows large.
+    trace in cwd, one after another, so no single trace grows large. In this
+    mode on_failure(name) runs immediately after each nonzero exit.
 
     scratch: repo-relative, untracked directories where the units keep runtime
     data (a server's data/ folder, say). Nothing read or written under them is
@@ -979,6 +980,8 @@ def trace_units(
                 code, seconds, events = run_traced(
                     strace, argv, work / cwd, env, log, append=True
                 )
+                if code != 0 and on_failure is not None:
+                    on_failure(name)
                 keep(name, events, code, seconds)
                 rc = rc or code
         seconds = round(time.monotonic() - clock, 3)
