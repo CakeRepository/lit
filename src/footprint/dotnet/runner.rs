@@ -2,10 +2,7 @@ use super::*;
 use std::{
     io::Write,
     process::{Command, Stdio},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::Instant,
 };
 
@@ -111,23 +108,11 @@ impl Runner<'_> {
         mut done: impl FnMut(Class) -> Result<()>,
     ) -> Result<Value> {
         let start = Instant::now();
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| -> Result<()> {
-            let (tx, rx) = mpsc::channel();
-            for _ in 0..jobs.max(1).min(names.len()) {
-                let tx = tx.clone();
-                let next = &next;
-                scope.spawn(move || {
-                    while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        if tx.send(self.class(name)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            for result in rx {
-                let c = result?;
+        record_classes(
+            names,
+            jobs,
+            |name| self.class(name),
+            |c| {
                 if let Some(log) = log {
                     writeln!(
                         log,
@@ -140,10 +125,116 @@ impl Runner<'_> {
                     .map_err(io)?;
                     log.write_all(&c.log).map_err(io)?;
                 }
-                done(c)?;
-            }
-            Ok(())
-        })?;
+                done(c)
+            },
+        )?;
         Ok(seconds(start))
+    }
+}
+
+// Each worker gets its next class only after the recorder has accepted
+// the previous result. Dropping the replies stops the workers on error.
+// A nonzero test exit is still a class result, so it does not stop dispatch.
+fn record_classes<T: Send>(
+    names: &[String],
+    jobs: usize,
+    run: impl Fn(&str) -> Result<T> + Sync,
+    mut accept: impl FnMut(T) -> Result<()>,
+) -> Result<()> {
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel();
+        let mut waiting = names.iter();
+        for first in waiting.by_ref().take(jobs.max(1)) {
+            let tx = tx.clone();
+            let run = &run;
+            scope.spawn(move || {
+                let mut name = first;
+                loop {
+                    let (reply, next) = mpsc::channel();
+                    if tx.send((run(name), reply)).is_err() {
+                        break;
+                    }
+                    let Ok(more) = next.recv() else {
+                        break;
+                    };
+                    name = more;
+                }
+            });
+        }
+        drop(tx);
+        for (result, reply) in rx {
+            accept(result?)?;
+            if let Some(name) = waiting.next() {
+                reply.send(name).map_err(io)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Barrier, Mutex};
+
+    #[test]
+    fn recorder_errors_only_drain_the_active_workers() {
+        let names: Vec<_> = (0..32).map(|i| format!("Class{i:02}")).collect();
+        for jobs in [1, 4] {
+            for trace_error in [true, false] {
+                let first_wave = Barrier::new(jobs);
+                let finished = Mutex::new(Vec::new());
+                let result = record_classes(
+                    &names,
+                    jobs,
+                    |name| {
+                        if names[..jobs].iter().any(|n| n == name) {
+                            first_wave.wait();
+                        }
+                        finished.lock().unwrap().push(name.to_owned());
+                        if trace_error {
+                            Err("trace".into())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    |_| Err("checkpoint".into()),
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    if trace_error { "trace" } else { "checkpoint" }
+                );
+                let mut got = finished.into_inner().unwrap();
+                got.sort();
+                assert_eq!(got, names[..jobs]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_failures_are_results_and_every_class_runs_once() {
+        let names = ["D", "C", "A", "B"].map(String::from);
+        for jobs in [0, 1, 3, 9] {
+            let mut got = Vec::new();
+            record_classes(
+                &names,
+                jobs,
+                |name| Ok((name.to_owned(), i32::from(name == "D"))),
+                |result| {
+                    got.push(result);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let mut expected = names.clone().map(|name| {
+                let status = i32::from(name == "D");
+                (name, status)
+            });
+            if jobs > 1 {
+                expected.sort();
+                got.sort();
+            }
+            assert_eq!(got, expected);
+        }
     }
 }

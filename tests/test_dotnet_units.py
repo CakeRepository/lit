@@ -11,6 +11,7 @@ import random
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -579,6 +580,39 @@ class Program {
         self.assertEqual(set(self.run_units("refresh")["run"]), selected)
         self.assertEqual(self.run_units("enforce")["ran"], 0)
 
+    def test_broken_recording_stops_dispatch_and_enforcement_still_runs_every_class(self):
+        from e2e_github import lit
+
+        # Run a real class and damage only its evidence. With one worker,
+        # failure to read the first trace must prevent a second launch.
+        first = self.run_units("sweep")
+        self.assertEqual(first["recorded"], 5)
+        wrapper = self.root / "strace"
+        wrapper.write_text("""#!/bin/sh
+set -eu
+previous=''
+for part do
+    if [ "$previous" = -o ]; then trace="$part"; break; fi
+    previous="$part"
+done
+"$REAL_STRACE" "$@"
+echo ran >> "$STARTS"
+echo '14 openat(AT_FDCWD, "data", O_RDONLY <unfinished ...>' >> "$trace"
+""")
+        wrapper.chmod(0o755)
+        starts = self.root / "starts"
+        env = dict(REAL_STRACE=shutil.which("strace"), STARTS=str(starts),
+                   PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        result = lit(self.root, env, "dotnet-units", "--store", "store", "--job", "t",
+                     "--workdir", "repo", "--tests-dll", "repo/out/Tests.dll",
+                     "--run", "python3 runner.py {filter}", "--mode", "sweep",
+                     "--jobs", "1", "--receipt", "receipt.json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Incomplete or empty .NET trace", result.stderr)
+        self.assertEqual(starts.read_text().splitlines(), ["ran"])
+        self.assertFalse((self.root / "receipt.json").exists())
+        self.assertEqual(self.run_units("enforce")["run"], first["run"])
+
     def test_cannot_start_retests_if_withdrawing_passes_fails(self):
         self.run_units("sweep")
         with patch.object(dotnet_units, "write_json", side_effect=OSError("write failed")), \
@@ -656,6 +690,58 @@ class Program {
         refreshed = self.run_units("refresh")
         self.assertEqual((refreshed["run"], refreshed["recorded"]), (["Tests.AddTests"], 1))
         self.assertEqual(self.run_units("enforce")["ran"], 0)
+
+
+class RecordingWindow(unittest.TestCase):
+    def test_recorder_errors_do_not_start_the_queue_during_shutdown(self):
+        names = [f"Class{n:02}" for n in range(32)]
+        for stage in ("trace", "checkpoint"):
+            for jobs in (1, 4):
+                with self.subTest(stage=stage, jobs=jobs):
+                    started, finished = [], []
+                    first_wave = threading.Barrier(jobs, timeout=10)
+
+                    def run(template, selected, everything, cwd, log, trace):
+                        name, = selected
+                        started.append(name)
+                        if name in names[:jobs]:
+                            first_wave.wait()
+                        trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY) = 3\n')
+                        if stage == "trace":
+                            trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY <unfinished ...>\n')
+                        finished.append(name)
+                        return 0, 0.1
+
+                    def save(*args):
+                        raise OSError("cannot checkpoint")
+
+                    expected = ValueError if stage == "trace" else OSError
+                    message = "Incomplete or empty" if stage == "trace" else "cannot checkpoint"
+                    with tempfile.TemporaryDirectory() as root, patch.object(dotnet_units, "run_tests", run):
+                        with self.assertRaisesRegex(expected, message):
+                            dotnet_units.record_classes([], names, root, root, set(), {}, None, jobs, save)
+                    self.assertCountEqual(started, names[:jobs])
+                    self.assertCountEqual(finished, started)
+
+    def test_failed_tests_do_not_stop_recording_or_change_serial_priority(self):
+        names = ["A", "B", "C", "D"]
+        for jobs in (0, 1, 3, 9):
+            with self.subTest(jobs=jobs):
+                results = []
+
+                def run(template, selected, everything, cwd, log, trace):
+                    trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY) = 3\n')
+                    return int(selected == ["D"]), 0.1
+
+                def save(name, code, inputs, seconds):
+                    results.append((name, code))
+
+                with tempfile.TemporaryDirectory() as root, patch.object(dotnet_units, "run_tests", run):
+                    dotnet_units.record_classes([], names, root, root, set(), {}, None, jobs, save, ["D", "C"])
+                expected = [("D", 1), ("C", 0), ("A", 0), ("B", 0)]
+                self.assertCountEqual(results, expected)
+                if jobs <= 1:
+                    self.assertEqual(results, expected)
 
 
 class Inputs(unittest.TestCase):
