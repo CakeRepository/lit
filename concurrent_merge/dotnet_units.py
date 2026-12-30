@@ -31,7 +31,8 @@ import shlex
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import islice
 
 from .cache import validate_audit_rate
 from .engine import write_json
@@ -298,16 +299,24 @@ def record_classes(template, names, workdir, output_dir, tracked, content, log, 
             text = own_log.read_text(encoding="utf8", errors="replace")
         return name, code, inputs, seconds, text
 
-    with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        for future in as_completed([pool.submit(one, n) for n in order]):
-            name, code, inputs, seconds, text = future.result()
-            if log:
-                log.write(f"--- {name}: exit {code} in {seconds}s, {len(inputs)} data inputs\n")
-                if code != 0:
-                    log.write(text[-20000:])
-                log.flush()
-            if done:
-                done(name, code, inputs, seconds)
+    # A test failure is a result. A recorder error aborts the run. Leave
+    # unstarted classes outside the executor so shutdown only joins active work.
+    width = max(1, min(jobs, len(order)))
+    waiting = iter(order)
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        pending = {pool.submit(one, n) for n in islice(waiting, width)}
+        while pending:
+            ready, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in ready:
+                name, code, inputs, seconds, text = future.result()
+                if log:
+                    log.write(f"--- {name}: exit {code} in {seconds}s, {len(inputs)} data inputs\n")
+                    if code != 0:
+                        log.write(text[-20000:])
+                    log.flush()
+                if done:
+                    done(name, code, inputs, seconds)
+            pending.update(pool.submit(one, n) for n in islice(waiting, len(ready)))
     return round(time.monotonic() - started, 1)
 
 
