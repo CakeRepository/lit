@@ -39,6 +39,14 @@ LIT keeps one counter under `<store>/<job>/invalidations/` per disproved command
 
 An audit failure still needs investigation. Check for missing inputs, ignored environment variables and dependence on shared state. This rule applies to whole jobs under `cached-run` and its composite action. Individual unit stores and signed proofs have separate rules.
 
+### When .NET discovery cannot identify the suite
+
+Two projects can define the same fully qualified type name. If either definition declares or inherits tests, the program map cannot distinguish them by name. A passing class can then hide a failing one. Checking that the count is positive would miss this case.
+
+`dotnet-units` stops with an error for ambiguous test type names, a cycle in the mapped test ancestry or an empty class list. This applies in every mode. No new receipt, selection or class checkpoint is written. Use a fresh receipt path for each attempt and run the full suite without a filter when discovery fails. If possible, give the conflicting classes distinct names.
+
+Discovery recognizes methods with attribute names ending in `FactAttribute` or `TheoryAttribute` and follows mapped base classes. A nonempty map cannot prove that it covers every test a custom adapter can discover. Use the ordinary test runner for unsupported suites.
+
 ### Changing the .NET test command
 
 A passing class under one set of runner options can fail under another. For example, switching the settings file in `--run` can change a test's verdict even on the same build.
