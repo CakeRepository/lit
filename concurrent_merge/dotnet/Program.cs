@@ -54,7 +54,16 @@ static class Program
         }
         if (!own.Contains(tests)) own.Insert(0, tests);
         var map = new ProgramMap(own.Distinct().Select(Path.GetFullPath).ToList());
-        var result = map.Units(Path.GetFullPath(tests), content.ToHashSet(StringComparer.Ordinal));
+        object result;
+        try
+        {
+            result = map.Units(Path.GetFullPath(tests), content.ToHashSet(StringComparer.Ordinal));
+        }
+        catch (InvalidDataException error)
+        {
+            Console.Error.WriteLine(error.Message);
+            return 2;
+        }
         File.WriteAllText(output, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = false }));
         return 0;
     }
@@ -159,7 +168,7 @@ sealed class ProgramMap
 
     readonly List<Module> modules = new();
     readonly List<string> moduleTypes = new();
-    bool duplicateTypeNames;
+    readonly List<TypeRec> shadowed = new();
     bool hasModuleInitializer;
     readonly Dictionary<string, TypeRec> types = new(StringComparer.Ordinal);
     readonly Dictionary<string, MethodInfoRec> methods = new(StringComparer.Ordinal);
@@ -390,8 +399,16 @@ sealed class ProgramMap
                 hasModuleInitializer |= m.Md.GetTypeDefinition(h).GetMethods().Any(mh =>
                     m.Md.StringComparer.Equals(m.Md.GetMethodDefinition(mh).Name, ".cctor"));
             }
-            if (types.ContainsKey(name)) duplicateTypeNames = true;
-            types[name] = new TypeRec { Name = name, Module = m, Handle = h };
+            // The IL index is keyed by type name. Keep displaced definitions for
+            // discovery too, or a later project can silently remove a test class.
+            if (types.TryGetValue(name, out var previous)) shadowed.Add(previous);
+            var def = m.Md.GetTypeDefinition(h);
+            types[name] = new TypeRec
+            {
+                Name = name, Module = m, Handle = h,
+                Base = def.BaseType.IsNil ? null : TypeHandleName(m, def.BaseType, null),
+                IsTestClass = DeclaresTests(m, def),
+            };
         }
     }
 
@@ -427,6 +444,23 @@ sealed class ProgramMap
         return sb.ToString();
     }
 
+    bool DeclaresTests(Module m, TypeDefinition def)
+    {
+        var md = m.Md;
+        foreach (var mh in def.GetMethods())
+        {
+            foreach (var a in md.GetMethodDefinition(mh).GetCustomAttributes())
+            {
+                MethodTokenKey(m, md.GetCustomAttribute(a).Constructor, new List<string>(), out var simple);
+                var attrType = simple.Split("::")[0];
+                if (attrType.EndsWith("FactAttribute", StringComparison.Ordinal) ||
+                    attrType.EndsWith("TheoryAttribute", StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
     void IndexMembers(Module m)
     {
         var md = m.Md;
@@ -439,8 +473,7 @@ sealed class ProgramMap
             shape.Append(def.Attributes).Append('\n');
             if (!def.BaseType.IsNil)
             {
-                t.Base = TypeHandleName(m, def.BaseType, t.Whole);
-                shape.Append("base ").Append(TypeHandleName(m, def.BaseType, null)).Append('\n');
+                shape.Append("base ").Append(TypeHandleName(m, def.BaseType, t.Whole)).Append('\n');
             }
             foreach (var ih in def.GetInterfaceImplementations())
             {
@@ -492,13 +525,6 @@ sealed class ProgramMap
             {
                 var rec = IndexMethod(m, mh, t.Name);
                 t.Methods.Add(rec.Key);
-                foreach (var a in md.GetMethodDefinition(mh).GetCustomAttributes())
-                {
-                    MethodTokenKey(m, md.GetCustomAttribute(a).Constructor, new List<string>(), out var simple);
-                    var attrType = simple.Split("::")[0];
-                    if (attrType.EndsWith("FactAttribute", StringComparison.Ordinal) || attrType.EndsWith("TheoryAttribute", StringComparison.Ordinal))
-                        t.IsTestClass = true;
-                }
             }
             t.Shape = Sha(shape.ToString());
         }
@@ -712,12 +738,19 @@ sealed class ProgramMap
 
     public object Units(string testsPath, HashSet<string> contentNames)
     {
+        // Either definition may declare or inherit tests. Check abstract bases
+        // as well, before filtering by assembly or trusting any partial inventory.
+        foreach (var hidden in shadowed)
+            if (HasTests(hidden) || HasTests(types[hidden.Name]))
+                throw new InvalidDataException($"Ambiguous .NET test type: {hidden.Name}. Run the full suite.");
         var testModule = modules.First(m => m.Path == testsPath);
         var collections = types.Values.Where(t => t.IsCollectionDefinition).Select(t => t.Name).ToList();
         var testClasses = types.Values
             .Where(t => t.Module == testModule && !t.IsAbstract && HasTests(t))
             .OrderBy(t => t.Name, StringComparer.Ordinal)
             .ToList();
+        if (testClasses.Count == 0)
+            throw new InvalidDataException("No .NET test classes discovered. Run the full suite.");
         var typeIndex = types.Keys.OrderBy(k => k, StringComparer.Ordinal).ToList();
         var position = typeIndex.Select((k, i) => (k, i)).ToDictionary(p => p.k, p => p.i, StringComparer.Ordinal);
         var typeHash = typeIndex.Select(k =>
@@ -727,7 +760,7 @@ sealed class ProgramMap
         }).ToList();
         // With duplicate type names a call from an initializer could resolve to the
         // other project's helper in this name-based index. Keep the full images then.
-        bool ambiguousStartup = duplicateTypeNames && hasModuleInitializer;
+        bool ambiguousStartup = shadowed.Count != 0 && hasModuleInitializer;
         var units = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (var t in testClasses)
         {
@@ -784,8 +817,14 @@ sealed class ProgramMap
 
     bool HasTests(TypeRec t)
     {
+        // Resolving bases by name can introduce a cycle across assemblies.
+        var seen = new HashSet<TypeRec>();
         for (var cur = t; cur != null; cur = cur.Base != null && types.TryGetValue(cur.Base, out var b) ? b : null)
+        {
+            if (!seen.Add(cur))
+                throw new InvalidDataException($"Ambiguous .NET test ancestry: {cur.Name}. Run the full suite.");
             if (cur.IsTestClass) return true;
+        }
         return false;
     }
 

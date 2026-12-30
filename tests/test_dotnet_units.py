@@ -69,7 +69,7 @@ class ProgramMap(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.root, ignore_errors=True)
 
-    def build(self, lib_source, test_source=TESTS, *, lib_properties=""):
+    def build(self, lib_source, test_source=TESTS, *, lib_properties="", reverse=False):
         work = Path(tempfile.mkdtemp(dir=self.root))
         (work / "Lib").mkdir()
         (work / "Tests").mkdir()
@@ -84,6 +84,8 @@ class ProgramMap(unittest.TestCase):
         out = work / "out"
         own, _ = dotnet_units.own_assemblies(out, out / "Tests.dll")
         self.assertEqual(sorted(Path(p).name for p in own), ["Lib.dll", "Tests.dll"])
+        if reverse:
+            own.reverse()
         return dotnet_units.run_map(self.tool, out / "Tests.dll", own, ["fixture.txt"], work / "map.json")["units"]
 
     def keys(self, units):
@@ -178,6 +180,40 @@ public static class Bootstrap {
         key = self.build(LIB + boot, tests + boot)["Lib.AddTests"]["key"]
         for left, right in [(boot, changed), (changed, boot)]:
             self.assertNotEqual(key, self.build(LIB + left, tests + right)["Lib.AddTests"]["key"])
+
+    def test_discovery_rejects_an_inherited_test_hidden_by_another_project_in_either_order(self):
+        base = """
+namespace Probe;
+public class TheoryAttribute : System.Attribute { }
+public abstract class Base { [Theory] public void Test() { } }
+public class Derived : Base { }
+public class Visible { [Theory] public void Test() { } }
+"""
+        for name in ("Base", "Derived"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, "Ambiguous .NET test type: Probe." + name):
+                    self.build("namespace Probe; public class " + name + " { }", base)
+                # Reverse the project list explicitly. A different assembly order
+                # must not make an ambiguous test inventory look trustworthy.
+                with self.assertRaisesRegex(RuntimeError, "Ambiguous .NET test type: Probe." + name):
+                    self.build("namespace Probe; public class " + name + " { }", base, reverse=True)
+
+    def test_a_legal_base_in_another_assembly_cannot_loop_in_the_name_index(self):
+        # The actual chain is Tests.A -> Lib.B -> Lib.A. If the tests win the
+        # name collision, their A replaces Lib.A in the index.
+        library = "namespace Probe; public class A { } public class B : A { }"
+        tests = """
+namespace Probe;
+public class FactAttribute : System.Attribute { }
+public class Visible { [Fact] public void Check() { } }
+public class A : B { }
+"""
+        with self.assertRaisesRegex(RuntimeError, "Ambiguous .NET test ancestry"):
+            self.build(library, tests, reverse=True)
+
+    def test_empty_discovery_is_not_a_passing_suite(self):
+        with self.assertRaisesRegex(RuntimeError, "No .NET test classes discovered"):
+            self.build(LIB, "namespace Tests; public class NoCases { }")
 
     def test_a_change_reruns_only_the_classes_that_reach_it(self):
         base = self.build(LIB)
@@ -579,6 +615,39 @@ class Program {
         self.assertEqual(set(self.run_units("enforce")["run"]), selected)
         self.assertEqual(set(self.run_units("refresh")["run"]), selected)
         self.assertEqual(self.run_units("enforce")["ran"], 0)
+
+    def test_duplicate_project_type_cannot_hide_a_failing_class_behind_a_passing_one(self):
+        from e2e_github import lit
+
+        project = self.work / "Tests" / "Tests.csproj"
+        project.write_text(project.read_text().replace("<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        (self.work / "Tests" / "Tests.cs").write_text("""
+namespace Probe;
+public class FactAttribute : System.Attribute { }
+public class RedCases { [Fact] public static bool Expected() => false; }
+public class GreenCases { [Fact] public static bool Works() => true; }
+class Program {
+    static int Main(string[] args) {
+        var filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("RedCases.")) && !RedCases.Expected()) return 7;
+        return 0;
+    }
+}
+""")
+        (self.work / "Lib" / "Lib.cs").write_text("namespace Probe; public class RedCases { }")
+        self.commit()
+        self.assertEqual(subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work).returncode, 7)
+        for mode in ("sweep", "refresh", "enforce", "plan"):
+            with self.subTest(mode=mode):
+                result = lit(self.root, {}, "dotnet-units", "--store", "store", "--job", "t",
+                             "--workdir", "repo", "--tests-dll", "repo/out/Tests.dll",
+                             "--run", "dotnet out/Tests.dll {filter}", "--mode", mode,
+                             "--receipt", "receipt.json", "--list", "selection.txt")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Ambiguous .NET test type: Probe.RedCases", result.stderr)
+                self.assertFalse((self.root / "receipt.json").exists())
+                self.assertFalse((self.root / "selection.txt").exists())
+                self.assertFalse((self.store / "t/dotnet-record.json").exists())
 
     def test_broken_recording_stops_dispatch_and_enforcement_still_runs_every_class(self):
         from e2e_github import lit
