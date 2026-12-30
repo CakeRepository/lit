@@ -530,6 +530,19 @@ def cached_units(
             to_run = []
         elif named:
             to_run = sorted(named)
+
+    def disprove(name):
+        # A later trace or coverage pass may never finish. Retire this
+        # prediction before starting any more work, even in shadow mode.
+        if not decisions[name]["reuse"]:
+            return
+        invalidate(directory, name)
+        if book is not None and mode == "enforce" and name in audited and vouched.get(name):
+            failures = {}
+            for signer in vouched[name]:
+                failures.setdefault(signer, dict(ok=0, wrong=0))["wrong"] += 1
+            book.commit_audits(audit_book, failures)
+
     with tempfile.TemporaryDirectory(prefix="lit-coverage-") as scratch:
         coverage = {}
         each = {}
@@ -546,13 +559,12 @@ def cached_units(
             each[n] = argv
         bundle = (
             trace_units(repo, commit, each=each, cwd=cwd, log=log,
-                        ignore_env=ignore_env, workdir=workdir, scratch=keep_empty)
+                        ignore_env=ignore_env, workdir=workdir, scratch=keep_empty,
+                        on_failure=disprove)
             if each else None
         )
         ran = bundle["units"] if bundle else {}
         unsound = sorted(n for n in ran if decisions[n]["reuse"] and ran[n]["exit_code"] != 0)
-        for n in unsound:
-            invalidate(directory, n)
         if slots:
             bundle["lcov_slots"] = slots
         if symbols and ran:
@@ -578,8 +590,11 @@ def cached_units(
                 ok = batched is not None and (batched["exit_code"] == 0 or bool(named))
             for signer in vouched[n]:
                 checked.setdefault(signer, dict(ok=0, wrong=0))["ok" if ok else "wrong"] += 1
-        if checked:
-            book.commit_audits(audit_book, checked)
+        # Failed signers were reset during tracing. Keep their full counts
+        # in the receipt, without double counting or restoring clean credit.
+        clean = {s: counts for s, counts in checked.items() if not counts["wrong"]}
+        if clean:
+            book.commit_audits(audit_book, clean)
     predicted = [n for n in names if decisions[n]["reuse"]]
     # Only an unsharded shadow run measures the whole prediction. An audit
     # sample or one worker's traces cannot stand in for the suite.

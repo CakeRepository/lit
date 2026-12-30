@@ -135,6 +135,34 @@ class UnitStoreTests(unittest.TestCase):
             self.assertEqual(unit_store.stored(self.store / "unit", a), recovered[0])
             self.assertEqual(self.run_units(mode="enforce", **options)[0]["reused"], 2)
 
+    def test_later_trace_error_does_not_undo_a_disproved_prediction(self):
+        from concurrent_merge import footprint
+
+        a, b = "tests/test_a.py", "tests/test_b.py"
+        self.commit({a: 'import os\nraise SystemExit(int(os.environ["OUTCOME"]))\n'})
+        options = dict(ignore_env=["OUTCOME"])
+        trace = footprint.run_traced
+
+        def interrupt(*args, **kwargs):
+            if args[1][-1] == b:
+                raise OSError("later trace unavailable")
+            return trace(*args, **kwargs)
+
+        for mode in ("shadow", "enforce"):
+            with self.subTest(mode=mode), patch.dict(os.environ, OUTCOME="0"):
+                self.run_units(**options)
+                ledger = self.store / "unit/ledger.jsonl"
+                before = ledger.read_bytes()
+                with patch.dict(os.environ, OUTCOME="1"), patch.object(footprint, "run_traced", interrupt):
+                    with self.assertRaisesRegex(OSError, "later trace"):
+                        self.run_units(mode=mode, audit_rate=1, **options)
+                self.assertEqual(ledger.read_bytes(), before)
+                plan, _ = self.run_units(mode="plan", **options)
+                self.assertEqual(plan["reusable"], [b])
+                self.assertEqual(plan["decisions"][a]["reasons"], [{"kind": "disproved"}])
+                recovery, _ = self.run_units(mode="enforce", **options)
+                self.assertEqual((recovery["ran"], recovery["reused"]), (1, 1))
+
     def test_shard_workers_ignore_only_their_declared_environment_differences(self):
         with patch.dict(os.environ, {"WORKER_NUMBER": "1", "TEST_CONFIG": "old"}):
             self.run_units()

@@ -2081,6 +2081,66 @@ class FootprintRecordingCLI(unittest.TestCase):
                 self.assertEqual(late.result()["signer_audits"], {"bench": {"ok": 1, "wrong": 0}})
             self.assertEqual(json.loads(path.read_text())["signers"]["bench"], reset)
 
+    def test_failed_audits_are_visible_before_the_next_trace_finishes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            index = {"a.test": ["good", "shared"], "b.test": ["shared", "other"],
+                     "c.test": ["shared"], "d.test": ["good"]}
+            for name in index:
+                (repo / name).write_text("fixture")
+            (repo / "worker").write_text(
+                'test "$AUDIT" = yes || exit 0\n'
+                'case "$1" in\n'
+                '  b.test|c.test) exit 1;;\n'
+                '  d.test) touch ../waiting\n'
+                '    i=0; while ! test -e ../resume; do\n'
+                '      i=$((i+1)); test "$i" -lt 600 || exit 3; sleep .05\n'
+                '    done;;\n'
+                'esac\n'
+            )
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "interrupted audit")
+            book = root / "book.json"
+
+            def run(store, mode):
+                extra = [] if store == "proof" else ["--proof-store", "proof", "--audit-book", book.name]
+                proc = lit(root, {"AUDIT": "yes" if mode == "enforce" else "no"},
+                           "cached-units", "--workdir", "repo", "--store", store, "--job", "tests",
+                           "--each", "sh worker {}", "--discover", "*.test", "--mode", mode,
+                           "--ignore-env", "AUDIT", "--receipt", mode + ".json", *extra)
+                self.assertEqual(proc.returncode, int(mode == "enforce"), proc.stdout + proc.stderr)
+                return json.loads((root / (mode + ".json")).read_text())
+
+            self.assertEqual(run("proof", "shadow")["ran"], 4)
+            (root / "proof/tests/proof-signers.json").write_text(json.dumps(index))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                work = pool.submit(run, "local", "enforce")
+                try:
+                    until = time.monotonic() + 15
+                    while not (root / "waiting").exists() and not work.done() and time.monotonic() < until:
+                        time.sleep(.02)
+                    self.assertTrue((root / "waiting").exists())
+                    self.assertFalse((root / "enforce.json").exists())
+                    during = json.loads(book.read_text())["signers"]
+                    self.assertEqual({s: row["failed"] for s, row in during.items()}, {"shared": 2, "other": 1})
+                    self.assertEqual(run("local", "plan")["reusable"], ["d.test"])
+                    self.assertEqual(run("peer", "plan")["reusable"], ["d.test"])
+                finally:
+                    (root / "resume").touch()
+                result = work.result()
+            self.assertEqual(result["unsound"], ["b.test", "c.test"])
+            self.assertEqual(result["signer_audits"], {
+                "shared": {"ok": 1, "wrong": 2}, "good": {"ok": 2, "wrong": 0}, "other": {"ok": 0, "wrong": 1}})
+            after = json.loads(book.read_text())["signers"]
+            self.assertEqual(after.pop("good"), dict(clean=2, failed=0, reset=None))
+            self.assertEqual(after, during)
+
     def test_one_missed_audit_resets_the_signer_regardless_of_filename_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

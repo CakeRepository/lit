@@ -390,7 +390,7 @@ fn record(
     commit: &str,
     run: &[String],
     epochs: &BTreeMap<String, u64>,
-    decisions: &BTreeMap<String, plan::Decision>,
+    on_failure: impl Fn(&str) -> Result<()>,
 ) -> Result<Map> {
     if run.is_empty() {
         return Ok(Map::new());
@@ -436,12 +436,12 @@ fn record(
         config.log.as_deref(),
         true,
     )?
-    .units(UnitSource::Each(&each), &config.cwd, &config.scratch)?;
-    for (name, u) in bundle.field("units")?.object()? {
-        if decisions[name].reuse() && u.field("exit_code")? != &0u64.into() {
-            crate::store::invalidate(&crate::store::unit_counter(dir, name)?)?;
-        }
-    }
+    .units_with_failures(
+        UnitSource::Each(&each),
+        &config.cwd,
+        &config.scratch,
+        on_failure,
+    )?;
     if !slots.is_empty() {
         if let Value::Object(fields) = &mut bundle {
             fields.insert("lcov_slots".into(), Value::Array(slots));
@@ -598,7 +598,15 @@ fn execute(config: &Settings) -> Result<Value> {
         &work.commit,
         &to_run,
         &epochs,
-        &decisions,
+        |name| {
+            // Retire a disproved prediction before another trace or coverage
+            // processing can interrupt the run. Shadow runs count locally too.
+            if decisions[name].reuse() {
+                crate::store::invalidate(&crate::store::unit_counter(&dir, name)?)?;
+                audits.disprove(config, name)?;
+            }
+            Ok(())
+        },
     )?;
     let mut failed = Vec::new();
     let mut unsound = Vec::new();
