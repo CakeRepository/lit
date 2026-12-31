@@ -2,6 +2,26 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::path::Component;
 
+pub(super) fn entry_kind(kind: fs::FileType) -> Result<char> {
+    if kind.is_symlink() {
+        Ok('l')
+    } else if kind.is_dir() {
+        Ok('d')
+    } else if kind.is_file() {
+        Ok('f')
+    } else {
+        Err("Unsupported .NET directory entry".into())
+    }
+}
+
+// Names may contain newlines. Older output listings conflated links with
+// files, and older repository listings omitted kinds altogether.
+pub(super) fn listing(mut entries: Vec<String>) -> Value {
+    entries.sort_unstable();
+    let digest = sha256::hex(entries.join("\0").as_bytes());
+    Value::String(format!("dir:v2:{digest}"))
+}
+
 /// Tracked directory entries are compared even when the checkout gained an untracked file.
 pub(super) struct Inputs<'a> {
     root: &'a Path,
@@ -54,15 +74,19 @@ impl<'a> Inputs<'a> {
             "out" => self.content.get(rel).cloned().unwrap_or("missing".into()),
             "repo" if p.is_file() => file_hash(&p)?,
             "dir" if p.is_dir() => {
-                let entries = self
-                    .dirs
-                    .get(rel)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                Value::String(sha256::hex(entries.as_bytes()))
+                let mut entries = Vec::new();
+                if let Some(names) = self.dirs.get(rel) {
+                    for child in fs::read_dir(&p).map_err(io)? {
+                        let child = child.map_err(io)?;
+                        let name = child.file_name();
+                        // Tracked names were validated as UTF-8 when building the index.
+                        if let Some(name) = name.to_str().filter(|n| names.contains(*n)) {
+                            let kind = entry_kind(child.file_type().map_err(io)?)?;
+                            entries.push(format!("{kind}{name}"));
+                        }
+                    }
+                }
+                listing(entries)
             }
             "stat" if p.is_dir() => "dir".into(),
             "stat" if p.exists() => "file".into(),

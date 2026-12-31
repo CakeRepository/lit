@@ -727,6 +727,87 @@ echo '14 openat(AT_FDCWD, "data", O_RDONLY <unfinished ...>' >> "$trace"
         self.commit()
         self.assertEqual(observe("enforce")["run"], ["Tests.DataTests"])
 
+    def check_executable(self, mode, native, expected=0):
+        if native:
+            from e2e_github import lit
+
+            result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
+                         "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                         "--tests-dll", "repo/out/Tests.dll", "--run", "dotnet out/Tests.dll {filter}",
+                         "--mode", mode, "--jobs", "1", "--receipt", "receipt.json")
+            self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+            row = json.loads((self.root / "receipt.json").read_text())
+        else:
+            row = dotnet_units.run_dotnet_units(self.store, "t", self.work, self.work / "out/Tests.dll",
+                                                 ["dotnet", "out/Tests.dll", "{filter}"], mode=mode, jobs=1)
+        self.assertEqual(row["exit_code"], expected)
+        return row
+
+    def test_repository_listing_distinguishes_kinds_and_name_boundaries(self):
+        (self.work / "Tests/Tests.cs").write_text("""
+using System;
+using System.IO;
+namespace Tests;
+public sealed class FactAttribute : Attribute { }
+public class ShapeTests {
+    [Fact] public static bool Check() => Directory.GetFiles(Path.GetFullPath("cases")).Length == 2;
+}
+public class OtherTests {
+    [Fact] public static bool Check() => true;
+}
+class Program {
+    static int Main(string[] args) {
+        var filter = string.Join(" ", args);
+        return (args.Length == 0 || filter.Contains("ShapeTests.")) && !ShapeTests.Check() ? 8 : 0;
+    }
+}
+""")
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace("<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        cases = self.work / "cases"
+        cases.mkdir()
+        a, b = cases / "a", cases / "b"
+        a.touch()
+        b.touch()
+        self.commit()
+        command = ["dotnet", "out/Tests.dll"]
+
+        check = self.check_executable
+        for writer in ([False, True] if os.environ.get("LIT_BIN") else [False]):
+            reader = not writer and bool(os.environ.get("LIT_BIN"))
+            self.git("add", "-A", "--", "cases")
+            self.assertEqual(check("sweep", writer)["recorded"], 2)
+            b.write_text("edited")
+            self.assertEqual(check("enforce", reader)["reused"], 2)
+            b.unlink()
+            b.mkdir()
+            (b / "child").touch()
+            self.git("add", "-A", "--", "cases")
+            self.assertEqual(subprocess.run(command, cwd=self.work).returncode, 8)
+            self.assertEqual(check("enforce", reader, 8)["run"], ["Tests.ShapeTests"])
+            (b / "child").unlink()
+            b.rmdir()
+            joined = cases / "a\nb"
+            a.rename(joined)
+            self.git("add", "-A", "--", "cases")
+            self.assertEqual(subprocess.run(command, cwd=self.work).returncode, 8)
+            self.assertEqual(check("enforce", reader, 8)["run"], ["Tests.ShapeTests"])
+            joined.rename(a)
+            b.symlink_to("a")
+            self.git("add", "-A", "--", "cases")
+            self.assertEqual(check("enforce", reader)["run"], ["Tests.ShapeTests"])
+            b.unlink()
+            b.touch()
+            self.git("add", "-A", "--", "cases")
+            self.assertEqual(check("enforce", reader)["reused"], 2)
+
+            # A names-only record cannot establish the previous kinds, even with the same names.
+            path = self.store / "t/dotnet-record.json"
+            old = json.loads(path.read_text())
+            old["classes"]["Tests.ShapeTests"]["files"]["dir:cases"] = dotnet_units.text_sha("a\nb")
+            path.write_text(json.dumps(old))
+            self.assertEqual(check("enforce", reader)["run"], ["Tests.ShapeTests"])
+
     def test_output_observations_survive_the_store_round_trip(self):
         (self.work / "Tests/Tests.cs").write_text("""
 using System;
@@ -761,22 +842,7 @@ class Program {
         (out / "case.xml").write_text("<ok/>")
         command = ["dotnet", "out/Tests.dll"]
 
-        def run(mode, native, expected=0):
-            if native:
-                from e2e_github import lit
-
-                result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
-                             "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
-                             "--tests-dll", "repo/out/Tests.dll", "--run", "dotnet out/Tests.dll {filter}",
-                             "--mode", mode, "--jobs", "1", "--receipt", "receipt.json")
-                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                row = json.loads((self.root / "receipt.json").read_text())
-            else:
-                row = dotnet_units.run_dotnet_units(self.store, "t", self.work, out / "Tests.dll",
-                                                     [*command, "{filter}"], mode=mode, jobs=1)
-            self.assertEqual(row["exit_code"], expected)
-            return row
-
+        run = self.check_executable
         # Each implementation must also be able to enforce the other's observations.
         for writer in ([False, True] if os.environ.get("LIT_BIN") else [False]):
             reader = not writer and bool(os.environ.get("LIT_BIN"))
@@ -899,6 +965,39 @@ class Inputs(unittest.TestCase):
     def test_filter_names_whole_classes(self):
         self.assertEqual(dotnet_units.class_filter(["N.B", "N.A"]),
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX filenames and symlinks")
+    def test_tracked_names_are_literal_and_match_the_output_listing_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            cases = root / "cases"
+            cases.mkdir()
+            (cases / "a\rb").touch()
+            (cases / "b").touch()
+            subprocess.run(["git", "add", "cases"], cwd=root, check=True)
+            tracked = dotnet_units.tracked_files(root)
+            self.assertEqual(tracked, {"cases/a\rb", "cases/b"})
+
+            def listing():
+                return dotnet_units.current_digest("dir:cases", root, tracked, {})
+
+            def output():
+                return dotnet_units.output_inputs(cases, [], cases / "Tests.dll")[1][""]
+
+            files = listing()
+            self.assertEqual(files, "dir:v2:" + dotnet_units.text_sha("fa\rb\0fb"))
+            self.assertEqual(files, output())
+            (cases / "b").unlink()
+            (cases / "b").symlink_to("a\rb")
+            self.assertNotEqual(listing(), files)
+            self.assertEqual(listing(), output())
+            (cases / "b").unlink()
+            self.assertNotEqual(listing(), files)
+            (cases / "b").touch()
+            (cases / "scratch").touch()
+            self.assertEqual(listing(), files)
+            self.assertNotEqual(output(), files)
 
     def test_output_directory_membership_is_local_and_includes_entry_kinds(self):
         with tempfile.TemporaryDirectory() as d:

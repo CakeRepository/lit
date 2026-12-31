@@ -81,13 +81,9 @@ fn outputs(
     for entry in fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
         let p = entry.path();
-        let is_dir = entry.file_type().map_err(io)?.is_dir();
-        entries.push(format!(
-            "{}{}",
-            if is_dir { 'd' } else { 'f' },
-            relative(&p, dir)?
-        ));
-        if is_dir {
+        let kind = inputs::entry_kind(entry.file_type().map_err(io)?)?;
+        entries.push(format!("{kind}{}", relative(&p, dir)?));
+        if kind == 'd' {
             outputs(&p, root, skip, external, content)?;
             continue;
         }
@@ -113,10 +109,7 @@ fn outputs(
         };
         target.insert(rel, file_hash(&p)?);
     }
-    // Match the reference's typed, NUL-separated immediate names, including empty directories.
-    entries.sort_unstable();
-    let digest = sha256::hex(entries.join("\0").as_bytes());
-    content.insert(relative(dir, root)?, Value::String(format!("dir:{digest}")));
+    content.insert(relative(dir, root)?, inputs::listing(entries));
     Ok(())
 }
 
