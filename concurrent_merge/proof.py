@@ -127,14 +127,21 @@ def sign(proof, key):
 def _valid_listings(bundle, unit):
     listings = unit.get("listings", [])
     if isinstance(listings, list):
-        return all(isinstance(d, str) for d in listings)
+        return "listing_kinds" not in unit and all(isinstance(d, str) for d in listings)
     if not isinstance(listings, dict):
         return False
     table = bundle.get("listing_children")
+    kinds = unit.get("listing_kinds", {})
+    if not isinstance(kinds, dict) or ("listing_kinds" in unit and kinds.keys() != listings.keys()):
+        return False
     for directory, digest in listings.items():
         names = table.get(directory) if isinstance(table, dict) else None
         if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
             return False
+        if directory in kinds:
+            tags = kinds[directory]
+            if not isinstance(tags, str) or len(tags) != len(names) or set(tags) - set("fdlg"):
+                return False
         try:
             if listing_digest(names) != digest:
                 return False
@@ -309,6 +316,7 @@ def agreement_key(bundle, name):
         invocation=recorded_invocation(bundle, name),
         tracked={path: bundle["tracked"].get(path) for path in unit.get("tracked", [])},
         listings={d: bundle.get("listing_children", {}).get(d) for d in unit.get("listings", [])},
+        listing_kinds=unit.get("listing_kinds") or {},
         absent=sorted(unit.get("absent") or []),
         exit_code=unit.get("exit_code"),
     )

@@ -35,6 +35,7 @@ pub fn summarize(
     produced: &BTreeSet<String>,
     scratch: &[String],
 ) -> Result<Value> {
+    let mut listing_kinds = BTreeMap::new();
     let (mut tracked, mut untracked, mut git_static, mut listings, mut external) = (
         BTreeMap::new(),
         BTreeMap::new(),
@@ -79,7 +80,9 @@ pub fn summarize(
                 if entry.kind == "tree" {
                     directories.insert(rel.into());
                     if e.listed.contains(path) {
-                        listings.insert(rel.to_owned(), work.listing(rel)?.into());
+                        let (digest, kinds) = work.listing(rel)?;
+                        listings.insert(rel.to_owned(), digest.into());
+                        listing_kinds.insert(rel.to_owned(), kinds.into());
                     }
                 } else if entry.mode == "untracked" {
                     if e.written.contains(path) {
@@ -139,6 +142,18 @@ pub fn summarize(
             enumerated.insert(dir.clone());
         }
     }
+    // An untracked child can have been replaced after enumeration, or by
+    // an earlier unit. Its kind at summary time is not sufficient evidence.
+    let mutable_listing = !listings.is_empty()
+        && e.written.iter().chain(produced).any(|path| {
+            let Some(rel) = relative(path, root) else {
+                return false;
+            };
+            let dir = rel.rsplit_once('/').map_or("", |(p, _)| p);
+            listings.contains_key(dir)
+                && work.entries.get(rel).is_some_and(|v| v.mode == "untracked")
+                && !scratch.iter().any(|s| under(path, s))
+        });
     let incomplete = [
         (
             !unknown.is_empty(),
@@ -148,6 +163,10 @@ pub fn summarize(
             !changed.is_empty(),
             "modified untracked files after reading them",
         ),
+        (
+            mutable_listing,
+            "listed an untracked entry modified during recording",
+        ),
         (!e.unresolved.is_empty(), "could not resolve relative paths"),
         (e.uring, "used io_uring, whose file reads strace cannot see"),
     ];
@@ -155,6 +174,7 @@ pub fn summarize(
         ("tracked", Value::Object(tracked)),
         ("directories", sorted(directories, usize::MAX)),
         ("listings", Value::Object(listings)),
+        ("listing_kinds", Value::Object(listing_kinds)),
         ("listing_lookups", Value::Object(lookups)),
         ("listing_keys", Value::Object(keys)),
         ("enumerated", sorted(enumerated, usize::MAX)),

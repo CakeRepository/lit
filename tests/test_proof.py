@@ -218,6 +218,25 @@ class ProofTests(unittest.TestCase):
         path.write_bytes(gzip.compress(json.dumps(payload).encode()))
         self.check(path, proof.sign(path, self.keys["bench"]))
 
+    def test_listing_kinds_must_align_and_agree_before_combining_votes(self):
+        from concurrent_merge.footprint import listing_digest
+        name = "tests/test_a.py"
+        bundle = record(name=name)
+        unit = bundle["units"][name]
+        names = ["a", "b"]
+        bundle["listing_children"] = {"src": names}
+        unit["listings"] = {"src": listing_digest(names)}
+        legacy = proof.agreement_key(bundle, name)
+        for invalid in (None, {}, {"src": "d"}, {"src": "xx"}, {"other": "fd"}):
+            unit["listing_kinds"] = invalid
+            self.assertFalse(proof._valid_listings(bundle, unit), invalid)
+        votes = {legacy}
+        for kinds in ("fd", "df", "fl"):
+            unit["listing_kinds"] = {"src": kinds}
+            self.assertTrue(proof._valid_listings(bundle, unit))
+            votes.add(proof.agreement_key(bundle, name))
+        self.assertEqual(len(votes), 4)
+
     def test_signers_come_from_the_target_branch_not_the_change(self):
         repo = self.root / "repo"
         run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@l", *a],

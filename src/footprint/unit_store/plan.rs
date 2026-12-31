@@ -128,8 +128,9 @@ impl<'a> Since<'a> {
                 if same || (a.kind == "tree" && b.kind == "tree") {
                     continue;
                 }
-            } else if !path.is_empty() {
-                // A path that came or went also changes the listing of its directory.
+            }
+            if !path.is_empty() && was.map(|e| e.listing_kind()) != now.map(|e| e.listing_kind()) {
+                // A path that came, went or changed kind also changes its parent listing.
                 let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
                 before.entry(parent.to_owned()).or_insert(None);
             }

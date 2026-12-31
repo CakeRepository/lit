@@ -18,6 +18,18 @@ fn valid_unit(unit: &Value) -> bool {
 fn valid_listings(bundle: &Value, unit: &Value) -> bool {
     // Older records can omit listings or give just the directory names.
     // For a recorded digest, check the exact evidence used for agreement.
+    let kinds = match unit.get("listing_kinds") {
+        None => None,
+        Some(Value::Object(kinds))
+            if unit
+                .get("listings")
+                .and_then(|v| v.object().ok())
+                .is_some_and(|dirs| kinds.keys().eq(dirs.keys())) =>
+        {
+            Some(kinds)
+        }
+        _ => return false,
+    };
     match unit.get("listings") {
         None => true,
         Some(Value::Array(dirs)) => dirs.iter().all(|dir| dir.string().is_ok()),
@@ -34,6 +46,14 @@ fn valid_listings(bundle: &Value, unit: &Value) -> bool {
             else {
                 return false;
             };
+            if let Some(kinds) = kinds {
+                let Ok(tags) = kinds[dir].string() else {
+                    return false;
+                };
+                if tags.len() != names.len() || !tags.bytes().all(|b| b"fdlg".contains(&b)) {
+                    return false;
+                }
+            }
             paths::listing_digest(&names).is_ok_and(|hash| digest.string() == Ok(hash.as_str()))
         }),
         _ => false,

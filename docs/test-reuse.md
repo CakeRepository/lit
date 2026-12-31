@@ -23,6 +23,14 @@ An unchecked record cannot count toward a quorum with a checked one, even when b
 
 On upgrade, `unchecked_index` means a prior record lacks evidence of this check. Lit runs the affected jobs or tests again, including when considering imported proofs or planning with `--affected-by`. Refresh records with your usual trusted run. Footprints from a fresh detached checkout created by Lit remain eligible.
 
+### When a file becomes a directory
+
+A test can use a directory listing to find folders without opening a single child. Replace a file called `sample` with a folder of the same name and the test may give a different answer. Editing just the file contents leaves that observation unchanged.
+
+LIT records the kind of each Git-visible child alongside its name. Both `--listings exact` and `--listings names` check for a change of kind, including a switch to or from a symlink. The latter still filters additions and removals by the names a resolver could use. Use `exact` for tests that depend on the full set of names. Neither setting captures enumeration order or empty directories invisible to Git. Keep the checkout stable. If the trace sees a write to a pre-existing untracked child of a listed directory, LIT withholds the new record.
+
+Upgrade recorders and readers together. Older readers ignore the new field. A listing without kind evidence needs a fresh run unless the trace already tracked every child directly with its mode. Two proofs with different kind evidence cannot supply a joint vote.
+
 ### When an environment exclusion changes
 
 `cached-run`, `cached-units` and `dotnet-units` accept a finite `--audit-rate` from 0 to 1 inclusive. For example, `0.02` samples 2% of eligible passes. A malformed rate such as `NaN` stops the command before it runs tests or reuses a pass. A zero rate still respects the minimum sample required by an audit book. Preserving .NET audits requires a positive rate.
