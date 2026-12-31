@@ -512,9 +512,10 @@ class Program {
         # Old records can look complete even when the trace reader lost a file.
         path = self.store / "t/dotnet-record.json"
         current = json.loads(path.read_text())
-        self.assertEqual(current["version"], 3)
-        path.write_text(json.dumps(dict(current, version=2)))
-        self.assertEqual(run("enforce")["ran"], 5)
+        self.assertEqual(current["version"], 4)
+        for version in (2, 3):
+            path.write_text(json.dumps(dict(current, version=version)))
+            self.assertEqual(run("enforce")["ran"], 5)
         self.assertEqual(run("refresh")["recorded"], 5)
         self.assertEqual(run("enforce")["reused"], 5)
         shutil.copyfile(self.store / "t/dotnet-record.json", self.root / "prior.json")
@@ -726,6 +727,80 @@ echo '14 openat(AT_FDCWD, "data", O_RDONLY <unfinished ...>' >> "$trace"
         self.commit()
         self.assertEqual(observe("enforce")["run"], ["Tests.DataTests"])
 
+    def test_output_observations_survive_the_store_round_trip(self):
+        (self.work / "Tests/Tests.cs").write_text("""
+using System;
+using System.IO;
+namespace Tests;
+public sealed class FactAttribute : Attribute { }
+public class OptionTests {
+    [Fact] public static bool Check() => !File.Exists(Path.Combine(AppContext.BaseDirectory, "extra.json"));
+}
+public class ListingTests {
+    [Fact] public static bool Check() => Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "cases")).Length == 1;
+}
+public class XmlTests {
+    [Fact] public static bool Check() => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "case.xml")) == "<ok/>";
+}
+class Program {
+    static int Main(string[] args) {
+        var filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("OptionTests.")) && !OptionTests.Check()) return 7;
+        if ((args.Length == 0 || filter.Contains("ListingTests.")) && !ListingTests.Check()) return 8;
+        if ((args.Length == 0 || filter.Contains("XmlTests.")) && !XmlTests.Check()) return 9;
+        return 0;
+    }
+}
+""")
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace("<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        self.commit()
+        out = self.work / "out"
+        (out / "cases").mkdir()
+        (out / "cases/first.txt").write_text("one")
+        (out / "case.xml").write_text("<ok/>")
+        command = ["dotnet", "out/Tests.dll"]
+
+        def run(mode, native, expected=0):
+            if native:
+                from e2e_github import lit
+
+                result = lit(self.root, dict(LIT_PYTHON=str(self.root / "unavailable")),
+                             "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                             "--tests-dll", "repo/out/Tests.dll", "--run", "dotnet out/Tests.dll {filter}",
+                             "--mode", mode, "--jobs", "1", "--receipt", "receipt.json")
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                row = json.loads((self.root / "receipt.json").read_text())
+            else:
+                row = dotnet_units.run_dotnet_units(self.store, "t", self.work, out / "Tests.dll",
+                                                     [*command, "{filter}"], mode=mode, jobs=1)
+            self.assertEqual(row["exit_code"], expected)
+            return row
+
+        # Each implementation must also be able to enforce the other's observations.
+        for writer in ([False, True] if os.environ.get("LIT_BIN") else [False]):
+            reader = not writer and bool(os.environ.get("LIT_BIN"))
+            self.assertEqual(run("sweep", writer)["recorded"], 3)
+            self.assertEqual(run("enforce", reader)["reused"], 3)
+            (out / "cases/first.txt").write_text("new contents")
+            (out / "unrelated.txt").write_text("unused")
+            self.assertEqual(run("enforce", reader)["reused"], 3)
+            for name, code, selected in [("extra.json", 7, "Tests.OptionTests"),
+                                         ("cases/next.txt", 8, "Tests.ListingTests"),
+                                         ("case.xml", 9, "Tests.XmlTests")]:
+                with self.subTest(name=name, native_writer=writer):
+                    path = out / name
+                    path.write_text("two")
+                    try:
+                        self.assertEqual(subprocess.run(command, cwd=self.work).returncode, code)
+                        self.assertEqual(run("enforce", reader, code)["run"], [selected])
+                    finally:
+                        if name == "case.xml":
+                            path.write_text("<ok/>")
+                        else:
+                            path.unlink()
+            (out / "unrelated.txt").unlink()
+
     def test_each_class_keeps_only_what_it_read(self):
         swept = self.run_units("sweep")
         self.assertEqual((swept["ran"], swept["recorded"], swept["exit_code"]), (5, 5, 0))
@@ -824,6 +899,64 @@ class Inputs(unittest.TestCase):
     def test_filter_names_whole_classes(self):
         self.assertEqual(dotnet_units.class_filter(["N.B", "N.A"]),
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
+
+    def test_output_directory_membership_is_local_and_includes_entry_kinds(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            out = root / "out"
+            cases = out / "cases"
+            cases.mkdir(parents=True)
+
+            def snapshot():
+                return dotnet_units.output_inputs(out, [], out / "Tests.dll")[1]
+
+            log = root / "trace"
+            log.write_text(
+                f'1 openat(AT_FDCWD, "{cases}", O_RDONLY|O_DIRECTORY) = 4\n'
+                '1 newfstatat(4, "", {st_mode=S_IFDIR|0755}, AT_EMPTY_PATH) = 0\n')
+            empty = snapshot()
+            seen = dotnet_units.traced_inputs(log, root, out, set(), empty)
+            self.assertEqual(seen, {"out:cases": empty["cases"]})
+            (out / "elsewhere").touch()
+            self.assertEqual(snapshot()["cases"], empty["cases"])
+            (cases / "a").touch()
+            (cases / "b").touch()
+            files = snapshot()
+            self.assertNotEqual(files["cases"], empty["cases"])
+            (cases / "b").unlink()
+            (cases / "b").mkdir()
+            self.assertNotEqual(snapshot()["cases"], files["cases"])
+            (cases / "b").rmdir()
+            (cases / "a").rename(cases / "a\nfb")
+            self.assertNotEqual(snapshot()["cases"], files["cases"])
+            cases.rename(out / "other")
+            self.assertEqual(dotnet_units.current_digest("out:cases", root, set(), snapshot()), "missing")
+
+    def test_output_misses_cover_both_roots_and_files_without_a_content_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            out = root / "out"
+            out.mkdir()
+            log = root / "trace"
+            log.write_text(
+                '1 access("optional", F_OK) = -1 ENOENT (No such file or directory)\n'
+                f'2 openat(AT_FDCWD, "{out}/folder/data.pdb", O_RDONLY <unfinished ...>\n'
+                '2 <... openat resumed>) = -1 ENOTDIR (Not a directory)\n')
+            before = dotnet_units.output_inputs(out, [], out / "Tests.dll")[1]
+            seen = dotnet_units.traced_inputs(log, root, out, set(), before)
+            self.assertEqual(seen, {"absent:optional": "missing", "out-absent:optional": "missing",
+                                    "out-absent:folder/data.pdb": "missing"})
+            (out / "optional").mkdir()
+            (out / "folder").mkdir()
+            (out / "folder/data.pdb").touch()
+            after = dotnet_units.output_inputs(out, [], out / "Tests.dll")[1]
+            for key in seen:
+                self.assertEqual(dotnet_units.current_digest(key, root, set(), before), "missing")
+                self.assertEqual(dotnet_units.current_digest(key, root, set(), after),
+                                 "present" if key.startswith("out-absent:") else "missing")
+            log.write_text('1 newfstatat(4, "", {st_mode=S_IFDIR|0755}, AT_EMPTY_PATH) = 0\n')
+            with self.assertRaises(ValueError):
+                dotnet_units.traced_inputs(log, root, out, set(), after)
 
     def test_interleaved_threads_retain_reads_absences_and_directory_listings(self):
         with tempfile.TemporaryDirectory() as d:

@@ -77,7 +77,17 @@ A failed test still gives the recorder a result. LIT finishes the other selected
 
 Use a single writer per job in a trusted store with atomic file replacement. Keep the latest `dotnet-record.json` when resuming. Restoring an older snapshot can restore a withdrawn pass. The read-only `enforce` and `plan` modes leave the store's class records unchanged.
 
-Parallel .NET tests can interleave file operations. LIT pairs split strace lines by thread and syscall before recording the path and result. A missing or empty trace, an unmatched resumption or a call left unfinished cannot certify a passing class. If a worker exits during a call and strace reports an unknown result (`= ?`), LIT retains the possible file read or absence. Version 3 records replace older .NET records, which could omit those inputs. Validation runs every class until a trusted refresh or sweep rebuilds the records. Other test stores are unaffected. When preserving audit samples across a refresh, use version 3 snapshots on both sides.
+Parallel .NET tests can interleave file operations. LIT pairs split strace lines by thread and syscall before recording the path and result. A missing or empty trace, an unmatched resumption or a call left unfinished cannot certify a passing class. If a worker exits during a call and strace reports an unknown result (`= ?`), LIT retains the possible file read or absence. An empty pathname in a file descriptor operation does not count as a path observation.
+
+### When a missing file matters
+
+Imagine a test that checks the default settings when there is no `extra.json` beside the test DLL. Adding that file can break the test without changing a single assembly. A test that lists `cases/` can also fail when the build adds another fixture.
+
+During a trusted `refresh` or `sweep`, LIT records failed lookups in the build output and the immediate names and kinds of entries in directories a class observes. A missing relative path is checked against both the output folder and the repository root. Adding an optional file or changing a listing brings the affected classes back into the run. Editing a file that was only listed leaves the listing unchanged. XML files read as data also count by content.
+
+Keep the build output stable throughout the run. Use ordinary files and directories. The trace does not model arbitrary working directory changes, symlink traversal or the order in which a filesystem returns entries.
+
+Version 4 replaces earlier .NET records that could omit these observations. Validation runs all classes without a new record until a trusted refresh or sweep rebuilds them. Other test stores are unaffected. When preserving audit samples across a refresh, use version 4 snapshots on both sides.
 
 ### Keep .NET audits when a newer record arrives
 
