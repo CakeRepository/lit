@@ -39,7 +39,7 @@ from .engine import write_json
 
 MODES = ("enforce", "refresh", "sweep", "plan")
 TOOL_DIR = Path(__file__).resolve().parent / "dotnet"
-RECORD_VERSION = 3  # Earlier records can omit interleaved strace calls.
+RECORD_VERSION = 4  # Earlier records can omit missing paths and listings in the output folder.
 TRACE_CALLS = "open,openat,openat2,creat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat"
 TRACE_LINE = re.compile(
     r'^\d+\s+(open|openat|openat2|creat|stat|lstat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat)'
@@ -90,21 +90,34 @@ def own_assemblies(output_dir, tests_dll):
 
 
 def output_inputs(output_dir, own, tests_dll):
-    """Every file of the output folder that is not an own assembly: package assemblies, native libraries and the
-    runtime config (the code the map does not walk), and content files (data the tests may read)."""
+    """Snapshot the output tree once, before workers run. Only observed content enters a class record."""
     skip = {Path(p).name for p in own} | {Path(p).stem + ".pdb" for p in own} | {Path(tests_dll).stem + ".deps.json"}
     external, content = {}, {}
     base = Path(output_dir)
-    for p in sorted(base.rglob("*")):
-        if not p.is_file() or p.name in skip:
-            continue
-        rel = p.relative_to(base).as_posix()
-        if p.suffix in (".pdb", ".xml"):
-            continue  # symbols and API docs of packages
-        if p.suffix in (".dll", ".so", ".dylib", ".exe") or rel.startswith("runtimes/") or p.name.endswith(".json") and ".runtimeconfig." in p.name:
-            external[rel] = file_sha(p)
-        else:
-            content[rel] = file_sha(p)
+
+    def visit(directory):
+        entries = []
+        for p in directory.iterdir():
+            rel = p.relative_to(base).as_posix()
+            is_dir = not p.is_symlink() and p.is_dir()
+            entries.append(("d" if is_dir else "f") + p.name)
+            if is_dir:
+                visit(p)
+                continue
+            # Absence still matters for files whose bytes are accounted for elsewhere or ignored.
+            content[rel] = "present"
+            if not p.is_file() or p.name in skip or p.suffix == ".pdb":
+                continue
+            if (p.suffix in (".dll", ".so", ".dylib", ".exe") or (rel.startswith("runtimes/") and p.suffix != ".xml")
+                    or p.name.endswith(".json") and ".runtimeconfig." in p.name):
+                external[rel] = file_sha(p)
+            else:
+                content[rel] = file_sha(p)
+        # Include empty directories. NUL separates names even when one contains a newline.
+        rel = directory.relative_to(base).as_posix() if directory != base else ""
+        content[rel] = "dir:" + text_sha("\0".join(sorted(entries)))
+
+    visit(base)
     return external, content
 
 
@@ -160,7 +173,8 @@ def _trace_calls(lines):
         m = TRACE_LINE.match(line)
         if resumed and not m:
             raise ValueError("Incomplete resumed .NET trace call")
-        if m:
+        # An empty pathname (e.g. fstatat with AT_EMPTY_PATH) does not name the output root.
+        if m and m.group(2):
             observed = True
             yield m.groups()
     if pending or not observed:
@@ -172,7 +186,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
 
     repo:<path>  a tracked file it opened, by content hash
     dir:<path>   a tracked directory it opened (to list it), by the hash of its tracked entries
-    out:<path>   a content file of the test output folder it opened, by content hash
+    out:<path>   output data, file presence or immediate directory entries
+    out-absent:<path>  an output path it looked for but did not find
     stat:<path>  a repository path it only looked at (exists, stat), by what is there
     absent:<path> a repository path it tried to open that did not exist
 
@@ -193,11 +208,17 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
             raw = raw.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf8")
         except (UnicodeError, ValueError):
             pass
+        failed = result.startswith("-1")
+        missing = failed and ("ENOENT" in result or "ENOTDIR" in result)
         path = Path(raw)
         if not path.is_absolute():
-            path = out / raw if (out / raw).exists() else root / raw
+            candidate = Path(os.path.normpath(out / raw))
+            # A miss cannot tell us which of the two usual working directories was used.
+            if missing and candidate.is_relative_to(out):
+                rel = "" if candidate == out else candidate.relative_to(out).as_posix()
+                found["out-absent:" + rel] = "missing"
+            path = candidate if not missing and candidate.exists() else root / raw
         path = Path(os.path.normpath(path))
-        failed = result.startswith("-1")
         # A worker can exit during a syscall. A complete "= ?" line still
         # identifies the path. Keep the possible read, including an absence.
         interrupted = result.startswith("?")
@@ -206,7 +227,10 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
         except ValueError:
             rel_out = None
         if rel_out is not None:
-            if rel_out in content and not failed:
+            rel_out = "" if rel_out == "." else rel_out
+            if missing:
+                found["out-absent:" + rel_out] = "missing"
+            elif not failed and rel_out in content:
                 found["out:" + rel_out] = content[rel_out]
             elif interrupted and rel_out:
                 found["out:" + rel_out] = "missing"
@@ -220,7 +244,7 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
             continue
         opened = call in ("open", "openat", "openat2", "creat")
         if failed:
-            if "ENOENT" in result or "ENOTDIR" in result:
+            if missing:
                 found.setdefault("absent:" + rel, "missing")
         elif opened and rel in tracked:
             found["repo:" + rel] = "file"
@@ -241,6 +265,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
 def current_digest(key, workdir, tracked, content):
     """What a recorded input is now, in the same terms the record wrote it."""
     kind, _, rel = key.partition(":")
+    if kind == "out-absent":
+        return "present" if rel in content else "missing"
     if kind == "out":
         return content.get(rel, "missing")
     p = Path(workdir) / rel

@@ -77,25 +77,34 @@ fn outputs(
     external: &mut Map,
     content: &mut Map,
 ) -> Result<()> {
+    let mut entries = Vec::new();
     for entry in fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
         let p = entry.path();
-        if entry.file_type().map_err(io)?.is_dir() {
+        let is_dir = entry.file_type().map_err(io)?.is_dir();
+        entries.push(format!(
+            "{}{}",
+            if is_dir { 'd' } else { 'f' },
+            relative(&p, dir)?
+        ));
+        if is_dir {
             outputs(&p, root, skip, external, content)?;
             continue;
         }
+        // Even a file whose bytes are ignored or accounted for elsewhere can end an absence.
+        let rel = relative(&p, root)?;
+        content.insert(rel.clone(), "present".into());
         if !p.is_file() || skip.contains(&entry.file_name()) {
             continue;
         }
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-        if matches!(ext, "xml" | "pdb") {
+        if ext == "pdb" {
             continue;
         }
-        let rel = relative(&p, root)?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let target = if matches!(ext, "dll" | "so" | "dylib" | "exe")
-            || rel.starts_with("runtimes/")
+            || (rel.starts_with("runtimes/") && ext != "xml")
             || (name.ends_with(".json") && name.contains(".runtimeconfig."))
         {
             &mut *external
@@ -104,6 +113,10 @@ fn outputs(
         };
         target.insert(rel, file_hash(&p)?);
     }
+    // Match the reference's typed, NUL-separated immediate names, including empty directories.
+    entries.sort_unstable();
+    let digest = sha256::hex(entries.join("\0").as_bytes());
+    content.insert(relative(dir, root)?, Value::String(format!("dir:{digest}")));
     Ok(())
 }
 

@@ -49,6 +49,8 @@ impl<'a> Inputs<'a> {
         }
         let p = self.root.join(rel);
         Ok(match kind {
+            "out-absent" if self.content.contains_key(rel) => "present".into(),
+            "out-absent" => "missing".into(),
             "out" => self.content.get(rel).cloned().unwrap_or("missing".into()),
             "repo" if p.is_file() => file_hash(&p)?,
             "dir" if p.is_dir() => {
@@ -80,31 +82,36 @@ impl<'a> Inputs<'a> {
             let Some((call, path, ret)) = syscall(&line) else {
                 continue;
             };
-            calls.observed = true;
-            let mut path = if path.is_absolute() {
-                path
-            } else if self.output.join(&path).exists() {
-                self.output.join(path)
-            } else {
-                self.root.join(path)
-            };
-            // strace reports the spelling used by the process, including unresolved missing paths.
-            let mut clean = PathBuf::new();
-            for c in path.components() {
-                if c == Component::ParentDir {
-                    clean.pop();
-                } else if c != Component::CurDir {
-                    clean.push(c.as_os_str());
-                }
+            // An empty path (e.g. AT_EMPTY_PATH) does not name the output root.
+            if path.as_os_str().is_empty() {
+                continue;
             }
-            path = clean;
+            calls.observed = true;
             let failed = ret.starts_with("-1");
+            let missing = failed && (ret.contains("ENOENT") || ret.contains("ENOTDIR"));
+            let path = if path.is_absolute() {
+                normalize(&path)
+            } else {
+                let candidate = normalize(&self.output.join(&path));
+                // A miss does not tell us which working directory was used.
+                if missing && candidate.starts_with(self.output) {
+                    keys.insert(format!("out-absent:{}", relative(&candidate, self.output)?));
+                }
+                if !missing && candidate.exists() {
+                    candidate
+                } else {
+                    normalize(&self.root.join(&path))
+                }
+            };
             // A worker can exit mid-call. Keep a possible read or absence
             // when strace reports the path but no return code.
             let interrupted = ret.starts_with('?');
             if path.starts_with(self.output) {
                 let rel = relative(&path, self.output)?;
-                if !failed && (self.content.contains_key(&rel) || (interrupted && !rel.is_empty()))
+                if missing {
+                    keys.insert(format!("out-absent:{rel}"));
+                } else if !failed
+                    && (self.content.contains_key(&rel) || (interrupted && !rel.is_empty()))
                 {
                     keys.insert(format!("out:{rel}"));
                 }
@@ -122,7 +129,7 @@ impl<'a> Inputs<'a> {
             }
             let opened = matches!(call, "open" | "openat" | "openat2" | "creat");
             let kind = if failed {
-                if !ret.contains("ENOENT") && !ret.contains("ENOTDIR") {
+                if !missing {
                     continue;
                 }
                 "absent"
@@ -147,7 +154,7 @@ impl<'a> Inputs<'a> {
                     continue;
                 }
             }
-            let value = if k.starts_with("absent:") {
+            let value = if k.starts_with("absent:") || k.starts_with("out-absent:") {
                 "missing".into()
             } else {
                 self.digest(k)?
@@ -156,6 +163,19 @@ impl<'a> Inputs<'a> {
         }
         Ok(found)
     }
+}
+
+// The path may not exist, so it cannot be canonicalized.
+fn normalize(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for c in path.components() {
+        if c == Component::ParentDir {
+            clean.pop();
+        } else if c != Component::CurDir {
+            clean.push(c.as_os_str());
+        }
+    }
+    clean
 }
 
 /// strace -f can print the arguments and return value on different lines.
