@@ -108,6 +108,68 @@ pub const MACHINE_LOCAL: [&str; 4] = [
     "/etc/resolv.conf",
     "/var/cache/fontconfig",
 ];
+/// New names can shift positions. Compare kinds by name for surviving entries.
+fn kinds_match(
+    v: &Value,
+    bundle: &Value,
+    work: &mut Workspace,
+    dir: &str,
+    digest: &str,
+    same_names: bool,
+) -> Result<bool> {
+    let before = bundle.get("listing_children").and_then(|m| m.get(dir));
+    let Some(tags) = v.get("listing_kinds").and_then(|m| m.get(dir)) else {
+        // An older record proves a kind only if it tracked the child directly.
+        let Some(before) = before else {
+            return Ok(false);
+        };
+        let names = strings(before)?;
+        if paths::listing_digest(&names)? != digest {
+            return Ok(false);
+        }
+        for n in names {
+            let child = workspace::child(dir, n);
+            let Some(expected) = v.field("tracked")?.get(&child) else {
+                return Ok(false);
+            };
+            let [mode, _] = expected.array()? else {
+                return Ok(false);
+            };
+            if !work
+                .entries
+                .get(&child)
+                .is_some_and(|e| mode.string() == Ok(e.mode.as_str()))
+            {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    };
+    let tags = tags.string()?;
+    let (_, current) = work.listing(dir)?;
+    if same_names {
+        return Ok(tags == current);
+    }
+    let Some(before) = before else {
+        return Ok(false);
+    };
+    let names = strings(before)?;
+    if !tags.is_ascii() || tags.len() != names.len() {
+        return Ok(false);
+    }
+    let old = names
+        .into_iter()
+        .zip(tags.bytes())
+        .collect::<BTreeMap<_, _>>();
+    let current = current.to_owned();
+    Ok(work
+        .children
+        .get(dir)
+        .into_iter()
+        .flatten()
+        .zip(current.bytes())
+        .all(|(n, k)| old.get(n.as_str()).is_none_or(|&prev| prev == k)))
+}
 fn listing_matters(
     v: &Value,
     bundle: &Value,
@@ -252,9 +314,13 @@ pub fn compare_unit(
         }
     }
     for (name, d) in items(v.field("listings")?)? {
-        if work.entries.contains_key(name)
-            && work.listing(name)? != d.string()?
-            && (!opt.names || listing_matters(v, bundle, name, work.children.get(name))?)
+        if !work.entries.contains_key(name) {
+            continue;
+        }
+        let same_names = work.listing(name)?.0 == d.string()?;
+        if (!same_names
+            && (!opt.names || listing_matters(v, bundle, name, work.children.get(name))?))
+            || !kinds_match(v, bundle, work, name, d.string()?, same_names)?
         {
             out.push(path_reason("listing", name));
         }

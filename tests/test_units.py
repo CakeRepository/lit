@@ -135,6 +135,18 @@ class UnitFootprintTests(unittest.TestCase):
         chosen = select(self.repo, bundle, later)
         self.assertEqual((chosen["run"], chosen["reusable"]), (["tests/test_a.py"], ["tests/test_b.py"]))
 
+    def test_legacy_listing_cannot_speak_for_a_child_it_never_opened(self):
+        name = "tests/list.py"
+        base = self.commit(self.base, {name: b"import os\nos.listdir('src')\nopen('src/a.py').read()\n"})
+        bundle = trace_units(self.repo, base, each={name: [sys.executable, name]}, log=os.devnull)
+        unit = bundle["units"][name]
+        self.assertEqual(unit["listing_kinds"]["src"], "ff")
+        self.assertNotIn("src/b.py", unit["tracked"])
+        self.assertEqual(select(self.repo, bundle, base)["reusable"], [name])
+        del unit["listing_kinds"]
+        for style in ("exact", "names"):
+            self.assertEqual(select(self.repo, bundle, base, listings=style)["run"], [name])
+
     def test_names_mode_ignores_unrelated_files_added_to_a_listed_directory(self):
         # The runner lists tests/, but each unit lists src/ only if it enumerates it.
         lister = b"import os\nprint(sorted(os.listdir('src')))\nopen('src/a.py').read()\n"

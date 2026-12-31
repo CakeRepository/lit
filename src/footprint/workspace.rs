@@ -10,12 +10,30 @@ pub struct Entry {
     pub kind: String,
     pub oid: Value,
 }
+impl Entry {
+    /// Directory enumeration reveals the kind without opening the entry.
+    pub fn listing_kind(&self) -> char {
+        match self.kind.as_str() {
+            "tree" => 'd',
+            "commit" => 'g',
+            _ if self.mode == "120000" => 'l',
+            _ => 'f',
+        }
+    }
+}
+pub fn child(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.into()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
 pub struct Workspace {
     pub commit: String,
     pub entries: BTreeMap<String, Entry>,
     pub children: BTreeMap<String, Vec<String>>,
     pub workdir: Option<PathBuf>,
-    digests: BTreeMap<String, String>,
+    listings: BTreeMap<String, (String, String)>,
 }
 impl Workspace {
     pub fn new(repo: &Repo, revision: &str, workdir: Option<&Path>) -> Result<Self> {
@@ -138,21 +156,42 @@ impl Workspace {
             commit,
             entries,
             children,
-            digests: BTreeMap::new(),
+            listings: BTreeMap::new(),
             workdir: workdir.map(Path::to_owned),
         })
     }
-    pub fn listing(&mut self, dir: &str) -> Result<&str> {
-        if !self.digests.contains_key(dir) {
+    fn kind(&self, name: &str) -> Result<char> {
+        let entry = &self.entries[name];
+        if entry.mode == "untracked" && entry.kind != "tree" {
+            let root = self.workdir.as_ref().ok_or("Missing checkout")?;
+            let file = root.join(path(name)?);
+            let meta = std::fs::symlink_metadata(&file).map_err(|e| files::error(&file, e))?;
+            if meta.is_symlink() {
+                return Ok('l');
+            }
+            if !meta.is_file() {
+                return Err(format!("Unsupported directory entry: {name}"));
+            }
+        }
+        Ok(entry.listing_kind())
+    }
+    pub fn listing(&mut self, dir: &str) -> Result<(&str, &str)> {
+        if !self.listings.contains_key(dir) {
             let names = self
                 .children
                 .get(dir)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            self.digests
-                .insert(dir.into(), paths::listing_digest(names)?);
+            // Keep one ASCII kind per child in the same order as the name digest.
+            let kinds = names
+                .iter()
+                .map(|n| self.kind(&child(dir, n)))
+                .collect::<Result<String>>()?;
+            self.listings
+                .insert(dir.into(), (paths::listing_digest(names)?, kinds));
         }
-        Ok(&self.digests[dir])
+        let (digest, kinds) = &self.listings[dir];
+        Ok((digest, kinds))
     }
 }
 pub fn path(s: &str) -> Result<PathBuf> {

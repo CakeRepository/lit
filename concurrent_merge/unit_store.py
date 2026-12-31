@@ -200,14 +200,14 @@ class Since:
 def touched(before, after):
     """{path: its blob in before, or None} for each path that differs between two trees.
 
-    A path that came or went also changes the listing of its directory."""
+    A path that came, went or changed kind also changes its parent listing."""
     out = {}
     for path in before.keys() | after.keys():
         old, new = before.get(path), after.get(path)
         if old == new or (old and new and old[1] == new[1] == "tree"):
             continue
         out[path] = old[2] if old and old[1] == "blob" else None
-        if path and not (old and new):
+        if path and (not old or not new or footprint.entry_kind(old) != footprint.entry_kind(new)):
             out.setdefault(os.path.dirname(path), None)
     return out
 
@@ -215,7 +215,7 @@ def touched(before, after):
 def plan(directory, names, commit, entries, workdir, *, allow_network, listings, env, template,
          cwd="", symbols=(), scratch=(), host=True, ignore_env=(), index=None, epochs=None, since=None):
     membership = index or Index(directory)
-    listed = Listings(entries)
+    listed = Listings(entries, workdir)
     decisions, kept, loaded, seen = {}, {}, {}, {}
     for name in names:
         epoch = epochs[name] if epochs is not None else generation(directory, name)

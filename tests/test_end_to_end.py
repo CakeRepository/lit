@@ -887,11 +887,17 @@ class SignedProofCLI(unittest.TestCase):
             directory = work / "store" / "directories" / "units"
             directory.mkdir(parents=True)
             for who in ("one", "two", "inconsistent"):
-                for name in ("mixed", "changed", "unchecked"):
+                for name in ("mixed", "changed", "unchecked", "different-kinds", "legacy-kinds"):
                     children = ["cafÃƒÂ©", who if name == "changed" else "lib"]
                     digest = hashlib.sha256("\0".join(children).encode()).hexdigest()
                     listings = ["src"] if (name, who) == ("mixed", "one") else {"src": digest}
                     unit = dict(exit_code=0, incomplete=[], tracked=[], listings=listings)
+                    # Equal names cannot pool votes across a kind change or
+                    # when one reporter never recorded the kinds.
+                    if name == "different-kinds":
+                        unit["listing_kinds"] = {"src": "fd" if who == "one" else "fl"}
+                    if name == "legacy-kinds" and who == "one":
+                        unit["listing_kinds"] = {"src": "ff"}
                     if who == "inconsistent":
                         children.pop()
                     row = dict(bundle, tracked={}, units={name: unit}, listing_children={"src": children})
@@ -1247,6 +1253,89 @@ class FootprintRecordingCLI(unittest.TestCase):
                         self.assertIsNone(receipt["prior"])
                     else:
                         self.assertEqual(receipt["first_reasons"], {"environment_policy": 1})
+
+    def test_directory_entry_kinds_are_inputs_without_opening_the_children(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "work"
+            git(root, "init", "-q", "-b", "main", "work")
+            items = repo / "items"
+            items.mkdir()
+            path = items / "sample"
+            path.write_text("data")
+            (repo / "worker.py").write_text(textwrap.dedent("""\
+                import os, sys
+                if sys.argv[1] == "scan":
+                    with os.scandir("items") as entries:
+                        if any(e.is_dir(follow_symlinks=False) or e.is_symlink() for e in entries):
+                            sys.exit(8)
+                """))
+            (root / "units").write_text("scan\ncontrol\n")
+
+            def commit(message):
+                git(repo, "add", ".")
+                git(repo, "commit", "-qm", message)
+                return git(repo, "rev-parse", "HEAD")
+
+            def check(*args, mode="enforce", code=0):
+                result = lit(root, {}, "cached-units", "--workdir", "work", "--job", "test",
+                             "--units-file", "units", "--each", "python3 -IB worker.py {}",
+                             "--mode", mode, "--audit-rate", "0", "--store", "store",
+                             "--log", "log", "--receipt", "result", *args)
+                self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+                return json.loads((root / "result").read_text())
+
+            commit("file")
+            self.assertEqual(check()["ran"], 2)
+            path.write_text("new contents")
+            base = commit("still a file")
+            self.assertEqual(check("--listings", "exact")["reused"], 2)
+            path.unlink()
+            path.mkdir()
+            (path / "child").write_text("nested")
+            commit("directory")
+            for style in ("exact", "names"):
+                row = check("--listings", style, code=1)
+                self.assertEqual((row["ran"], row["failed"]), (1, ["scan"]))
+                self.assertEqual(row["decisions"]["scan"]["reasons"], [{"kind": "listing", "path": "items"}])
+            (path / "child").unlink()
+            path.rmdir()
+            path.symlink_to("../worker.py")
+            commit("link")
+            self.assertEqual(set(check("--affected-by", base, mode="plan")["affected"]), {"scan"})
+            self.assertEqual(check(code=1)["failed"], ["scan"])
+            # A new name sorting before sample must not hide a changed kind.
+            (items / "aaa").write_text("data")
+            commit("shifted")
+            self.assertEqual(check(code=1)["failed"], ["scan"])
+            path.unlink()
+            path.write_text("data")
+            commit("only an unrelated name differs")
+            self.assertEqual(check()["reused"], 2)
+            # Git lists an untracked link and an untracked file under the same name.
+            loose = items / "loose"
+            loose.write_text("data")
+            self.assertEqual(check(mode="shadow")["ran"], 2)
+            self.assertEqual(check()["reused"], 2)
+            loose.unlink()
+            loose.symlink_to("sample")
+            self.assertEqual(check(code=1)["failed"], ["scan"])
+
+            # The worker itself replaces a symlink after seeing it. Saving
+            # the kind observed after the run would predict a false pass.
+            (repo / "worker.py").write_text(textwrap.dedent("""\
+                import os, sys
+                if sys.argv[1] == "scan":
+                    with os.scandir("items") as entries:
+                        if not any(e.is_symlink() for e in entries):
+                            sys.exit(8)
+                    os.unlink("items/loose")
+                    open("items/loose", "w").close()
+                """))
+            git(repo, "add", "worker.py")
+            git(repo, "commit", "-qm", "replace an untracked link")
+            self.assertIn("scan", check()["unrecorded"])
+            self.assertEqual(check(code=1)["failed"], ["scan"])
 
     def test_cached_unit_invocation_changes_must_run_even_on_a_warm_store(self):
         with tempfile.TemporaryDirectory() as tmp:

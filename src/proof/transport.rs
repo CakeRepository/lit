@@ -251,6 +251,12 @@ fn agreement(bundle: &Value, name: &str) -> Result<String> {
         ("tracked", inputs("tracked", "tracked")?),
         ("listings", inputs("listings", "listing_children")?),
         (
+            "listing_kinds",
+            unit.get("listing_kinds")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(Map::new())),
+        ),
+        (
             "absent",
             Value::Array(absent.into_iter().map(Value::String).collect()),
         ),

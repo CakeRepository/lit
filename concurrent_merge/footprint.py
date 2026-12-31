@@ -14,13 +14,16 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from functools import lru_cache
 from hashlib import sha256
+from itertools import chain
 import json
 import copy
 import os
 from pathlib import Path
 import platform
+import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -188,11 +191,22 @@ def resolution_key(name):
     return stem(name)
 
 
+def entry_kind(entry):
+    """Git tree kind as seen by directory enumeration. Executable bits aren't types."""
+    mode, kind, _ = entry
+    if mode == "120000":
+        return "l"
+    return {"tree": "d", "commit": "g"}.get(kind, "f")
+
+
 class Listings(dict):
     """Directory listing digests of one entries map, indexed once and memoized."""
 
-    def __init__(self, entries):
+    def __init__(self, entries, workdir=None):
         super().__init__()
+        self.entries = entries
+        self.workdir = workdir
+        self.kinds = {}
         self.kids = {}
         for path in entries:
             if path:
@@ -200,8 +214,22 @@ class Listings(dict):
                 self.kids.setdefault(parent, []).append(name)
 
     def __missing__(self, directory):
-        self[directory] = listing_digest(sorted(self.kids.get(directory, ())))
+        # One ASCII character per child, in exactly the order hashed below.
+        # getdents can distinguish a directory or link without opening it.
+        names = sorted(self.kids.get(directory, ()))
+        self.kinds[directory] = "".join(self._kind(posixpath.join(directory, n)) for n in names)
+        self[directory] = listing_digest(names)
         return self[directory]
+
+    def _kind(self, path):
+        entry = self.entries[path]
+        if entry[0] == "untracked" and entry[1] != "tree":
+            mode = os.lstat(os.path.join(self.workdir, path)).st_mode
+            if stat.S_ISLNK(mode):
+                return "l"
+            if not stat.S_ISREG(mode):
+                raise ValueError("Unsupported directory entry: " + path)
+        return entry_kind(entry)
 
 
 class Events:
@@ -533,7 +561,7 @@ def summarize(events, checkout, entries, ignore_env, env, listed=None, produced=
     scratch holds absolute directories of runtime data (see trace_units): what a
     unit reads or writes there is never an input.
     """
-    listed = Listings(entries) if listed is None else listed
+    listed = Listings(entries, checkout) if listed is None else listed
     shared = set()
     checkout = os.path.realpath(checkout)
     if scratch:
@@ -597,6 +625,16 @@ def summarize(events, checkout, entries, ignore_env, env, listed=None, produced=
         incomplete.append("read checkout paths that existed before neither the run nor the commit")
     if changed:
         incomplete.append("modified untracked files after reading them")
+    # We inspect untracked kinds after the trace. A writer can replace an
+    # entry without reading it, so the resulting kind may not be what ran.
+    if listings:
+        for path in chain(events.written, produced):
+            if not path.startswith(checkout + "/"):
+                continue
+            rel = path[len(checkout) + 1:]
+            if rel.rpartition("/")[0] in listings and rel in entries and entries[rel][0] == "untracked":
+                incomplete.append("listed an untracked entry modified during recording")
+                break
     if events.unresolved:
         incomplete.append("could not resolve relative paths")
     if events.io_uring:
@@ -605,6 +643,7 @@ def summarize(events, checkout, entries, ignore_env, env, listed=None, produced=
         tracked=dict(sorted(tracked.items())),
         directories=sorted(directories),
         listings=dict(sorted(listings.items())),
+        listing_kinds={d: listed.kinds[d] for d in listings},
         listing_lookups=lookups,
         listing_keys=keys,
         enumerated=sorted(enumerated),
@@ -750,6 +789,31 @@ def predict(
     )
 
 
+def kinds_match(manifest, path, listed, same_names):
+    """Compare surviving children by name even if insertions shifted their positions."""
+    kinds = manifest.get("listing_kinds", {}).get(path)
+    before = manifest.get("listing_children", {}).get(path)
+    if kinds is None:
+        # Old records lack kinds. A tracked read of every child also proves
+        # its mode. Never infer the former kind from today's checkout alone.
+        if before is None or listing_digest(before) != manifest["listings"][path]:
+            return False
+        for name in before:
+            child = posixpath.join(path, name)
+            expected = manifest["tracked"].get(child)
+            now = listed.entries.get(child)
+            if not expected or not now or now[0] != expected[0]:
+                return False
+        return True
+    current = listed.kinds[path]
+    if same_names:
+        return kinds == current
+    if before is None or len(before) != len(kinds):
+        return False
+    old = dict(zip(before, kinds))
+    return all(old.get(n, k) == k for n, k in zip(sorted(listed.kids.get(path, ())), current))
+
+
 def listing_matters(manifest, path, listed):
     """In names mode, whether a changed listing can affect this run.
 
@@ -851,11 +915,14 @@ def compare(
         if not entry or entry[1] != "tree":
             reasons.append(dict(kind="changed", path=path))
     for path, digest in manifest["listings"].items():
+        if path not in entries:
+            continue  # The directory check above covers a missing directory.
         if listed is None:
-            listed = Listings(entries)
-        if path in entries and listed[path] != digest:
-            if listings == "names" and not listing_matters(manifest, path, listed):
-                continue
+            listed = Listings(entries, workdir)
+        same_names = listed[path] == digest
+        if not same_names and (listings != "names" or listing_matters(manifest, path, listed)):
+            reasons.append(dict(kind="listing", path=path))
+        elif not kinds_match(manifest, path, listed, same_names):
             reasons.append(dict(kind="listing", path=path))
     for path in manifest["absent"]:
         if path in entries:
@@ -949,7 +1016,7 @@ def trace_units(
         else:
             work = Path(workdir)
         entries = workspace(repo, commit, None if workdir is None else work)
-        listed = Listings(entries)
+        listed = Listings(entries, workdir)
         scratch = scratch_dirs(entries, scratch)
         absolute = [os.path.join(os.path.realpath(work), rel) for rel in scratch]
 
@@ -1067,7 +1134,7 @@ def select(
         new = sorted(found - names)
         names &= found
     environment_reasons = [] if env is None else environment_changes(bundle, env)
-    listed = Listings(entries)
+    listed = Listings(entries, workdir)
     run, reusable = {}, []
     for name in sorted(names):
         unit = bundle["units"][name]
