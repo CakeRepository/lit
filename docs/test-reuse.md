@@ -95,6 +95,10 @@ During a trusted `refresh` or `sweep`, LIT records failed lookups in the build o
 
 Keep the build output stable throughout the run. Use ordinary files and directories. The trace does not model arbitrary working directory changes, symlink traversal or the order in which a filesystem returns entries.
 
+A class can count files in a repository folder without reading any of them. Replace a file with a folder of the same name and the count changes. LIT checks the names and kinds of immediate tracked children, including symbolic links. Each name has a separate boundary, so a newline in a filename cannot make one entry look like two. Untracked files outside the build output are still outside this check.
+
+Earlier output listings treated links as regular files, and repository listings stored only names. A class with either older listing runs again until a trusted refresh or sweep replaces it. Classes without listings can still reuse their version 4 records.
+
 Version 4 replaces earlier .NET records that could omit these observations. Validation runs all classes without a new record until a trusted refresh or sweep rebuilds them. Other test stores are unaffected. When preserving audit samples across a refresh, use version 4 snapshots on both sides.
 
 ### Keep .NET audits when a newer record arrives

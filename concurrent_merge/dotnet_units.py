@@ -28,6 +28,7 @@ from pathlib import Path
 import random
 import re
 import shlex
+import stat
 import subprocess
 import tempfile
 import time
@@ -89,6 +90,23 @@ def own_assemblies(output_dir, tests_dll):
     return found, packages
 
 
+def _entry_kind(path):
+    mode = path.lstat().st_mode
+    if stat.S_ISLNK(mode):
+        return "l"
+    if stat.S_ISDIR(mode):
+        return "d"
+    if stat.S_ISREG(mode):
+        return "f"
+    raise ValueError(f"Unsupported .NET directory entry: {path}")
+
+
+def _listing(entries):
+    # Names can contain newlines. Earlier output listings conflated links
+    # with files, and repository listings did not record kinds at all.
+    return "dir:v2:" + text_sha("\0".join(sorted(entries)))
+
+
 def output_inputs(output_dir, own, tests_dll):
     """Snapshot the output tree once, before workers run. Only observed content enters a class record."""
     skip = {Path(p).name for p in own} | {Path(p).stem + ".pdb" for p in own} | {Path(tests_dll).stem + ".deps.json"}
@@ -99,9 +117,9 @@ def output_inputs(output_dir, own, tests_dll):
         entries = []
         for p in directory.iterdir():
             rel = p.relative_to(base).as_posix()
-            is_dir = not p.is_symlink() and p.is_dir()
-            entries.append(("d" if is_dir else "f") + p.name)
-            if is_dir:
+            kind = _entry_kind(p)
+            entries.append(kind + p.name)
+            if kind == "d":
                 visit(p)
                 continue
             # Absence still matters for files whose bytes are accounted for elsewhere or ignored.
@@ -113,9 +131,8 @@ def output_inputs(output_dir, own, tests_dll):
                 external[rel] = file_sha(p)
             else:
                 content[rel] = file_sha(p)
-        # Include empty directories. NUL separates names even when one contains a newline.
         rel = directory.relative_to(base).as_posix() if directory != base else ""
-        content[rel] = "dir:" + text_sha("\0".join(sorted(entries)))
+        content[rel] = _listing(entries)
 
     visit(base)
     return external, content
@@ -276,8 +293,10 @@ def current_digest(key, workdir, tracked, content):
         if not p.is_dir():
             return "missing"
         prefix = f"{rel}/" if rel else ""
-        entries = sorted({t[len(prefix):].split("/")[0] for t in tracked if t.startswith(prefix)})
-        return text_sha("\n".join(entries))
+        names = {t[len(prefix):].split("/", 1)[0] for t in tracked if t.startswith(prefix)}
+        # GetFiles can see a child change kind without opening it. Limit the
+        # comparison to tracked names, as before, but inspect the actual checkout.
+        return _listing(_entry_kind(child) + child.name for child in p.iterdir() if child.name in names)
     if kind == "stat":
         return "dir" if p.is_dir() else "file" if p.exists() else "missing"
     if kind == "absent":
@@ -286,8 +305,9 @@ def current_digest(key, workdir, tracked, content):
 
 
 def tracked_files(workdir):
-    out = subprocess.run(["git", "-C", str(workdir), "ls-files", "-z"], capture_output=True, text=True, check=True).stdout
-    return {p for p in out.split("\0") if p}
+    # Text mode normalizes carriage returns, which are legal in Git paths.
+    out = subprocess.run(["git", "-C", str(workdir), "ls-files", "-z"], capture_output=True, check=True).stdout
+    return {p for p in out.decode("utf-8").split("\0") if p}
 
 
 def run_tests(template, names, everything, cwd, log, trace=None):
