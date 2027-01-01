@@ -955,13 +955,13 @@ class IntakeCLI(unittest.TestCase):
         record = json.loads(git(remote, "show", "-s", "--format=%B", "refs/heads/lit/active/main"))
         self.assertEqual(record["direct"], "#2 has no full status")
 
-    def test_a_batch_pr_that_passed_the_full_suite_on_current_main_lands_on_main_itself(self):
+    def test_a_batch_pr_that_passed_the_full_suite_on_current_main_lands_on_main_itself(self, **record):
         # The members carry only the fast status; the batch PR itself passed the full suite at its tip.
         git(self.remote, "update-ref", "refs/heads/" + self.branch, self.tip)
         for n, head in self.members:
             git(self.remote, "update-ref", f"refs/heads/lit/ready/{n}", head)
         self.lock(dict(base=self.base, tip=self.tip, members=self.members, remaining=[], started=WHEN,
-                       direct="#1 has no full status"))
+                       **(record or dict(direct="#1 has no full status"))))
         self.full_suite(77)
         self.pulls([1, 2])
         self.pulls([77])
@@ -973,6 +973,11 @@ class IntakeCLI(unittest.TestCase):
         remote = side / "intake-remote.git"
         self.assertEqual(git(remote, "rev-parse", "refs/heads/main"), self.tip)
         self.assertEqual(self.refs(side, "refs/heads/lit"), "")
+
+    def test_a_batch_cut_behind_one_that_failed_still_lands_on_its_own_full_suite(self):
+        # It was promoted when the batch ahead left the queue, and main has not moved.
+        self.test_a_batch_pr_that_passed_the_full_suite_on_current_main_lands_on_main_itself(
+            successor_of=dict(headRefOid="c" * 40, number=76))
 
     def queued_alone(self, tip):
         """Fixture replies for a batch the direct path refused: its PR is opened and enqueued."""

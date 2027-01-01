@@ -1131,7 +1131,9 @@ class Intake:
         if green:
             if merge == "UNSTABLE":
                 print(f"Batch #{number} has a check that has not passed, which {self.branch} does not require.", flush=True)
-            if "successor_of" not in record:
+            # One that was cut behind another batch keeps that mark after it takes the lead. By then it
+            # is a batch like any other, and its own full test on the current target is enough.
+            if not self.staged_after(record):
                 progress = self.direct_batch(refs, lock, record, pr)
                 if progress is not None:
                     return progress
