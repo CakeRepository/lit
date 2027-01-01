@@ -677,7 +677,9 @@ impl Intake<'_> {
                     self.src.branch
                 );
             }
-            if row.get("successor_of").is_none() {
+            // One that was cut behind another batch keeps that mark after it takes the lead. By then it
+            // is a batch like any other, and its own full test on the current target is enough.
+            if self.staged_after(row).is_none() {
                 if let Some(progress) = self.direct_batch(refs, lock, row, &pr, &m, &remaining)? {
                     return Ok(progress);
                 }
