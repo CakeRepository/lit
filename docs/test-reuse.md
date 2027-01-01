@@ -262,6 +262,8 @@ For each directory a test listed, `cached-units` records a digest in the unit an
 
 With `cached-units --symbols`, a covered line can belong to several functions. For example, `function check(ok) { if (ok) return 1` can finish before any interior line runs. LIT keeps every function whose span includes a hit, including its first and last lines. A function with no instrumented lines also stays a dependency. A report with an unfinished record or invalid line count leaves the whole-file check in place.
 
+A test can inspect whether a source file is executable. Changing that bit leaves the contents identical, so comparing functions alone would miss the change. LIT only compares functions when both revisions contain a regular file with the same Git mode. This also applies to the starting revision you give `--affected-by`.
+
 An unchanged call can start calling a different function. For example, adding a local `rate` inside `total` changes which function an existing `rate(8)` calls. A test can also inspect the module's exports without calling any function. LIT therefore records a dependency on the parser's complete set of symbol paths and export names for each covered file. A change to either set requires a rerun. A file with unresolved wildcard exports keeps the whole-file check. A body-only edit to an unobserved function can still allow reuse.
 
 New records identify these rules with `symbol_coverage: bindings-v2` on each test. Older records, including `inclusive-v1`, still work for unchanged files. After a file changes, its older records need a passing trace before function-level reuse resumes. For shared proofs, update writers, importers and readers together. A mixture of coverage formats requires the whole-file check.

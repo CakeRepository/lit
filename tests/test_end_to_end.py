@@ -2271,6 +2271,58 @@ class FootprintRecordingCLI(unittest.TestCase):
                     self.assertIsNotNone(signers["shared"]["reset"])
                     self.assertEqual(signers["independent"], dict(clean=1, failed=0, reset=None))
 
+    def test_function_coverage_cannot_clear_a_change_to_the_executable_bit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "config", "core.filemode", "true")
+            source = repo / "lib.ts"
+            source.write_text("export function used() {\n  return 1\n}\nexport function cold() {\n  return 2\n}\n")
+            source.chmod(0o644)
+            (repo / "other").write_text("first")
+            (repo / "a.test").write_text(textwrap.dedent("""\
+                set -eu
+                for arg in "$@"; do
+                  case "$arg" in --coverage-dir=*) cover=${arg#*=};; esac
+                done
+                mkdir -p "$cover"
+                printf 'SF:lib.ts\\nDA:2,1\\nDA:5,0\\nend_of_record\\n' > "$cover/lcov.info"
+                cat lib.ts other > /dev/null
+                test ! -x lib.ts
+                """))
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "ordinary source")
+            base = git(repo, "rev-parse", "HEAD")
+
+            def run(mode, *extra, code=0):
+                proc = lit(root, {}, "cached-units", "--workdir", "repo", "--job", "tests",
+                           "--each", "sh {} {lcov}", "--store", "store", "--discover", "*.test",
+                           "--symbols", "*.ts", "--mode", mode, "--audit-rate", "0",
+                           "--log", "run.log", "--receipt", "receipt.json", *extra)
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                return json.loads((root / "receipt.json").read_text())
+
+            self.assertEqual(run("shadow")["ran"], 1)
+            source.chmod(0o755)
+            git(repo, "commit", "-qam", "same contents, different mode")
+            self.assertEqual(git(repo, "rev-parse", "HEAD:lib.ts"), git(repo, "rev-parse", base + ":lib.ts"))
+            plan = run("plan", "--affected-by", base)
+            self.assertEqual(plan["reusable"], [])
+            self.assertEqual(plan["affected"]["a.test"], [{"kind": "changed", "path": "lib.ts"}])
+            self.assertEqual(run("enforce", code=1)["ran"], 1)
+
+            # Now only the comparison base has a different mode. Another input
+            # changed before that base, so the stored pass no longer suffices.
+            (repo / "other").write_text("second")
+            git(repo, "commit", "-qam", "unrelated earlier change")
+            before = git(repo, "rev-parse", "HEAD")
+            source.chmod(0o644)
+            git(repo, "commit", "-qam", "restore mode")
+            self.assertEqual(run("plan", "--affected-by", before)["affected"]["a.test"],
+                             [{"kind": "changed", "path": "lib.ts"}])
+
     def test_unit_cache_return_before_the_first_interior_line(self):
         # Use the lines reported by Bun for check(true). Exercise the CLI
         # even on workers that don't have a JavaScript runtime installed.

@@ -178,6 +178,11 @@ def recorded_invocation(bundle, name):
     return [cwd, argv]
 
 
+def same_source_mode(entry, mode):
+    """Function coverage can explain content changes only within the same regular file mode."""
+    return entry is not None and entry[1] == "blob" and mode in ("100644", "100755") and entry[0] == mode
+
+
 class Since:
     """The tree of the commit a change starts from, and what differs between it and the checkout's."""
 
@@ -198,7 +203,7 @@ class Since:
 
 
 def touched(before, after):
-    """{path: its blob in before, or None} for each path that differs between two trees.
+    """Map changed paths to the old blob for code comparison, or None when modes differ.
 
     A path that came, went or changed kind also changes its parent listing."""
     out = {}
@@ -206,7 +211,7 @@ def touched(before, after):
         old, new = before.get(path), after.get(path)
         if old == new or (old and new and old[1] == new[1] == "tree"):
             continue
-        out[path] = old[2] if old and old[1] == "blob" else None
+        out[path] = old[2] if old and same_source_mode(new, old[0]) else None
         if path and (not old or not new or footprint.entry_kind(old) != footprint.entry_kind(new)):
             out.setdefault(os.path.dirname(path), None)
     return out
@@ -255,6 +260,7 @@ def plan(directory, names, commit, entries, workdir, *, allow_network, listings,
             for path, ran in (unit.get("symbols") or {}).items()
             if unit.get("symbol_coverage") == line_coverage.FORMAT
             and "" in ran and line_coverage.BINDINGS in ran and path in bundle["tracked"]
+            and same_source_mode(entries.get(path), bundle["tracked"][path][0])
         }
         loaded[name] = set(bundle["tracked"]) | set(bundle.get("untracked") or ())
         decisions[name] = dict(

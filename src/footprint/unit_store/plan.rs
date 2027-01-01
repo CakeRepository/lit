@@ -105,7 +105,12 @@ impl Decision {
         Value::Object(v)
     }
 }
-/// The paths that differ between the commit of --affected-by and HEAD, each with its blob before.
+/// Function coverage can explain content changes only within the same regular file mode.
+fn same_source_mode(entry: Option<&workspace::Entry>, mode: &str) -> bool {
+    matches!(mode, "100644" | "100755") && entry.is_some_and(|e| e.kind == "blob" && e.mode == mode)
+}
+
+/// Changed paths with their old blob when code comparison is possible.
 pub(super) struct Since<'a> {
     repo: &'a Repo,
     base: Workspace,
@@ -134,7 +139,9 @@ impl<'a> Since<'a> {
                 let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
                 before.entry(parent.to_owned()).or_insert(None);
             }
-            let blob = was.filter(|e| e.kind == "blob").map(|e| e.oid.string());
+            let blob = was
+                .filter(|e| same_source_mode(now, &e.mode))
+                .map(|e| e.oid.string());
             before.insert(path.clone(), blob.transpose()?.map(str::to_owned));
         }
         Ok(Self {
@@ -291,11 +298,12 @@ pub(super) fn from_store(
             ) else {
                 return Ok(None);
             };
-            let oid = entry
-                .array()?
-                .get(1)
-                .ok_or("Missing tracked identity")?
-                .string()?;
+            let entry = entry.array()?;
+            let mode = entry.first().ok_or("Missing tracked mode")?.string()?;
+            if !same_source_mode(work.entries.get(path), mode) {
+                return Ok(None);
+            }
+            let oid = entry.get(1).ok_or("Missing tracked identity")?.string()?;
             Ok(Some((path.to_owned(), oid.to_owned(), ran.clone())))
         };
         let candidates = if since.is_some() {
