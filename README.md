@@ -99,7 +99,7 @@ Have several coding agents working at once? Give each its own branch and put thi
 
 ## One binary
 
-Download the executable for your OS and CPU from the [v0.1.56 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.56). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
+Download the executable for your OS and CPU from the [v0.1.57 release](https://github.com/CakeRepository/lit/releases/tag/v0.1.57). The Linux builds statically link musl. The macOS assets begin with `lit-darwin-` and the Windows assets end in `.exe`. Each platform ships `amd64` (Intel/AMD x86-64) and `arm64` builds.
 
 <details>
 <summary>Verify and install a Linux amd64 binary by hand</summary>
@@ -107,7 +107,7 @@ Download the executable for your OS and CPU from the [v0.1.56 release](https://g
 For example, install the Linux amd64 release under your home directory:
 
 ```sh
-release=https://github.com/CakeRepository/lit/releases/download/v0.1.56
+release=https://github.com/CakeRepository/lit/releases/download/v0.1.57
 (
   set -eu
   dir=$(mktemp -d)
@@ -164,7 +164,7 @@ jobs:
         with:
           client-id: ${{ secrets.LIT_APP_CLIENT_ID }}
           private-key: ${{ secrets.LIT_APP_PRIVATE_KEY }}
-      - uses: CakeRepository/lit/actions/batcher@b89a0bf4cc937b8bb9b71b23050aa1a4a67dd347  # installs lit v0.1.56
+      - uses: CakeRepository/lit/actions/batcher@f134513babf2a4b45b0c583a470ceb5959a78b8a  # installs lit v0.1.57
         with:
           token: ${{ steps.app.outputs.token }}
           context: CI / tests  # a commit status; for a job of GitHub Actions see above
