@@ -22,6 +22,47 @@ pub(super) fn listing(mut entries: Vec<String>) -> Value {
     Value::String(format!("dir:v2:{digest}"))
 }
 
+/// A content read subsumes stat only if it also preserves the observable metadata.
+fn repository_file(path: &Path, opened: bool) -> Result<Value> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let mut info = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Ok("missing".into()),
+        Err(e) => return Err(io(e)),
+    };
+    let mut prefix = String::new();
+    if info.is_symlink() {
+        // Keep the literal target even for a dangling link or another spelling of the same path.
+        let target = fs::read_link(path).map_err(io)?;
+        let digest = sha256::hex(target.as_os_str().as_encoded_bytes());
+        prefix = format!("link:v1:{digest}:");
+        info = match fs::metadata(path) {
+            Ok(info) => info,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
+                return Ok(Value::String(format!("{prefix}missing")));
+            }
+            Err(e) => return Err(io(e)),
+        };
+    }
+    if info.is_dir() {
+        return Ok(Value::String(format!("{prefix}dir")));
+    }
+    if !info.is_file() {
+        return Err(format!("Unsupported .NET file input: {}", path.display()));
+    }
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::MetadataExt::mode(&info) & 0o7777;
+    #[cfg(not(unix))]
+    let mode = 0;
+    let mut signature = format!("{prefix}file:v2:{mode:o}:{}", info.len());
+    if opened {
+        signature.push(':');
+        signature.push_str(file_hash(path)?.string()?);
+    }
+    Ok(Value::String(signature))
+}
+
 /// Tracked directory entries are compared even when the checkout gained an untracked file.
 pub(super) struct Inputs<'a> {
     root: &'a Path,
@@ -72,7 +113,7 @@ impl<'a> Inputs<'a> {
             "out-absent" if self.content.contains_key(rel) => "present".into(),
             "out-absent" => "missing".into(),
             "out" => self.content.get(rel).cloned().unwrap_or("missing".into()),
-            "repo" if p.is_file() => file_hash(&p)?,
+            "repo" | "stat" => repository_file(&p, kind == "repo")?,
             "dir" if p.is_dir() => {
                 let mut entries = Vec::new();
                 if let Some(names) = self.dirs.get(rel) {
@@ -88,10 +129,8 @@ impl<'a> Inputs<'a> {
                 }
                 listing(entries)
             }
-            "stat" if p.is_dir() => "dir".into(),
-            "stat" if p.exists() => "file".into(),
-            "absent" if p.exists() => "present".into(),
-            "absent" | "repo" | "dir" | "stat" => "missing".into(),
+            "absent" if p.exists() || p.is_symlink() => "present".into(),
+            "absent" | "dir" => "missing".into(),
             _ => "unknown".into(),
         })
     }
@@ -153,10 +192,17 @@ impl<'a> Inputs<'a> {
             }
             let opened = matches!(call, "open" | "openat" | "openat2" | "creat");
             let kind = if failed {
-                if !missing {
+                if missing {
+                    "absent"
+                } else if self.tracked.contains(&rel)
+                    && (ret.contains("EACCES")
+                        || matches!(call, "readlink" | "readlinkat") && ret.contains("EINVAL"))
+                {
+                    // LinkTarget == null on a regular file is a real observation.
+                    "stat"
+                } else {
                     continue;
                 }
-                "absent"
             } else if opened && self.tracked.contains(&rel) {
                 "repo"
             } else if opened && self.dirs.contains_key(&rel) {

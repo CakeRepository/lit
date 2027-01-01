@@ -77,6 +77,16 @@ A test can also read an assembly version through a type name. For example, `type
 
 The first validation after upgrading reruns affected classes with older keys. Other classes retain their existing keys. A rebuild can cause extra tests if the compiler changes unrelated bytes in an assembly. Keep all readers up to date. The map follows calls in your own assemblies and cannot infer every read hidden inside a third-party library or an external process. Run a full sweep when that distinction matters.
 
+### When a .NET test only checks a file
+
+A class can read `FileInfo.Length` without opening a fixture. It can also check `File.GetUnixFileMode` after reading the bytes. Removing execute permission can break the second test even when the content hash still matches.
+
+For tracked repository files, `dotnet-units` compares the byte length and Unix permission bits seen during a file lookup. An open also compares the content hash. A test that only checked the length can still reuse its pass after a same-size edit with unchanged permissions. For a symbolic link, LIT includes a digest of the literal link target. Changing `sample` to `./sample` can change `LinkTarget` even though both names resolve to the same file.
+
+A regular file can become a link. When `readlink` reported that the path was a regular file, older records could omit the path altogether. Version 5 records keep this observation and denied access to tracked files. After upgrading, all .NET classes run until a trusted `refresh` or `sweep` replaces their passes. Use version 5 snapshots on both sides when preserving audits.
+
+These checks apply to tracked repository files outside the build output. Keep the checkout stable during recording. Run the full suite for tests that rely on timestamps, ownership, directory permissions or untracked files.
+
 ### Interrupted .NET test runs
 
 In `dotnet-units`, a `refresh` withdraws the old passes for selected classes, including audits, before starting the first test. A `sweep` does this for every class. Each checkpoint restores only completed passes alongside the untouched classes. If the job stops after a failure, the next `enforce` runs the failed class and any other selected class without a saved pass. This can repeat some work after an interruption.
@@ -97,9 +107,9 @@ Keep the build output stable throughout the run. Use ordinary files and director
 
 A class can count files in a repository folder without reading any of them. Replace a file with a folder of the same name and the count changes. LIT checks the names and kinds of immediate tracked children, including symbolic links. Each name has a separate boundary, so a newline in a filename cannot make one entry look like two. Untracked files outside the build output are still outside this check.
 
-Earlier output listings treated links as regular files, and repository listings stored only names. A class with either older listing runs again until a trusted refresh or sweep replaces it. Classes without listings can still reuse their version 4 records.
+Earlier output listings treated links as regular files, and repository listings stored only names. A class with either older listing runs again until a trusted refresh or sweep replaces it.
 
-Version 4 replaces earlier .NET records that could omit these observations. Validation runs all classes without a new record until a trusted refresh or sweep rebuilds them. Other test stores are unaffected. When preserving audit samples across a refresh, use version 4 snapshots on both sides.
+Output lookups and listings have been required since version 4 of the .NET records. Other test stores are unaffected.
 
 ### Keep .NET audits when a newer record arrives
 
