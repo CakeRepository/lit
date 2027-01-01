@@ -391,6 +391,93 @@ class Program {
         self.assertEqual(result["run"], ["Probe.NameTests"])
         self.assertEqual(result["reused"], 1)
 
+    def test_tracked_metadata_can_change_a_verdict_without_changing_file_contents(self):
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace(
+            "<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        (self.work / "Tests/Tests.cs").write_text("""
+using System;
+using System.IO;
+namespace Probe;
+public sealed class FactAttribute : Attribute {}
+public class LengthTests {
+    [Fact] public static bool Check() => new FileInfo("data/fixture.txt").Length == 3;
+}
+public class ModeTests {
+    [Fact] public static bool Check() => File.ReadAllText("data/fixture.txt") == "one"
+        && !File.GetUnixFileMode("data/fixture.txt").HasFlag(UnixFileMode.UserExecute);
+}
+public class LinkTests {
+    [Fact] public static bool Check() => new FileInfo("data/alias").LinkTarget == "fixture.txt"
+        && new FileInfo("data/other.txt").LinkTarget == null;
+}
+class Program {
+    static int Main(string[] args) {
+        string filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("LengthTests.")) && !LengthTests.Check()) return 1;
+        if ((args.Length == 0 || filter.Contains("ModeTests.")) && !ModeTests.Check()) return 1;
+        if ((args.Length == 0 || filter.Contains("LinkTests.")) && !LinkTests.Check()) return 1;
+        return 0;
+    }
+}
+""")
+        data = self.work / "data"
+        sample, link = data / "fixture.txt", data / "alias"
+        sample.chmod(0o644)
+        link.symlink_to("fixture.txt")
+        self.commit()
+
+        def run(mode):
+            return dotnet_units.run_dotnet_units(
+                self.store, "t", self.work, self.work / "out/Tests.dll",
+                ["dotnet", "out/Tests.dll", "{filter}"], mode=mode, jobs=2)
+
+        def verify(expected):
+            code = int(bool(expected))
+            control = subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work)
+            self.assertEqual(control.returncode, code)
+            if os.environ.get("LIT_BIN"):
+                from e2e_github import lit
+                proc = lit(self.root, {}, "dotnet-units", "--store", "store", "--job", "t", "--workdir", "repo",
+                           "--tests-dll", "repo/out/Tests.dll", "--run", "dotnet out/Tests.dll {filter}",
+                           "--mode", "enforce", "--receipt", "result.json")
+                self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
+                self.assertEqual(json.loads((self.root / "result.json").read_text())["run"], expected)
+            result = run("enforce")
+            self.assertEqual((result["exit_code"], result["run"]), (code, expected))
+
+        self.assertEqual(run("sweep")["recorded"], 3)
+        verify([])
+        other = data / "other.txt"
+        other.unlink()
+        other.symlink_to("fixture.txt")
+        verify(["Probe.LinkTests"])
+        other.unlink()
+        other.write_text("x")
+        link.unlink()
+        link.symlink_to("./fixture.txt")
+        verify(["Probe.LinkTests"])
+        link.unlink()
+        link.symlink_to("fixture.txt")
+        sample.chmod(0o755)
+        verify(["Probe.LengthTests", "Probe.LinkTests", "Probe.ModeTests"])
+        sample.chmod(0o644)
+        sample.write_text("two")
+        verify(["Probe.ModeTests"])
+        sample.write_text("long")
+        verify(["Probe.LengthTests", "Probe.LinkTests", "Probe.ModeTests"])
+        sample.write_text("one")
+        verify([])
+
+        # A version 4 record can omit a failed readlink altogether.
+        path = self.store / "t/dotnet-record.json"
+        record = json.loads(path.read_text())
+        record["version"] = 4
+        del record["classes"]["Probe.LinkTests"]["files"]["stat:data/other.txt"]
+        path.write_text(json.dumps(record))
+        self.assertEqual(run("refresh")["recorded"], 3)
+        verify([])
+
     def test_module_startup_can_change_a_passing_test_before_its_first_call(self):
         project = self.work / "Tests/Tests.csproj"
         project.write_text(project.read_text().replace(
@@ -512,8 +599,8 @@ class Program {
         # Old records can look complete even when the trace reader lost a file.
         path = self.store / "t/dotnet-record.json"
         current = json.loads(path.read_text())
-        self.assertEqual(current["version"], 4)
-        for version in (2, 3):
+        self.assertEqual(current["version"], 5)
+        for version in (2, 3, 4):
             path.write_text(json.dumps(dict(current, version=version)))
             self.assertEqual(run("enforce")["ran"], 5)
         self.assertEqual(run("refresh")["recorded"], 5)
@@ -967,6 +1054,40 @@ class Inputs(unittest.TestCase):
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX filenames and symlinks")
+    def test_denied_access_and_failed_readlink_observe_a_tracked_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            for call, result in (('access("a", X_OK)', "EACCES"), ('readlink("a", 0x123, 256)', "EINVAL"),
+                                 ('readlinkat(AT_FDCWD, "a", 0x123, 256)', "EINVAL")):
+                with self.subTest(call=call):
+                    path = root / "a"
+                    path.touch()
+                    path.chmod(0o644)
+                    log = root / "t.log"
+                    log.write_text(f"12 {call} = -1 {result} (failure)\n")
+                    files = dotnet_units.traced_inputs(log, root, root / "out", {"a"}, {})
+                    self.assertEqual(set(files), {"stat:a"})
+                    path.chmod(0o755)
+                    self.assertNotEqual(files["stat:a"], dotnet_units.current_digest("stat:a", root, {"a"}, {}))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX filenames and symlinks")
+    def test_tracked_link_identity_survives_a_missing_target(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            link = root / "alias"
+            self.assertEqual(dotnet_units.current_digest("absent:alias", root, set(), {}), "missing")
+            link.symlink_to("gone")
+            self.assertEqual(dotnet_units.current_digest("absent:alias", root, {"alias"}, {}), "present")
+            first = dotnet_units.current_digest("stat:alias", root, {"alias"}, {})
+            self.assertNotIn("gone", first)
+            link.unlink()
+            link.symlink_to("./gone")
+            second = dotnet_units.current_digest("stat:alias", root, {"alias"}, {})
+            self.assertNotEqual(first, second)
+            (root / "gone").touch()
+            self.assertNotEqual(second, dotnet_units.current_digest("stat:alias", root, {"alias"}, {}))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX filenames and symlinks")
     def test_tracked_names_are_literal_and_match_the_output_listing_format(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
@@ -1134,7 +1255,9 @@ class Inputs(unittest.TestCase):
                                                 {"settings.json": "s1"})
             self.assertEqual(set(inputs), {"repo:scripts/a.sh", "dir:scripts", "out:settings.json",
                                            "absent:scripts/gone.sh"})
-            self.assertEqual(inputs["repo:scripts/a.sh"], dotnet_units.file_sha(root / "scripts" / "a.sh"))
+            script = root / "scripts/a.sh"
+            mode = script.stat().st_mode & 0o7777 if os.name == "posix" else 0
+            self.assertEqual(inputs["repo:scripts/a.sh"], f"file:v2:{mode:o}:1:{dotnet_units.file_sha(script)}")
             self.assertEqual(inputs["out:settings.json"], "s1")
             self.assertEqual(inputs["absent:scripts/gone.sh"], "missing")
 

@@ -40,7 +40,7 @@ from .engine import write_json
 
 MODES = ("enforce", "refresh", "sweep", "plan")
 TOOL_DIR = Path(__file__).resolve().parent / "dotnet"
-RECORD_VERSION = 4  # Earlier records can omit missing paths and listings in the output folder.
+RECORD_VERSION = 5  # A failed readlink on a regular file left no evidence in older records.
 TRACE_CALLS = "open,openat,openat2,creat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat"
 TRACE_LINE = re.compile(
     r'^\d+\s+(open|openat|openat2|creat|stat|lstat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat)'
@@ -201,11 +201,11 @@ def _trace_calls(lines):
 def traced_inputs(trace_path, workdir, output_dir, tracked, content):
     """What one test process read, as {key: digest}, from an strace log of file syscalls.
 
-    repo:<path>  a tracked file it opened, by content hash
+    repo:<path>  a tracked file it opened, by content hash and metadata
     dir:<path>   a tracked directory it opened (to list it), by the hash of its tracked entries
     out:<path>   output data, file presence or immediate directory entries
     out-absent:<path>  an output path it looked for but did not find
-    stat:<path>  a repository path it only looked at (exists, stat), by what is there
+    stat:<path>  a repository path it only looked at (exists, stat, readlink), by metadata
     absent:<path> a repository path it tried to open that did not exist
 
     Paths in bin/ and obj/ are build output, which the program map and the output folder hashes already cover.
@@ -263,6 +263,10 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
         if failed:
             if missing:
                 found.setdefault("absent:" + rel, "missing")
+            elif rel in tracked and ("EACCES" in result or (
+                    call in ("readlink", "readlinkat") and "EINVAL" in result)):
+                # LinkTarget == null on a regular file is a real observation.
+                found.setdefault("stat:" + rel, "seen")
         elif opened and rel in tracked:
             found["repo:" + rel] = "file"
         elif opened and rel in dirs:
@@ -279,6 +283,29 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
             for k, v in found.items()}
 
 
+def _repository_file(path, opened):
+    """An open subsumes a stat only if the record also covers the file's metadata."""
+    try:
+        info = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    prefix = ""
+    if stat.S_ISLNK(info.st_mode):
+        # readlink sees the literal target even if it is dangling or resolves to the same file.
+        prefix = "link:v1:" + sha256(os.fsencode(os.readlink(path))).hexdigest() + ":"
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return prefix + "missing"
+    if stat.S_ISDIR(info.st_mode):
+        return prefix + "dir"
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"Unsupported .NET file input: {path}")
+    mode = stat.S_IMODE(info.st_mode) if os.name == "posix" else 0
+    signature = f"{prefix}file:v2:{mode:o}:{info.st_size}"
+    return signature + ":" + file_sha(path) if opened else signature
+
+
 def current_digest(key, workdir, tracked, content):
     """What a recorded input is now, in the same terms the record wrote it."""
     kind, _, rel = key.partition(":")
@@ -287,8 +314,8 @@ def current_digest(key, workdir, tracked, content):
     if kind == "out":
         return content.get(rel, "missing")
     p = Path(workdir) / rel
-    if kind == "repo":
-        return file_sha(p) if p.is_file() else "missing"
+    if kind in ("repo", "stat"):
+        return _repository_file(p, kind == "repo")
     if kind == "dir":
         if not p.is_dir():
             return "missing"
@@ -297,10 +324,8 @@ def current_digest(key, workdir, tracked, content):
         # GetFiles can see a child change kind without opening it. Limit the
         # comparison to tracked names, as before, but inspect the actual checkout.
         return _listing(_entry_kind(child) + child.name for child in p.iterdir() if child.name in names)
-    if kind == "stat":
-        return "dir" if p.is_dir() else "file" if p.exists() else "missing"
     if kind == "absent":
-        return "present" if p.exists() else "missing"
+        return "present" if p.exists() or p.is_symlink() else "missing"
     return "unknown"
 
 
