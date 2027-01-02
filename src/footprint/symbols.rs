@@ -303,7 +303,7 @@ pub(super) fn digests(t: &Value) -> Result<Value> {
     out.insert(BINDINGS.into(), binding_digest(t)?);
     Ok(Value::Object(out))
 }
-pub(super) const COVERAGE: &str = "bindings-v2";
+pub(super) const COVERAGE: &str = "single-open-v3";
 type Hits = BTreeMap<i64, bool>;
 
 // Join aliases before deciding whether a line ran. A partial report cannot
@@ -364,14 +364,13 @@ pub fn records(
     bundle: &mut Value,
     coverage: &BTreeMap<String, std::path::PathBuf>,
     patterns: &[Pattern],
+    single_opens: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Map> {
     let units = bundle.field("units")?.object()?;
     let mut needed = BTreeSet::new();
-    for u in units.values() {
-        for path in strings(u.field("tracked")?)? {
-            if javascript(path) && patterns.iter().any(|p| p.matches(path)) {
-                needed.insert(path.to_owned());
-            }
+    for path in single_opens.values().flatten() {
+        if javascript(path) && patterns.iter().any(|p| p.matches(path)) {
+            needed.insert(path.to_owned());
         }
     }
     let prefix = format!(
@@ -384,7 +383,7 @@ pub fn records(
         if unit.field("exit_code")? != &0u64.into() {
             continue;
         }
-        let Some(report) = coverage.get(name) else {
+        let (Some(report), Some(opened)) = (coverage.get(name), single_opens.get(name)) else {
             continue;
         };
         if !report.is_file() {
@@ -398,7 +397,7 @@ pub fn records(
         };
         let mut symbols = Map::new();
         for path in strings(unit.field("tracked")?)? {
-            if needed.contains(path) {
+            if needed.contains(path) && opened.contains(path) {
                 if let (Some(lines), Some(t)) = (hits.get(path), tables.table(root, path)) {
                     if !lines.is_empty() && !t.field("star")?.truthy() {
                         let mut required = textset(&dependencies(t, lines)?)?;

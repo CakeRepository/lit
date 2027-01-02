@@ -16,7 +16,7 @@ from . import symbols
 # it separate from the code digests so shadow and proof readers see the
 # dependency even if no body of the module ran.
 BINDINGS = " bindings"
-FORMAT = "bindings-v2"
+FORMAT = "single-open-v3"
 
 
 def binding_digest(table):
@@ -88,10 +88,10 @@ def read(text, cwd, prefix):
     return files if current is None else {}
 
 
-def unit_records(workdir, cwd, units, coverage, patterns, tracked):
+def unit_records(workdir, cwd, units, coverage, patterns, tracked, single_opens):
     """Return required functions per passing unit and digests per tracked blob."""
     root = Path(workdir)
-    needed = {p for u in units.values() for p in u["tracked"] if symbols.wanted(p, patterns)}
+    needed = {p for paths in single_opens.values() for p in paths if symbols.wanted(p, patterns)}
     tables = symbols.declarations(root, needed)
     prefix = root.as_posix().rstrip("/") + "/"
     out = {}
@@ -103,9 +103,10 @@ def unit_records(workdir, cwd, units, coverage, patterns, tracked):
             hits = read(Path(report).read_text(encoding="utf8"), cwd, prefix)
         except (OSError, UnicodeError):
             continue
+        opened = single_opens.get(name, ())
         kept = {
             p: sorted([BINDINGS, *dependencies(tables[p], hits[p])]) for p in unit["tracked"]
-            if tables.get(p) and not tables[p]["star"] and hits.get(p)
+            if p in opened and tables.get(p) and not tables[p]["star"] and hits.get(p)
         }
         if kept:
             out[name] = kept

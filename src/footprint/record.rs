@@ -224,7 +224,7 @@ impl Recording {
         Ok(Value::Object(self.meta))
     }
     pub fn units(self, source: UnitSource<'_>, cwd: &str, scratch: &[String]) -> Result<Value> {
-        self.units_with_failures(source, cwd, scratch, |_| Ok(()))
+        self.units_with_failures(source, cwd, scratch, None, |_| Ok(()))
     }
 
     pub fn units_with_failures(
@@ -232,6 +232,7 @@ impl Recording {
         source: UnitSource<'_>,
         cwd: &str,
         scratch: &[String],
+        mut single_opens: Option<&mut BTreeMap<String, BTreeSet<String>>>,
         on_failure: impl Fn(&str) -> Result<()>,
     ) -> Result<Value> {
         let scratch = scratch
@@ -272,6 +273,21 @@ impl Recording {
                         if code == 0 {
                             code = rc;
                         }
+                    }
+                    if let Some(inputs) = single_opens.as_deref_mut() {
+                        let prefix = format!("{}/", self.root.trim_end_matches('/'));
+                        let paths = trace
+                            .all
+                            .single_open
+                            .iter()
+                            .filter_map(|p| {
+                                let path = p.strip_prefix(&prefix)?;
+                                let entry = self.work.entries.get(path)?;
+                                (entry.mode != "untracked" && entry.kind == "blob")
+                                    .then(|| path.to_owned())
+                            })
+                            .collect();
+                        inputs.insert(name.clone(), paths);
                     }
                     observed.keep(
                         ObservedUnit {

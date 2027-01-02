@@ -563,10 +563,11 @@ def cached_units(
                 for j in slots:
                     argv[j] = f"--coverage-dir={report_dir}"
             each[n] = argv
+        single_opens = {}
         bundle = (
             trace_units(repo, commit, each=each, cwd=cwd, log=log,
                         ignore_env=ignore_env, workdir=workdir, scratch=keep_empty,
-                        on_failure=disprove)
+                        on_failure=disprove, single_opens=single_opens if symbols else None)
             if each else None
         )
         ran = bundle["units"] if bundle else {}
@@ -575,7 +576,7 @@ def cached_units(
             bundle["lcov_slots"] = slots
         if symbols and ran:
             records, tables = line_coverage.unit_records(
-                workdir, cwd, ran, coverage, symbols, bundle["tracked"]
+                workdir, cwd, ran, coverage, symbols, bundle["tracked"], single_opens
             )
             for name, kept in records.items():
                 ran[name]["symbols"] = kept

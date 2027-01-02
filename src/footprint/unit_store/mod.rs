@@ -428,6 +428,7 @@ fn record(
             each.push(pair);
         }
     }
+    let mut single_opens = BTreeMap::new();
     let mut bundle = Recording::new(
         repo,
         commit,
@@ -440,6 +441,7 @@ fn record(
         UnitSource::Each(&each),
         &config.cwd,
         &config.scratch,
+        (!config.symbols.is_empty()).then_some(&mut single_opens),
         on_failure,
     )?;
     if !slots.is_empty() {
@@ -454,6 +456,7 @@ fn record(
             &mut bundle,
             &reports,
             &config.symbols,
+            &single_opens,
         )? {
             let file = plan::symbol_path(dir, &oid)?;
             if !file.exists() {

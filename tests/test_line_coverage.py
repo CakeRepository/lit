@@ -31,6 +31,51 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(done.returncode, code, done.stdout + done.stderr)
         return json.loads(receipt.read_text())
 
+    @unittest.skipUnless(shutil.which("strace") and shutil.which("bun"), "needs strace and Bun")
+    def test_coverage_cannot_explain_a_second_use_of_the_source(self):
+        if int(Path("/proc/self/status").read_text().split("TracerPid:")[1].split()[0]):
+            self.skipTest("needs no outer tracer")
+        source = ("export function used() {\n  return 1\n}\n"
+                  "export function other() {\n  return 2\n}\n")
+        checks = {
+            "child": 'expect(Bun.spawnSync([process.execPath, "child.ts"]).exitCode).toBe(0)',
+            "bytes": 'expect(readFileSync("lib.ts", "utf8")).toContain("return 2\\n")',
+            "size": f'expect(statSync("lib.ts").size).toBe({len(source)})',
+            "control": 'expect(Bun.spawnSync([process.execPath, "-e", "0"]).exitCode).toBe(0)',
+        }
+        for case, check in checks.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                repo.mkdir()
+
+                def git(*args):
+                    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@localhost", *args],
+                                   cwd=repo, capture_output=True, check=True)
+
+                git("init", "-q", "-b", "main")
+                name = "read.test.ts"
+                (repo / "lib.ts").write_text(source)
+                (repo / "child.ts").write_text(
+                    'import {other} from "./lib"\nprocess.exit(other() === 2 ? 0 : 1)\n')
+                (repo / name).write_text(
+                    'import {expect, test} from "bun:test"\nimport {used} from "./lib"\n'
+                    'import {readFileSync, statSync} from "node:fs"\n'
+                    'test("read", () => {\n  expect(used()).toBe(1)\n  ' + check + '\n})\n')
+                git("add", ".")
+                git("commit", "-qm", "one module")
+                run = partial(self.run_unit, repo, root / "store", name)
+                self.assertEqual(run("shadow")["ran"], 1)
+                self.assertEqual(run("enforce")["reused"], 1)
+                (repo / "lib.ts").write_text(source.replace("return 2", "return 20"))
+                git("commit", "-qam", "change only the function absent from parent coverage")
+                if case == "control":
+                    self.assertEqual(run("plan")["reusable_by_function"], 1)
+                    self.assertEqual(run("enforce")["reused"], 1)
+                else:
+                    self.assertEqual(run("plan")["reusable"], [])
+                    self.assertEqual(run("enforce", code=1)["failed"], [name])
+
     def test_shared_boundaries_and_missing_lines_stay_dependencies(self):
         spans = {"outer": (1, 8), "outer/return": (2, 4), "outer/throw": (4, 6),
                  "absent": (10, 12), "cold": (14, 16)}
@@ -115,7 +160,8 @@ class BoundaryTests(unittest.TestCase):
                                    "test", {"1": {"": "digest"}})
 
         new = line_coverage.FORMAT
-        for a, b in ((new, None), (None, new), (new, "unknown"), (new, "inclusive-v1")):
+        for a, b in ((new, None), (None, new), (new, "unknown"), (new, "inclusive-v1"),
+                     (new, "bindings-v2")):
             kept = read(a)
             self.assertIn("lib.ts", kept)
             proof._combine_coverage(kept, read(b))
@@ -155,11 +201,13 @@ class BoundaryTests(unittest.TestCase):
             record = proof.unit_path(store / "test", name)
             saved = record.read_bytes()
             # A new blob table alone cannot promote a legacy observation.
-            for mode in ("old-collector", "missing-binding"):
+            for mode in ("old-collector", "bindings-v2", "missing-binding"):
                 older = json.loads(saved)
                 unit = older["units"][name]
                 if mode == "old-collector":
                     unit["symbol_coverage"] = "inclusive-v1"
+                elif mode == "bindings-v2":
+                    unit["symbol_coverage"] = mode
                 else:
                     unit["symbols"]["lib.ts"].remove(line_coverage.BINDINGS)
                 record.write_text(json.dumps(older))

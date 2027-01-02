@@ -238,6 +238,9 @@ class Events:
     def __init__(self, record=False):
         self.record = record
         self.first = {}  # path -> "read" | "write"
+        # A single, unambiguous read-only open can support line coverage.
+        # A second use (even stat, or a read by a child) needs the whole file.
+        self.single_open = set()
         self.missing = set()  # paths whose first read failed with ENOENT/ENOTDIR
         # Paths first opened with O_CREAT and without O_TRUNC: when such a path was not in the checkout, this
         # open made it (bun writes every file this way), so the run read nothing there that existed before.
@@ -261,6 +264,7 @@ class Events:
             self.log.append(("touch", self.pid, path, kind, missing, created))
         if kind == "write":
             self.written.add(path)
+        self.single_open.discard(path)
         if path not in self.first:
             self.first[path] = kind
             if kind == "read" and missing:
@@ -347,6 +351,8 @@ class Events:
             )
             truncate = b"O_TRUNC" in args or b"O_EXCL" in args
             created = b"O_CREAT" in args and not failed
+            path = os.path.normpath(paths[0])
+            first = path not in self.first
             if write and truncate:
                 self.touch(paths[0], "write")
             else:
@@ -357,6 +363,10 @@ class Events:
             if opened and not failed:
                 real = unhex(opened.group(2))
                 self.touch(real, "write" if write and truncate else "read", created=created)
+                # The argument and the returned descriptor describe one open.
+                if (first and not write and b"O_RDONLY" in args and b"O_PATH" not in args
+                        and os.path.normpath(real) == path):
+                    self.single_open.add(path)
             return
         if name in WRITES:
             for path in paths:
@@ -983,7 +993,7 @@ def _without(events, scratch, checkout, entries):
 
 def trace_units(
     repo, commit, command=None, pattern=None, *, each=None, cwd="", log=None,
-    ignore_env=(), strace=None, workdir=None, scratch=(), on_failure=None,
+    ignore_env=(), strace=None, workdir=None, scratch=(), on_failure=None, single_opens=None,
 ):
     """Keep a footprint for each unit of a test job.
 
@@ -1034,6 +1044,11 @@ def trace_units(
             for key in SHARED:
                 shared[key].update(summary[key])
                 summary[key] = sorted(summary[key])
+            if single_opens is not None:
+                root = os.path.realpath(work)
+                single_opens[name] = {
+                    p for p in summary["tracked"] if os.path.join(root, p) in unit_events.single_open
+                }
             units[name] = dict(exit_code=exit_code, seconds=seconds, **summary)
 
         clock = time.monotonic()

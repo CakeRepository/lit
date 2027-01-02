@@ -86,6 +86,9 @@ pub struct Events {
     pub first: BTreeMap<String, bool>,
     pub written: BTreeSet<String>,
     pub missing: BTreeSet<String>,
+    // Only a single read-only open can support line coverage. Another use,
+    // even stat or an open in a child process, needs the whole file.
+    pub single_open: BTreeSet<String>,
     // First opened with O_CREAT and without O_TRUNC: absent from the checkout, such a path was made by this
     // open (bun writes every file this way), so nothing that existed before was read there.
     pub created: BTreeSet<String>,
@@ -98,6 +101,7 @@ impl Events {
     fn apply(&mut self, op: &Op) {
         match op {
             Op::Touch(p, write, missing, created) => {
+                self.single_open.remove(p);
                 if *write {
                     self.written.insert(p.clone());
                 }
@@ -251,6 +255,8 @@ impl Trace {
                 .any(|s| args.contains(s));
             let truncate = write && (args.contains("O_TRUNC") || args.contains("O_EXCL"));
             let created = args.contains("O_CREAT") && !failed;
+            let path = normalize(first);
+            let fresh = !self.all.first.contains_key(&path);
             if !truncate {
                 if created {
                     self.touch_created(pid, first, false, missing);
@@ -266,6 +272,15 @@ impl Trace {
                     self.touch_created(pid, &real, truncate, false);
                 } else {
                     self.touch(pid, &real, truncate, false);
+                }
+                // The argument and the descriptor describe one open.
+                if fresh
+                    && !write
+                    && args.contains("O_RDONLY")
+                    && !args.contains("O_PATH")
+                    && normalize(&real) == path
+                {
+                    self.all.single_open.insert(path);
                 }
             }
         } else if matches!(
@@ -450,6 +465,24 @@ pub struct ObservedUnit {
 mod tests {
     use super::*;
     #[test]
+    fn one_read_open_with_matching_descriptor_can_support_coverage() {
+        let open = r#"10 openat(AT_FDCWD, "\x2f\x61", O_RDONLY) = 3<\x2f\x61>"#;
+        let stat = r#"11 stat("\x2f\x61", 0x1) = 0"#;
+        for log in [
+            format!("{open}\n{open}"),
+            format!("{stat}\n{open}"),
+            format!("{open}\n{stat}"),
+            stat.to_owned(),
+            open.replace("O_RDONLY", "O_RDWR"),
+            open.replace(r"<\x2f\x61>", ""),
+            open.replace(r"<\x2f\x61>", r"<\x2f\x62>"),
+        ] {
+            let trace = Trace::parse(log.as_bytes(), false).unwrap();
+            assert!(trace.all.single_open.is_empty(), "{log}");
+        }
+    }
+
+    #[test]
     fn unfinished_reads_moves_and_unobservable_inputs() {
         let log = br#"10 openat(AT_FDCWD<\x2f\x77>, "\x61", O_RDONLY <unfinished ...>
 11 clone(child_stack=NULL) = 12
@@ -466,6 +499,7 @@ mod tests {
 "#;
         let t = Trace::parse(&log[..], false).unwrap();
         assert!(!t.all.first["/w/a"]);
+        assert_eq!(t.all.single_open, BTreeSet::from(["/w/a".into()]));
         assert!(t.all.missing.contains("/w/s/b"));
         assert!(!t.all.first["/w/s/c"]);
         assert!(t.all.written.contains("/w/s/c") && t.all.first["/w/s/d"]);
