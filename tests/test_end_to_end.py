@@ -2060,7 +2060,7 @@ class FootprintRecordingCLI(unittest.TestCase):
                        "export function right() {\n  return 2\n}\n"
                        "export function unused() {\n  return 3\n}\n")
             source.write_text(initial)
-            for name in ("a.test", "b.test", "same.test"):
+            for name in ("a.test", "b.test", "same.test", "twice.test"):
                 (repo / name).write_text(name)
             # Each execution reads the same files. Swap which test runs
             # right() so either choice of first signer would miss a change.
@@ -2069,7 +2069,10 @@ class FootprintRecordingCLI(unittest.TestCase):
                 for arg in "$@"; do
                   case "$arg" in --coverage-dir=*) cover=${arg#*=};; *.test) unit=$arg;; esac
                 done
-                cat "$unit" src/lib.ts >/dev/null
+                cat "$unit" >/dev/null
+                # grep below opens the source once. Only one signer also
+                # reads the raw file, and only for twice.test.
+                if [ "$GITHUB_JOB-$unit" = two-twice.test ]; then cat src/lib.ts >/dev/null; fi
                 case "$GITHUB_JOB-$unit" in one-b.test|two-a.test) a=0; b=1;; *) a=1; b=0;; esac
                 if [ -n "${cover:-}" ]; then
                   mkdir -p "$cover"
@@ -2094,7 +2097,7 @@ class FootprintRecordingCLI(unittest.TestCase):
             scope = ["--repository", "o/r", "--image", "image"]
             for who in ("one", "two"):
                 store = "../store-" + who
-                self.assertEqual(units(store, who, "shadow")["ran"], 3)
+                self.assertEqual(units(store, who, "shadow")["ran"], 4)
                 archive = "../" + who + ".json.gz"
                 command("proof", "pack", "--store", store, "--job", "tests", *scope, "--out", archive)
                 command("proof", "sign", archive, "--key", "../" + who)
@@ -2112,11 +2115,12 @@ class FootprintRecordingCLI(unittest.TestCase):
                 git(repo, "commit", "-qam", f"change function {edit}")
                 plan = units("../local", "one", "plan", *proof)
                 self.assertEqual(plan["reusable"], expected)
+                self.assertNotIn("twice.test", plan["reusable"])
                 self.assertEqual(plan["reusable_by_proof"], len(expected))
             result = units("../local", "one", "enforce", *proof, code=1)
             self.assertEqual(result["failed"], ["b.test"])
             self.assertEqual(result["unsound"], [])
-            self.assertEqual(result["ran"], 3)
+            self.assertEqual(result["ran"], 4)
             self.assertEqual(result["signer_audits"], {who: {"ok": 1, "wrong": 0} for who in ("one", "two")})
 
     def test_a_late_audit_cannot_restore_trust_after_a_concurrent_failure(self):

@@ -165,6 +165,16 @@ class FootprintTests(unittest.TestCase):
 
 
 class ParserTests(unittest.TestCase):
+    def test_only_one_matching_read_open_can_support_coverage(self):
+        path = hexed("/lib.ts")
+        opened = f'1 openat(AT_FDCWD, "{path}", O_RDONLY) = 3<{path}>'
+        stat = f'2 stat("{path}", 0x1) = 0'
+        self.assertEqual(parse(opened.encode()).single_open, {"/lib.ts"})
+        for calls in ([opened, opened], [stat, opened], [opened, stat], [stat],
+                      [opened.replace("O_RDONLY", "O_RDWR")], [opened.split("<")[0]],
+                      [opened.replace(f"<{path}>", f'<{hexed("/other")}>')]):
+            self.assertFalse(parse("\n".join(calls).encode()).single_open, calls)
+
     def test_joins_interrupted_calls_and_resolves_moves_and_relative_paths(self):
         cwd = hexed("/work")
         log = "\n".join(
@@ -181,6 +191,7 @@ class ParserTests(unittest.TestCase):
         ).encode()
         events = parse(log)
         self.assertEqual(events.first["/work/a.txt"], "read")
+        self.assertEqual(events.single_open, {"/work/a.txt"})
         self.assertIn("/work/sub/b.txt", events.missing)
         self.assertEqual(events.first["/work/sub/c.txt"], "read")
         self.assertEqual(events.first["/work/sub/d.txt"], "write")
