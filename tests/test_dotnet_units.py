@@ -599,8 +599,8 @@ class Program {
         # Old records can look complete even when the trace reader lost a file.
         path = self.store / "t/dotnet-record.json"
         current = json.loads(path.read_text())
-        self.assertEqual(current["version"], 5)
-        for version in (2, 3, 4):
+        self.assertEqual(current["version"], 6)
+        for version in (2, 3, 4, 5):
             path.write_text(json.dumps(dict(current, version=version)))
             self.assertEqual(run("enforce")["ran"], 5)
         self.assertEqual(run("refresh")["recorded"], 5)
@@ -895,6 +895,73 @@ class Program {
             path.write_text(json.dumps(old))
             self.assertEqual(check("enforce", reader)["run"], ["Tests.ShapeTests"])
 
+    def test_relative_lookups_keep_the_callers_directory(self):
+        # Both the checkout and output contain a decoy with the same name.
+        # Editing the real file does not change the directory listing.
+        (self.work / "Tests/Tests.cs").write_text("""
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+namespace Tests;
+public sealed class FactAttribute : Attribute { }
+static class Reader {
+    [DllImport("libc")] static extern int openat(int fd, string path, int flags);
+    public static bool Read(int fd) {
+        using var file = new SafeFileHandle((IntPtr)openat(fd, "sample.txt", 0), true);
+        using var reader = new StreamReader(new FileStream(file, FileAccess.Read));
+        return reader.ReadToEnd() == "one";
+    }
+    public static bool InDirectory() {
+        using var dir = new SafeFileHandle((IntPtr)openat(-100, "test files", 0), true);
+        return Read((int)dir.DangerousGetHandle());
+    }
+}
+public class HandleTests {
+    [Fact] public static bool Check() => Reader.InDirectory();
+}
+public class WorkingTests {
+    [Fact] public static bool Check() {
+        var before = Environment.CurrentDirectory;
+        Environment.CurrentDirectory = "test files";
+        try { return Reader.Read(-100); }
+        finally { Environment.CurrentDirectory = before; }
+    }
+}
+public class OtherTests {
+    [Fact] public static bool Check() => File.ReadAllText("data/other.txt") == "x";
+}
+class Program {
+    static int Main(string[] args) {
+        var filter = string.Join(" ", args);
+        if ((args.Length == 0 || filter.Contains("HandleTests.")) && !HandleTests.Check()) return 7;
+        if ((args.Length == 0 || filter.Contains("WorkingTests.")) && !WorkingTests.Check()) return 7;
+        if ((args.Length == 0 || filter.Contains("OtherTests.")) && !OtherTests.Check()) return 8;
+        return 0;
+    }
+}
+""")
+        project = self.work / "Tests/Tests.csproj"
+        project.write_text(project.read_text().replace("<PropertyGroup>", "<PropertyGroup><OutputType>Exe</OutputType>"))
+        sample = self.work / "test files/sample.txt"
+        sample.parent.mkdir()
+        sample.write_text("one")
+        (self.work / "sample.txt").write_text("decoy")
+        self.commit()
+        (self.work / "out/sample.txt").write_text("decoy")
+
+        run = self.check_executable
+        for writer in ([False, True] if os.environ.get("LIT_BIN") else [False]):
+            reader = not writer and bool(os.environ.get("LIT_BIN"))
+            self.assertEqual(run("sweep", writer)["recorded"], 3)
+            self.assertEqual(run("enforce", reader)["reused"], 3)
+            sample.write_text("two")
+            try:
+                self.assertEqual(subprocess.run(["dotnet", "out/Tests.dll"], cwd=self.work).returncode, 7)
+                self.assertEqual(run("enforce", reader, 7)["run"], ["Tests.HandleTests", "Tests.WorkingTests"])
+            finally:
+                sample.write_text("one")
+
     def test_output_observations_survive_the_store_round_trip(self):
         (self.work / "Tests/Tests.cs").write_text("""
 using System;
@@ -1003,7 +1070,7 @@ class RecordingWindow(unittest.TestCase):
                         started.append(name)
                         if name in names[:jobs]:
                             first_wave.wait()
-                        trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY) = 3\n')
+                        trace.write_text(f'14 openat(AT_FDCWD<{Path(cwd).resolve().as_posix()}>, "data", O_RDONLY) = 3\n')
                         if stage == "trace":
                             trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY <unfinished ...>\n')
                         finished.append(name)
@@ -1027,7 +1094,7 @@ class RecordingWindow(unittest.TestCase):
                 results = []
 
                 def run(template, selected, everything, cwd, log, trace):
-                    trace.write_text('14 openat(AT_FDCWD, "data", O_RDONLY) = 3\n')
+                    trace.write_text(f'14 openat(AT_FDCWD<{Path(cwd).resolve().as_posix()}>, "data", O_RDONLY) = 3\n')
                     return int(selected == ["D"]), 0.1
 
                 def save(name, code, inputs, seconds):
@@ -1054,11 +1121,40 @@ class Inputs(unittest.TestCase):
                          "FullyQualifiedName~N.A.|FullyQualifiedName~N.B.")
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX filenames and symlinks")
+    def test_directory_descriptors_scope_hits_misses_and_interleaved_calls(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            out = root / "out"
+            out.mkdir()
+            (root / "files").mkdir()
+            (root / "files/a").write_text("a")
+            trace = root / "trace"
+            trace.write_text(
+                f'1 openat(6<{root.as_posix()}/files>, "a", O_RDONLY <unfinished ...>\n'
+                f'2 openat(6<{out.as_posix()}>, "a", O_RDONLY) = 7<{out}/a>\n'
+                f'2 statx(AT_FDCWD<{root.as_posix()}/files>, "b", 0, 0, 0) = -1 ENOENT (missing)\n'
+                f'1 <... openat resumed>) = 9<{root}/files/a>\n'
+                f'2 openat(6<{out.as_posix()}>, "../files/c", O_RDONLY) = -1 ENOENT (missing)\n'
+                f'3 openat(6<{root.as_posix()}/files>, "{out.as_posix()}/optional", O_RDONLY) = -1 ENOENT (missing)\n')
+            found = dotnet_units.traced_inputs(trace, root, out, {"files/a"}, {"a": "copy"})
+            self.assertEqual(set(found), {"repo:files/a", "out:a", "absent:files/b",
+                                          "absent:files/c", "out-absent:optional"})
+
+    def test_an_unresolved_directory_descriptor_cannot_certify_a_class(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            log = root / "trace"
+            for fd in ("AT_FDCWD", "7", "7<not-absolute>", "7<>", "7</unfinished"):
+                with self.subTest(fd=fd), self.assertRaises(ValueError):
+                    log.write_text('1 access("/somewhere", F_OK) = 0\n'
+                                   f'2 openat({fd}, "a", O_RDONLY) = 8\n')
+                    dotnet_units.traced_inputs(log, root, root / "out", {"a"}, {})
+
     def test_denied_access_and_failed_readlink_observe_a_tracked_file(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
             for call, result in (('access("a", X_OK)', "EACCES"), ('readlink("a", 0x123, 256)', "EINVAL"),
-                                 ('readlinkat(AT_FDCWD, "a", 0x123, 256)', "EINVAL")):
+                                 (f'readlinkat(AT_FDCWD<{root.as_posix()}>, "a", 0x123, 256)', "EINVAL")):
                 with self.subTest(call=call):
                     path = root / "a"
                     path.touch()
@@ -1191,7 +1287,7 @@ class Inputs(unittest.TestCase):
                 f'14 openat(AT_FDCWD, "{root}", O_RDONLY|O_DIRECTORY) = 4\n'
                 '13 <... newfstatat resumed>0x123, 0) = -1 ENOENT (No such file or directory)\n'
                 '12 <... openat resumed>) = 3\n'
-                '12 openat(AT_FDCWD, "settings.json", O_RDONLY <unfinished ...>\n'
+                f'12 openat(AT_FDCWD<{out.as_posix()}>, "settings.json", O_RDONLY <unfinished ...>\n'
                 '12 <... openat resumed>) = 5\n')
             (out / "settings.json").write_text("{}")
             inputs = dotnet_units.traced_inputs(log, root, out, {"a"}, {"settings.json": "s1"})
@@ -1247,7 +1343,7 @@ class Inputs(unittest.TestCase):
                 f'12 openat(AT_FDCWD, "{root}/scripts/a.sh", O_RDONLY|O_CLOEXEC) = 3\n'
                 f'12 openat(AT_FDCWD, "{root}/scripts", O_RDONLY|O_DIRECTORY) = 4\n'
                 f'12 openat(AT_FDCWD, "{root}/agent/bin/x.dll", O_RDONLY) = 4\n'
-                f'12 openat(AT_FDCWD, "settings.json", O_RDONLY) = 5\n'
+                f'12 openat(AT_FDCWD<{out.as_posix()}>, "settings.json", O_RDONLY) = 5\n'
                 f'12 openat(AT_FDCWD, "{root}/scripts/gone.sh", O_RDONLY) = -1 ENOENT (No such file or directory)\n'
                 f'12 newfstatat(AT_FDCWD, "{root}/scripts/a.sh", {{st_mode=S_IFREG|0644, st_size=1, ...}}, 0) = 0\n'
                 f'13 openat(AT_FDCWD, "/usr/lib/x", O_RDONLY) = 5\n')

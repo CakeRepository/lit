@@ -83,9 +83,17 @@ A class can read `FileInfo.Length` without opening a fixture. It can also check 
 
 For tracked repository files, `dotnet-units` compares the byte length and Unix permission bits seen during a file lookup. An open also compares the content hash. A test that only checked the length can still reuse its pass after a same-size edit with unchanged permissions. For a symbolic link, LIT includes a digest of the literal link target. Changing `sample` to `./sample` can change `LinkTarget` even though both names resolve to the same file.
 
-A regular file can become a link. When `readlink` reported that the path was a regular file, older records could omit the path altogether. Version 5 records keep this observation and denied access to tracked files. After upgrading, all .NET classes run until a trusted `refresh` or `sweep` replaces their passes. Use version 5 snapshots on both sides when preserving audits.
+A regular file can become a link. When `readlink` reported that the path was a regular file, older records could omit the path altogether. LIT keeps this observation and denied access to tracked files.
 
 These checks apply to tracked repository files outside the build output. Keep the checkout stable during recording. Run the full suite for tests that rely on timestamps, ownership, directory permissions or untracked files.
+
+### Which directory did the test read?
+
+A test helper opens `fixtures` and asks for `input.json` relative to that directory. A different `input.json` sits beside the test assembly. Editing `fixtures/input.json` must rerun the helper's test even when the directory listing and file length stay the same.
+
+During `refresh` and `sweep`, LIT uses `strace -y` to read the directory of each descriptor-relative lookup, including the caller's working directory for `AT_FDCWD`. A relative lookup with an unresolved directory descriptor stops recording. Keep the full test fallback enabled and check that the tracer can read the process directories under `/proc`. Absolute paths ignore the directory descriptor.
+
+Version 6 records include these dependencies. Older records can name the wrong file, so all .NET classes run until a trusted `refresh` or `sweep` replaces their passes. Use version 6 records on both sides when preserving audits.
 
 ### Interrupted .NET test runs
 
@@ -101,9 +109,9 @@ Parallel .NET tests can interleave file operations. LIT pairs split strace lines
 
 Imagine a test that checks the default settings when there is no `extra.json` beside the test DLL. Adding that file can break the test without changing a single assembly. A test that lists `cases/` can also fail when the build adds another fixture.
 
-During a trusted `refresh` or `sweep`, LIT records failed lookups in the build output and the immediate names and kinds of entries in directories a class observes. A missing relative path is checked against both the output folder and the repository root. Adding an optional file or changing a listing brings the affected classes back into the run. Editing a file that was only listed leaves the listing unchanged. XML files read as data also count by content.
+During a trusted `refresh` or `sweep`, LIT records failed lookups in the build output and the immediate names and kinds of entries in directories a class observes. For calls with no directory argument, LIT still checks a missing relative name against both the output folder and the repository root. Adding an optional file or changing a listing brings the affected classes back into the run. Editing a file that was only listed leaves the listing unchanged. XML files read as data also count by content.
 
-Keep the build output stable throughout the run. Use ordinary files and directories. The trace does not model arbitrary working directory changes, symlink traversal or the order in which a filesystem returns entries.
+Keep the build output stable throughout the run. Use ordinary files and directories. For calls with no directory argument, keep the working directory at the repository root or the output folder and avoid duplicate relative names between them. The trace does not model symlink traversal or the order in which a filesystem returns entries.
 
 A class can count files in a repository folder without reading any of them. Replace a file with a folder of the same name and the count changes. LIT checks the names and kinds of immediate tracked children, including symbolic links. Each name has a separate boundary, so a newline in a filename cannot make one entry look like two. Untracked files outside the build output are still outside this check.
 

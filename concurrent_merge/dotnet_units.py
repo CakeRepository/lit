@@ -40,11 +40,11 @@ from .engine import write_json
 
 MODES = ("enforce", "refresh", "sweep", "plan")
 TOOL_DIR = Path(__file__).resolve().parent / "dotnet"
-RECORD_VERSION = 5  # A failed readlink on a regular file left no evidence in older records.
+RECORD_VERSION = 6  # Earlier records can resolve relative reads against the wrong directory.
 TRACE_CALLS = "open,openat,openat2,creat,stat,lstat,newfstatat,statx,access,faccessat,faccessat2,readlink,readlinkat"
+TRACE_START = re.compile(r"^\d+\s+(" + TRACE_CALLS.replace(",", "|") + r")\(")
 TRACE_LINE = re.compile(
-    r'^\d+\s+(open|openat|openat2|creat|stat|lstat|newfstatat|statx|access|faccessat|faccessat2|readlink|readlinkat)'
-    r'\((?:(?:AT_FDCWD|-?\d+), )?"((?:[^"\\]|\\.)*)".*\)\s+=\s+(-?\d+.*|\?(?:\s+.*)?)$')
+    TRACE_START.pattern + r'(?:(AT_FDCWD|-?\d+)(?:<([^>]*)>)?, )?"((?:[^"\\]|\\.)*)".*\)\s+=\s+(-?\d+.*|\?(?:\s+.*)?)$')
 
 
 def file_sha(path):
@@ -188,14 +188,37 @@ def _trace_calls(lines):
                 line = start + tail
                 resumed = True
         m = TRACE_LINE.match(line)
-        if resumed and not m:
-            raise ValueError("Incomplete resumed .NET trace call")
-        # An empty pathname (e.g. fstatat with AT_EMPTY_PATH) does not name the output root.
-        if m and m.group(2):
-            observed = True
-            yield m.groups()
+        if not m:
+            if resumed:
+                raise ValueError("Incomplete resumed .NET trace call")
+            if '"' in line and TRACE_START.match(line):
+                raise ValueError("Invalid .NET trace path")
+            continue
+        call, fd, base, raw, result = m.groups()
+        # AT_EMPTY_PATH does not name the directory itself.
+        if not raw:
+            continue
+        path = Path(_unquote(raw))
+        if not path.is_absolute():
+            if base is not None:
+                directory = Path(_unquote(base))
+                if not directory.is_absolute():
+                    raise ValueError("Invalid .NET trace directory")
+                path = directory / path
+            elif fd:
+                raise ValueError("Unresolved .NET trace directory descriptor")
+        observed = True
+        yield call, path, result
     if pending or not observed:
         raise ValueError("Incomplete or empty .NET trace")
+
+
+def _unquote(raw):
+    """Decode strace's C escapes for both the directory and its relative name."""
+    try:
+        return raw.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf8")
+    except (UnicodeError, ValueError):
+        return raw
 
 
 def traced_inputs(trace_path, workdir, output_dir, tracked, content):
@@ -209,8 +232,8 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
     absent:<path> a repository path it tried to open that did not exist
 
     Paths in bin/ and obj/ are build output, which the program map and the output folder hashes already cover.
-    A relative path is resolved against the output folder (the test host's working folder) when something is
-    there, else the repository root."""
+    Prefer the directory strace observed for this call. Only names without directory information
+    use the usual output folder and repository root fallback."""
     found = {}
     root = Path(workdir).resolve()
     out = Path(output_dir).resolve()
@@ -220,21 +243,16 @@ def traced_inputs(trace_path, workdir, output_dir, tracked, content):
         for i in range(1, len(parts)):
             dirs.add("/".join(parts[:i]))
     lines = Path(trace_path).read_text(encoding="utf8", errors="replace").splitlines()
-    for call, raw, result in _trace_calls(lines):
-        try:
-            raw = raw.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf8")
-        except (UnicodeError, ValueError):
-            pass
+    for call, path, result in _trace_calls(lines):
         failed = result.startswith("-1")
         missing = failed and ("ENOENT" in result or "ENOTDIR" in result)
-        path = Path(raw)
         if not path.is_absolute():
-            candidate = Path(os.path.normpath(out / raw))
+            candidate = Path(os.path.normpath(out / path))
             # A miss cannot tell us which of the two usual working directories was used.
             if missing and candidate.is_relative_to(out):
                 rel = "" if candidate == out else candidate.relative_to(out).as_posix()
                 found["out-absent:" + rel] = "missing"
-            path = candidate if not missing and candidate.exists() else root / raw
+            path = candidate if not missing and candidate.exists() else root / path
         path = Path(os.path.normpath(path))
         # A worker can exit during a syscall. A complete "= ?" line still
         # identifies the path. Keep the possible read, including an absence.
@@ -344,7 +362,7 @@ def run_tests(template, names, everything, cwd, log, trace=None):
         else:
             argv.append(part)
     if trace:
-        argv = ["strace", "-f", "-qq", "--seccomp-bpf", "-e", "trace=" + TRACE_CALLS, "-o", str(trace)] + argv
+        argv = ["strace", "-f", "-qq", "-y", "--seccomp-bpf", "-e", "trace=" + TRACE_CALLS, "-o", str(trace)] + argv
     started = time.monotonic()
     if log:
         log.write("$ " + shlex.join(argv) + "\n")

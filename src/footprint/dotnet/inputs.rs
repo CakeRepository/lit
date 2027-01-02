@@ -143,6 +143,9 @@ impl<'a> Inputs<'a> {
                 continue;
             };
             let Some((call, path, ret)) = syscall(&line) else {
+                if line.contains('"') && file_call(&line).is_some() {
+                    return Err("Invalid .NET trace path or directory descriptor".into());
+                }
                 continue;
             };
             // An empty path (e.g. AT_EMPTY_PATH) does not name the output root.
@@ -296,14 +299,30 @@ impl TraceCalls {
     }
 }
 
-// Native recording requests strace -xx, so every byte of the pathname is unambiguous.
-fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
+// Native recording requests strace -xx for both the directory and pathname.
+fn decode_path(hex: &str) -> Option<PathBuf> {
+    let mut path = Vec::new();
+    for part in hex.as_bytes().chunks(4) {
+        if part.len() != 4 || &part[..2] != b"\\x" {
+            return None;
+        }
+        path.push(u8::from_str_radix(std::str::from_utf8(&part[2..]).ok()?, 16).ok()?);
+    }
+    Some(PathBuf::from(crate::merge_tree::os(&path).ok()?))
+}
+
+fn file_call(line: &str) -> Option<(&str, &str)> {
     let (pid, body) = line.split_once(char::is_whitespace)?;
     pid.parse::<u64>().ok()?;
     let (call, args) = body.trim_start().split_once('(')?;
-    if !super::runner::CALLS.split(',').any(|s| s == call) {
-        return None;
-    }
+    super::runner::CALLS
+        .split(',')
+        .any(|s| s == call)
+        .then_some((call, args))
+}
+
+fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
+    let (call, args) = file_call(line)?;
     let (args, ret) = args.rsplit_once(") ")?;
     let ret = ret.trim_start().strip_prefix('=')?.trim_start();
     if ret != "?"
@@ -313,31 +332,53 @@ fn syscall(line: &str) -> Option<(&str, PathBuf, &str)> {
         return None;
     }
     let (fd, rest) = args.split_once('"')?;
-    let fd = fd.trim_end_matches([' ', ',']);
-    if !fd.is_empty() && fd != "AT_FDCWD" && fd.parse::<i32>().is_err() {
-        return None;
-    }
-    let hex = rest.split_once('"')?.0;
-    let mut path = Vec::new();
-    for part in hex.as_bytes().chunks(4) {
-        if part.len() != 4 || &part[..2] != b"\\x" {
-            return None;
+    let mut path = decode_path(rest.split_once('"')?.0)?;
+    if !fd.is_empty() {
+        let fd = fd.strip_suffix(", ")?;
+        let (id, directory) = match fd.split_once('<') {
+            Some((id, encoded)) => (id, Some(encoded.strip_suffix('>')?)),
+            None => (fd, None),
+        };
+        if id != "AT_FDCWD" {
+            id.parse::<i32>().ok()?;
         }
-        path.push(u8::from_str_radix(std::str::from_utf8(&part[2..]).ok()?, 16).ok()?);
+        // Absolute names ignore the descriptor. An empty name is AT_EMPTY_PATH.
+        if !path.as_os_str().is_empty() && !path.has_root() {
+            // An undecoded AT_FDCWD is just as ambiguous as a bare descriptor.
+            let base = decode_path(directory?)?;
+            if !base.has_root() {
+                return None;
+            }
+            path = base.join(path);
+        }
     }
-    Some((call, PathBuf::from(crate::merge_tree::os(&path).ok()?), ret))
+    Some((call, path, ret))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_name_uses_the_directory_from_that_call() {
+        for fd in ["AT_FDCWD", "23"] {
+            let line =
+                format!(r#"1 openat({fd}<\x2f\x64>, "\x61", O_RDONLY) = 4<\x2f\x64\x2f\x61>"#);
+            assert_eq!(syscall(&line).unwrap().1, Path::new("/d/a"));
+        }
+        for fd in ["AT_FDCWD", "23", "23<>", r"23<\x64>", r"23<\x2f"] {
+            let line = format!(r#"1 openat({fd}, "\x61", O_RDONLY) = 4"#);
+            assert!(syscall(&line).is_none());
+        }
+    }
+
     #[test]
     fn split_reads_keep_their_own_path_and_result() {
         let mut calls = TraceCalls::default();
         let lines = [
-            r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#,
-            r#"13 openat(AT_FDCWD, "\x62", O_RDONLY <unfinished ...>"#,
+            r#"15 openat(AT_FDCWD<\x2f>, "\x61", O_RDONLY <unfinished ...>"#,
+            r#"13 openat(AT_FDCWD<\x2f>, "\x62", O_RDONLY <unfinished ...>"#,
             r#"11 access("\x63", F_OK) = 0"#,
             "13 <... openat resumed>) = -1 ENOENT (No such file or directory)",
             "15 <... openat resumed>) = 7",
@@ -353,25 +394,29 @@ mod tests {
         calls.finish().unwrap();
         assert_eq!(
             result,
-            vec![("c".into(), false), ("b".into(), true), ("a".into(), false)]
+            vec![
+                ("c".into(), false),
+                ("/b".into(), true),
+                ("/a".into(), false)
+            ]
         );
     }
 
     #[test]
     fn interrupted_reads_keep_the_path() {
         let mut calls = TraceCalls::default();
-        let start = r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#;
+        let start = r#"15 openat(AT_FDCWD<\x2f>, "\x61", O_RDONLY <unfinished ...>"#;
         assert!(calls.complete(start.into()).unwrap().is_none());
         let end = calls
             .complete("15 <... openat resumed>) = ?".into())
             .unwrap()
             .unwrap();
-        assert_eq!(syscall(&end), Some(("openat", PathBuf::from("a"), "?")));
+        assert_eq!(syscall(&end), Some(("openat", PathBuf::from("/a"), "?")));
     }
 
     #[test]
     fn incomplete_traces_cannot_certify_a_class() {
-        let start = r#"15 openat(AT_FDCWD, "\x61", O_RDONLY <unfinished ...>"#;
+        let start = r#"15 openat(AT_FDCWD<\x2f>, "\x61", O_RDONLY <unfinished ...>"#;
         assert!(TraceCalls::default().finish().is_err());
         for invalid in [
             start,

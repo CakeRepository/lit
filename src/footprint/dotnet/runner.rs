@@ -32,7 +32,9 @@ impl Runner<'_> {
     ) -> Result<(i32, Value)> {
         let mut argv = Vec::<std::ffi::OsString>::new();
         if let Some(trace) = trace {
-            argv.extend(["strace", "-f", "-qq", "-xx", "--seccomp-bpf", "-e"].map(Into::into));
+            argv.extend(
+                ["strace", "-f", "-qq", "-y", "-xx", "--seccomp-bpf", "-e"].map(Into::into),
+            );
             argv.extend([format!("trace={CALLS}").into(), "-o".into(), trace.into()]);
         }
         for part in self.template {

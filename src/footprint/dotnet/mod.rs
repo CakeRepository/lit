@@ -21,8 +21,8 @@ use std::{
 
 type Map = BTreeMap<String, Value>;
 const HELP: &str = include_str!("../../help/dotnet-units.txt");
-// A failed readlink on a regular file left no evidence in older records.
-const RECORD_VERSION: u64 = 5;
+// Earlier records can resolve relative reads against the wrong directory.
+const RECORD_VERSION: u64 = 6;
 fn io(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
